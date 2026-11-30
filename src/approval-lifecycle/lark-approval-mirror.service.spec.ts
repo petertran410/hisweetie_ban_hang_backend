@@ -31,6 +31,24 @@ describe('summarizeLarkInstance', () => {
     });
   });
 
+  it('dates a PHIẾU CHI by its payment date, not by the approval date', () => {
+    expect(
+      summarizeLarkInstance(
+        'PHIEU_CHI',
+        [
+          ...voucher('Tiền Mặt', 'Tiền Mặt Kho HN'),
+          {
+            id: 'widget17321750020230001',
+            name: 'Ngày chi tiền',
+            type: 'date',
+            value: '2026-10-12T00:00:00+07:00',
+          },
+        ],
+        approvedAt,
+      ).occurredAt,
+    ).toEqual(new Date('2026-10-12T00:00:00+07:00'));
+  });
+
   it('shows but does not take in bank-transfer and office-fund vouchers', () => {
     expect(
       summarizeLarkInstance(
@@ -330,6 +348,33 @@ describe('LarkApprovalMirrorService.ensureEntry', () => {
 
     await f.service.ensureEntry(50);
     expect(f.entries).toHaveLength(1);
+  });
+
+  it('dates the voucher entry by its payment date and keeps the paid tick at approval', async () => {
+    const paidOn = new Date('2026-10-12T00:00:00+07:00');
+    const f = setup({ request: {}, mirror: { occurredAt: paidOn } });
+    await f.service.ensureEntry(50);
+    expect(f.entries[0]).toMatchObject({
+      occurredAt: paidOn,
+      cashIssuedAt: approvedAt,
+    });
+  });
+
+  it('looks for the Lark Base ledger twin of a voucher around its approval date', async () => {
+    const f = setup({
+      request: {},
+      mirror: { occurredAt: new Date('2026-10-01T00:00:00+07:00') },
+      fundRow: null,
+    });
+    await f.service.ensureEntry(50);
+    const span = 36 * 3600000;
+    expect(
+      f.prisma.internalFundTransaction.findFirst.mock.calls[0][0].where
+        .occurredAt,
+    ).toEqual({
+      gte: new Date(approvedAt.getTime() - span),
+      lte: new Date(approvedAt.getTime() + span),
+    });
   });
 
   it('does not book the fund again for orders approved before the ledger cutoff', async () => {
