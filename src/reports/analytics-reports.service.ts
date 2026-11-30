@@ -17,6 +17,13 @@ import {
   visualGroupLateral,
 } from './analytics/analytics-visual-group-rules';
 import {
+  KPI_RULES_OFF,
+  KpiRuleSet,
+  kpiOldInvoiceCond,
+  kpiOwnerCtes,
+  kpiRulesOn,
+} from './analytics/analytics-kpi-rules';
+import {
   CALENDAR_START,
   CurrentPeriod,
   IsoDate,
@@ -37,6 +44,8 @@ import {
 //   • Hoá đơn status <> 2 (giữ cả status 8 "đã trả"), KHÔNG trừ đơn trả hàng.
 //   • Ngày = (purchaseDate + 7 giờ)::date, chỉ tính tới hôm nay (dim_date).
 //   • Chỉ tính hoá đơn của nhân viên thuộc team sale (analytics_sale_teams.is_sale).
+//     Kinh Doanh / Định Kì từ 01/11/2026: hoá đơn khớp quy tắc tính KPI, team = team của
+//     nhân viên gắn dòng KPI (xem analytics/analytics-kpi-rules.ts).
 //   • Gộp hoá đơn cũ data_lake.invoice / invoice_detail (người bán cũ ghi bằng
 //     mã KiotViet → nối users.kiot_viet_id).
 //   • Doanh số / số đơn / số khách cấp hoá đơn; khi lọc theo sản phẩm hoặc
@@ -127,6 +136,8 @@ const INACT_COLS = (t: Prisma.Sql) => Prisma.sql`
 
 /** Danh sách khách cha trong bộ nhớ được tính lại sau 10 phút. */
 const PARENT_MAP_TTL = 10 * 60_000;
+/** Quy tắc KPI giữ trong bộ nhớ vài giây: một trang gọi baseCtes nhiều lần song song. */
+const KPI_RULES_TTL = 5_000;
 
 export const VISUAL_PRODUCT_GROUPS = ANALYTICS_VISUAL_GROUPS;
 
@@ -184,6 +195,8 @@ export class AnalyticsReportsService implements OnApplicationBootstrap {
   };
   private parentMapPending?: Promise<void>;
   private parentMapGen = 0;
+  private kpiTables = false;
+  private kpiCache?: { at: number; data: Promise<KpiRuleSet> };
 
   constructor(
     private prisma: AnalyticsPrismaService,
@@ -557,6 +570,78 @@ export class AnalyticsReportsService implements OnApplicationBootstrap {
       LEFT JOIN vip v ON v."customerId" = cb.id`;
   }
 
+  // ─────────────────────────────────────────────────────────────────────────
+  // Quy tắc tính KPI (cấu hình KPI Sale › Quy tắc tính KPI)
+  // ─────────────────────────────────────────────────────────────────────────
+  /** Gọi sau khi sửa dòng KPI / điều kiện hoặc chốt, mở chốt tháng. */
+  invalidateKpiRules() {
+    this.kpiCache = undefined;
+  }
+
+  /** Quy tắc tính KPI + tháng đã chốt. Chưa tạo bảng hoặc chưa khai → KPI_RULES_OFF (cách cũ). */
+  kpiRules(): Promise<KpiRuleSet> {
+    const c = this.kpiCache;
+    if (c && Date.now() - c.at < KPI_RULES_TTL) return c.data;
+    const data = this.loadKpiRules();
+    const entry = { at: Date.now(), data };
+    this.kpiCache = entry;
+    data.catch(() => {
+      if (this.kpiCache === entry) this.kpiCache = undefined;
+    });
+    return data;
+  }
+
+  /** Đã tạo 3 bảng quy tắc tính KPI chưa (SQL chạy tay khi deploy). */
+  async kpiTablesReady(): Promise<boolean> {
+    if (!this.kpiTables) {
+      const r = await this.prisma.$queryRaw<{ ok: boolean }[]>`
+        SELECT to_regclass('analytics_kpi_units') IS NOT NULL
+           AND to_regclass('analytics_kpi_rules') IS NOT NULL
+           AND to_regclass('analytics_kpi_locked_invoices') IS NOT NULL AS ok`;
+      this.kpiTables = !!r[0]?.ok;
+    }
+    return this.kpiTables;
+  }
+
+  private async loadKpiRules(): Promise<KpiRuleSet> {
+    if (!(await this.kpiTablesReady())) return KPI_RULES_OFF;
+    const [units, rules, lockedUnits] = await Promise.all([
+      this.prisma.$queryRaw<Omit<KpiRuleSet['units'][number], 'rules'>[]>`
+        SELECT k.id, k.priority, k.name, k.user_id AS "userId",
+               split_part(u.email, '@', 1) AS code,
+               t.id AS "teamId", t.name AS "teamName", k.is_active AS "isActive"
+        FROM analytics_kpi_units k
+        JOIN users u ON u.id = k.user_id
+        LEFT JOIN analytics_sale_team_members m ON m.user_id = u.id
+        LEFT JOIN analytics_sale_teams t ON t.id = m.team_id AND t.is_sale
+        ORDER BY k.priority, k.id`,
+      this.prisma.$queryRaw<
+        (KpiRuleSet['units'][number]['rules'][number] & { unitId: number })[]
+      >`
+        SELECT id, unit_id AS "unitId", COALESCE(seller_ids, '{}') AS "sellerIds",
+               COALESCE(sale_pic_ids, '{}') AS "salePicIds",
+               COALESCE(customer_group_ids, '{}') AS "customerGroupIds",
+               COALESCE(group_name_contains, '{}') AS "groupNameContains",
+               COALESCE(name_contains, '{}') AS "nameContains",
+               valid_from::text AS "validFrom", valid_to::text AS "validTo",
+               is_active AS "isActive"
+        FROM analytics_kpi_rules ORDER BY id`,
+      this.prisma.$queryRaw<KpiRuleSet['lockedUnits']>`
+        SELECT DISTINCT unit_id AS "unitId", year, month
+        FROM analytics_kpi_locked_invoices`,
+    ]);
+    return {
+      units: units.map((u) => ({
+        ...u,
+        rules: rules.filter((r) => r.unitId === u.id),
+      })),
+      lockedUnits: lockedUnits.filter((l) => l.unitId !== null),
+      lockedSql: lockedUnits.length
+        ? Prisma.sql`SELECT invoice_id, unit_id, rule_id FROM analytics_kpi_locked_invoices`
+        : null,
+    };
+  }
+
   /** Sản phẩm: ngành hàng, thương hiệu, danh mục, nhóm hiển thị, nhóm 2026 — dim_product. */
   prodCte(): Prisma.Sql {
     return Prisma.sql`
@@ -585,14 +670,22 @@ export class AnalyticsReportsService implements OnApplicationBootstrap {
   /**
    * CTE chung: cust, prod, seller, invx (hoá đơn đã lọc) và line (dòng hàng đã lọc).
    * dateCond dùng alias x.d (ngày VN của hoá đơn).
+   * invx có thêm team_id, team_name, owner_name (người được tính doanh số): trước
+   * 01/11/2026 là người bán + team của họ. kpiRules = true (Kinh Doanh, Định Kì): từ
+   * 01/11/2026 là dòng KPI khớp hoá đơn + team của nhân viên gắn dòng KPI.
    */
   async baseCtes(
     q: AnalyticsBusinessQueryDto,
     dateCond: Prisma.Sql,
+    opts: { kpiRules?: boolean } = {},
   ): Promise<Prisma.Sql> {
     const lake = await this.dataLakeReady();
+    const kpi = opts.kpiRules ? await this.kpiRules() : KPI_RULES_OFF;
     const teamCond = q.saleTeamId
       ? Prisma.sql`AND t.id = ${q.saleTeamId}`
+      : Prisma.empty;
+    const kpiCtes = kpiRulesOn(kpi)
+      ? Prisma.sql`${kpiOwnerCtes(kpi)},`
       : Prisma.empty;
 
     const custConds: Prisma.Sql[] = [];
@@ -619,12 +712,31 @@ export class AnalyticsReportsService implements OnApplicationBootstrap {
     const okExpr = (col: Prisma.Sql) =>
       Prisma.sql`(lower(COALESCE(${col}, '')) <> lower('Đã hủy'))`;
 
+    const unitTeamCond = q.saleTeamId
+      ? Prisma.sql`AND u.team_id = ${q.saleTeamId}`
+      : Prisma.empty;
+    const kpiInvoices = kpiRulesOn(kpi)
+      ? Prisma.sql`
+        UNION ALL
+        SELECT i.id, i.code, (i."purchaseDate" + interval '7 hour')::date AS d,
+               ROUND(COALESCE(i."totalAmount", 0))::float8 AS total,
+               ${okExpr(Prisma.sql`i."statusValue"`)} AS ok,
+               c.code AS customer_code, true AS is_new,
+               u.team_id, u.team_name, u.name AS owner_name
+        FROM kpi_own o
+        JOIN kpi_unit u ON u.id = o.unit_id AND u.team_id IS NOT NULL ${unitTeamCond}
+        JOIN invoices i ON i.id = o.invoice_id
+        LEFT JOIN customers c ON c.id = i."customerId"
+        WHERE ${ACTIVE_CUSTOMER}`
+      : Prisma.empty;
+
     const oldInvoices = lake
       ? Prisma.sql`
         UNION ALL
         SELECT NULL::int AS id, o.code, (o."purchaseDate" + interval '7 hour')::date AS d,
                ROUND(COALESCE(o.total, 0))::float8 AS total, ${okExpr(Prisma.sql`o."statusValue"`)} AS ok,
-               c.code AS customer_code, false AS is_new
+               c.code AS customer_code, false AS is_new,
+               s.team_id, s.team_name, s.owner_name
         FROM data_lake.invoice o
         JOIN seller s ON s.kiot_viet_id::text = o."soldById"
         LEFT JOIN customers c ON c.code = o."customerCode"
@@ -650,8 +762,10 @@ export class AnalyticsReportsService implements OnApplicationBootstrap {
     return Prisma.sql`
       ${mark}
       ${this.prodCte()},
+      ${kpiCtes}
       seller AS (
-        SELECT u.id AS user_id, u.kiot_viet_id
+        SELECT u.id AS user_id, u.kiot_viet_id,
+               t.id AS team_id, t.name AS team_name, u.name AS owner_name
         FROM analytics_sale_team_members m
         JOIN analytics_sale_teams t ON t.id = m.team_id AND t.is_sale ${teamCond}
         JOIN users u ON u.id = m.user_id
@@ -659,19 +773,21 @@ export class AnalyticsReportsService implements OnApplicationBootstrap {
       inv_all AS (
         SELECT i.id, i.code, (i."purchaseDate" + interval '7 hour')::date AS d,
                ROUND(COALESCE(i."totalAmount", 0))::float8 AS total, ${okExpr(Prisma.sql`i."statusValue"`)} AS ok,
-               c.code AS customer_code, true AS is_new
+               c.code AS customer_code, true AS is_new,
+               s.team_id, s.team_name, s.owner_name
         FROM invoices i
         JOIN seller s ON s.user_id = i."soldById"
         LEFT JOIN customers c ON c.id = i."customerId"
-        WHERE i.status <> 2 AND ${ACTIVE_CUSTOMER}
+        WHERE i.status <> 2 AND ${ACTIVE_CUSTOMER} ${kpiOldInvoiceCond(kpi)}
         ${oldInvoices}
+        ${kpiInvoices}
       ),
       inv_rng AS (
         SELECT * FROM inv_all x
         WHERE x.d >= ${CALENDAR_START}::date AND x.d <= ${todayVn()}::date AND ${dateCond}
       ),
       ${this.inactiveLineCtes('inv_rng', lake)},
-      inv_raw AS (${this.activeInvoiceSelect('inv_rng', lake, ['id', 'code', 'd', 'total', 'ok', 'customer_code', 'is_new'])}),
+      inv_raw AS (${this.activeInvoiceSelect('inv_rng', lake, ['id', 'code', 'd', 'total', 'ok', 'customer_code', 'is_new', 'team_id', 'team_name', 'owner_name'])}),
       ${this.custCte(Prisma.sql`c.code IN (SELECT customer_code FROM inv_raw WHERE customer_code IS NOT NULL)`)},
       invx AS (
         SELECT x.*, cu.parent_name, cu.customer_type, cu.is_vip, cu.region
@@ -832,7 +948,7 @@ export class AnalyticsReportsService implements OnApplicationBootstrap {
     }
     const rows = await this.q<(AggRow & { src: string; win: string })[]>(
       Prisma.sql`
-      WITH ${await this.baseCtes(q, anyDate)}
+      WITH ${await this.baseCtes(q, anyDate, { kpiRules: true })}
       ${Prisma.join(parts, ' UNION ALL ')}`,
     );
     const pickRows = (src: string, win: string) =>

@@ -6157,6 +6157,58 @@ model AnalyticsKpiSaleRepRule {
   @@map("analytics_kpi_sale_rep_rules")
 }
 
+// Dòng KPI (từ 01/11/2026): tên hiển thị + nhân viên gắn chỉ tiêu. Hoá đơn thuộc dòng
+// xếp trên (priority nhỏ) đầu tiên khớp — xem src/reports/analytics/analytics-kpi-rules.ts.
+model AnalyticsKpiUnit {
+  id        Int                @id @default(autoincrement())
+  priority  Int                @default(0)
+  name      String
+  userId    Int                @unique @map("user_id")
+  isActive  Boolean            @default(true) @map("is_active")
+  note      String?
+  createdAt DateTime           @default(now()) @map("created_at")
+  updatedAt DateTime           @default(now()) @updatedAt @map("updated_at")
+  rules     AnalyticsKpiRule[]
+
+  @@map("analytics_kpi_units")
+}
+
+// Điều kiện của dòng KPI: các ô phải cùng đúng (ô trống = không xét); các điều kiện
+// trong cùng dòng KPI nối bằng HOẶC.
+model AnalyticsKpiRule {
+  id                Int              @id @default(autoincrement())
+  unitId            Int              @map("unit_id")
+  sellerIds         Int[]            @default([]) @map("seller_ids")
+  salePicIds        Int[]            @default([]) @map("sale_pic_ids")
+  customerGroupIds  Int[]            @default([]) @map("customer_group_ids")
+  groupNameContains String[]         @default([]) @map("group_name_contains")
+  nameContains      String[]         @default([]) @map("name_contains")
+  validFrom         DateTime?        @map("valid_from") @db.Date
+  validTo           DateTime?        @map("valid_to") @db.Date
+  isActive          Boolean          @default(true) @map("is_active")
+  note              String?
+  createdAt         DateTime         @default(now()) @map("created_at")
+  updatedAt         DateTime         @default(now()) @updatedAt @map("updated_at")
+  unit              AnalyticsKpiUnit @relation(fields: [unitId], references: [id], onDelete: Cascade)
+
+  @@index([unitId])
+  @@map("analytics_kpi_rules")
+}
+
+// Chốt KPI tháng: mỗi hoá đơn thuộc dòng KPI nào (unit_id trống = không thuộc dòng nào).
+model AnalyticsKpiLockedInvoice {
+  invoiceId Int      @id @map("invoice_id")
+  year      Int
+  month     Int
+  unitId    Int?     @map("unit_id")
+  ruleId    Int?     @map("rule_id")
+  lockedBy  Int?     @map("locked_by")
+  lockedAt  DateTime @default(now()) @map("locked_at")
+
+  @@index([year, month])
+  @@map("analytics_kpi_locked_invoices")
+}
+
 // Điều kiện "tính thu nhập" (DAX invoice_detail[check_logic]).
 model AnalyticsKpiIncomeRule {
   id            Int      @id @default(autoincrement())
@@ -6701,7 +6753,7 @@ model NewProductPriceConfig {
 }
 
 /// Phiếu thay đổi giá sản phẩm (luồng Lark "Thay Đổi Giá Sản Phẩm").
-/// Chỉ giá bán: PROPOSAL → CHIEF_ACCOUNTANT → DATA → DONE; có giá vốn: thêm bước CEO trước DATA.
+/// Mọi phiếu: PROPOSAL → CHIEF_ACCOUNTANT → CEO → DATA → DONE.
 model PriceChangeTicket {
   id             Int       @id @default(autoincrement())
   code           String    @unique // TDG000001
@@ -6713,7 +6765,7 @@ model PriceChangeTicket {
   status         String    @default("UNDER_REVIEW") // UNDER_REVIEW|APPROVED|REJECTED
   stageEnteredAt DateTime  @default(now()) @map("stage_entered_at")
 
-  hasCost        Boolean   @default(false) @map("has_cost") // có đổi giá vốn → cần CEO duyệt
+  hasCost        Boolean   @default(false) @map("has_cost") // có đổi giá vốn
   hasSale        Boolean   @default(false) @map("has_sale")
   costBranchIds  Json      @default("[]") @map("cost_branch_ids") // [branchId] — cột giá vốn
   priceBookIds   Json      @default("[]") @map("price_book_ids") // [priceBookId], 0 = Bảng giá chung (product.basePrice)

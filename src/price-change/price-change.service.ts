@@ -30,7 +30,8 @@ import {
   computeStatus,
   nextStage,
   resolveAccess,
-  stagePath,
+  STAGE_PATH,
+  statusWhere,
   submitBlockReason,
 } from './price-change.rules';
 import { summarizeItems } from './price-change.calc';
@@ -145,7 +146,7 @@ export class PriceChangeService {
     }
     if (!opts.ignoreStages && query.stages?.length)
       and.push({ stage: { in: query.stages } });
-    if (query.statuses?.length) and.push({ status: { in: query.statuses } });
+    if (query.statuses?.length) and.push(statusWhere(query.statuses));
     if (query.types?.length) {
       const or: Prisma.PriceChangeTicketWhereInput[] = [];
       if (query.types.includes('COST')) or.push({ hasCost: true });
@@ -295,7 +296,7 @@ export class PriceChangeService {
       ...columns(ticket),
       items,
       summary: summarizeItems(items),
-      path: stagePath(ticket.hasCost),
+      path: STAGE_PATH,
       access: {
         ...access,
         submitBlockReason: access.actions.includes(PC_ACTION.SUBMIT)
@@ -696,7 +697,7 @@ export class PriceChangeService {
       role === 'KTT' ? PC_EVENT.KTT_DECIDED : PC_EVENT.CEO_DECIDED;
 
     if (dto.decision === PC_DECISION.APPROVED) {
-      const toStage = nextStage(ticket.stage, ticket.hasCost)!;
+      const toStage = nextStage(ticket.stage)!;
       await this.transition(
         ticket,
         user,

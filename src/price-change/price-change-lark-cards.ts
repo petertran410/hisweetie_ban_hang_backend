@@ -163,7 +163,7 @@ export function buildTicketCard(
       ask = 'Đề nghị Kế toán trưởng kiểm tra và duyệt thay đổi giá.';
       break;
     case 'TO_CEO':
-      title = 'CEO duyệt thay đổi giá vốn';
+      title = 'CEO duyệt thay đổi giá';
       ask = 'Kế toán trưởng đã duyệt. Đề nghị CEO duyệt thay đổi giá.';
       break;
     case 'TO_DATA':
@@ -296,8 +296,8 @@ export function buildGroupReply(kind: PcNotifyKind, ctx: GroupReplyContext) {
       ];
       break;
     case 'TO_CEO':
-      title = 'CEO duyệt thay đổi giá vốn';
-      lines = [`${by} đã duyệt.`, 'Đề nghị CEO duyệt thay đổi giá vốn.'];
+      title = 'CEO duyệt thay đổi giá';
+      lines = [`${by} đã duyệt.`, 'Đề nghị CEO duyệt thay đổi giá.'];
       break;
     case 'TO_DATA':
       title = 'Phòng Dữ Liệu áp dụng thay đổi giá';
