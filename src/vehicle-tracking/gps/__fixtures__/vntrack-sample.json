@@ -1,0 +1,59 @@
+{
+  "_note": "Bắt thật 29/11 (vntrackgps-monitor/evidence/poll-60s.json), customerid gốc; đã bỏ token/sđt/email/account/simcard, tên tài xế. emptyWithoutBrowserHeaders: body thật khi gọi server-side thiếu header trình duyệt.",
+  "customerDeviceAndGpsoneJsonp": "jsonp133292({\"limitnum\":800,\"records\":[{\"chargestatus\":1,\"enginehood\":-1,\"fuel\":\"\",\"devicetype\":\"VN09F-4G\",\"fuelpercentage\":\"\",\"hearttime\":1795944974000,\"hasobd\":false,\"locationstatus\":0,\"humidity\":\"\",\"lockstatus\":-1,\"block\":false,\"temperaturetime\":\"\",\"acctime\":1795853097000,\"lat\":10.771108,\"oilpowerstatus\":1,\"icontype\":23,\"rightfront\":-1,\"expiretime\":1804780799000,\"lng\":106.622602,\"odometer\":9400944,\"groupid\":0,\"externalpower\":-1,\"trunkdoor\":-1,\"overspeed\":80,\"leftfront\":-1,\"carnumber\":\"\",\"hastirePressure\":false,\"hasrecord\":false,\"airconditiontime\":0,\"gpstime\":1795856129000,\"defencestatus\":0,\"status\":\"00060400000000000000000000000000\",\"temperaturelist\":[],\"rightrear\":-1,\"displaybubblefield\":[],\"lockmechanical\":-1,\"battery\":\"100%\",\"speed\":0,\"engineidlestarttime\":0,\"leftrear\":-1,\"engineidlestatus\":0,\"temperature\":\"\",\"course\":224,\"validate\":true,\"airconditionstatus\":-1,\"todaymileage\":0,\"accstatus\":0,\"systime\":1795855991000,\"deviceid\":2411776,\"fueltime\":\"\",\"doorstatus\":-1,\"imei\":\"860000000000017\",\"devicename\":\"16H5-2366 (TX)\",\"fuelconsumption\":8},{\"chargestatus\":-1,\"enginehood\":-1,\"fuel\":\"\",\"devicetype\":\"VN08F-4G\",\"fuelpercentage\":\"\",\"hearttime\":1795944926000,\"hasobd\":false,\"locationstatus\":0,\"humidity\":\"\",\"lockstatus\":-1,\"block\":false,\"temperaturetime\":\"\",\"acctime\":0,\"lat\":10.771197,\"oilpowerstatus\":-1,\"icontype\":24,\"rightfront\":-1,\"expiretime\":1803571199000,\"lng\":106.622512,\"odometer\":61356393,\"groupid\":0,\"externalpower\":-1,\"trunkdoor\":-1,\"overspeed\":80,\"leftfront\":-1,\"carnumber\":\"\",\"hastirePressure\":false,\"hasrecord\":false,\"airconditiontime\":0,\"gpstime\":1795878527000,\"defencestatus\":-1,\"status\":\"00060400000000000000000000000000\",\"temperaturelist\":[],\"rightrear\":-1,\"displaybubblefield\":[],\"lockmechanical\":-1,\"speed\":0,\"engineidlestarttime\":0,\"leftrear\":-1,\"engineidlestatus\":0,\"temperature\":\"\",\"course\":0,\"validate\":true,\"airconditionstatus\":-1,\"todaymileage\":0,\"accstatus\":-1,\"systime\":1795859097000,\"deviceid\":1276100,\"fueltime\":\"\",\"doorstatus\":-1,\"imei\":\"355468590639167\",\"devicename\":\"29D-132.16 (TX)\",\"fuelconsumption\":8},{\"chargestatus\":-1,\"enginehood\":-1,\"fuel\":\"\",\"devicetype\":\"VN08F-4G\",\"fuelpercentage\":\"\",\"hearttime\":1795944969000,\"hasobd\":false,\"locationstatus\":0,\"humidity\":\"\",\"lockstatus\":-1,\"block\":false,\"temperaturetime\":\"\",\"acctime\":0,\"lat\":10.771293,\"oilpowerstatus\":-1,\"icontype\":24,\"rightfront\":-1,\"expiretime\":1803571199000,\"lng\":106.622924,\"odometer\":54681914,\"groupid\":0,\"externalpower\":-1,\"trunkdoor\":-1,\"overspeed\":80,\"leftfront\":-1,\"carnumber\":\"\",\"hastirePressure\":false,\"hasrecord\":false,\"airconditiontime\":0,\"gpstime\":1795871111000,\"defencestatus\":-1,\"status\":\"00060400000000000000000000000000\",\"temperaturelist\":[],\"rightrear\":-1,\"displaybubblefield\":[],\"lockmechanical\":-1,\"speed\":0,\"engineidlestarttime\":0,\"leftrear\":-1,\"engineidlestatus\":0,\"temperature\":\"\",\"course\":25,\"validate\":true,\"airconditionstatus\":-1,\"todaymileage\":0,\"accstatus\":-1,\"systime\":1795859030000,\"deviceid\":1276225,\"fueltime\":\"\",\"doorstatus\":-1,\"imei\":\"355468590594073\",\"devicename\":\"29D-133.19 (TX)\",\"fuelconsumption\":8},{\"chargestatus\":-1,\"enginehood\":-1,\"fuel\":\"\",\"devicetype\":\"VN08F-4G\",\"fuelpercentage\":\"\",\"hearttime\":1795944913000,\"hasobd\":false,\"locationstatus\":0,\"humidity\":\"\",\"lockstatus\":-1,\"block\":false,\"temperaturetime\":\"\",\"acctime\":0,\"lat\":10.770393,\"oilpowerstatus\":-1,\"icontype\":22,\"rightfront\":-1,\"expiretime\":1823788799000,\"lng\":106.622653,\"odometer\":13810444,\"groupid\":0,\"externalpower\":-1,\"trunkdoor\":-1,\"overspeed\":80,\"leftfront\":-1,\"carnumber\":\"\",\"hastirePressure\":false,\"hasrecord\":false,\"airconditiontime\":0,\"gpstime\":1795931732000,\"defencestatus\":-1,\"status\":\"00060400000000000000000000000000\",\"temperaturelist\":[],\"rightrear\":-1,\"displaybubblefield\":[],\"lockmechanical\":-1,\"speed\":0,\"engineidlestarttime\":0,\"leftrear\":-1,\"engineidlestatus\":0,\"temperature\":\"\",\"course\":69,\"validate\":true,\"airconditionstatus\":-1,\"todaymileage\":0,\"accstatus\":-1,\"systime\":1795855896000,\"deviceid\":2213171,\"fueltime\":\"\",\"doorstatus\":-1,\"imei\":\"355468592471080\",\"devicename\":\"30M - 522.18 (TX)\",\"fuelconsumption\":8},{\"chargestatus\":-1,\"enginehood\":-1,\"fuel\":\"\",\"devicetype\":\"VN08F-4G\",\"fuelpercentage\":\"\",\"hearttime\":1795944901000,\"hasobd\":false,\"locationstatus\":0,\"humidity\":\"\",\"lockstatus\":-1,\"block\":false,\"temperaturetime\":\"\",\"acctime\":0,\"lat\":10.771087,\"oilpowerstatus\":-1,\"icontype\":23,\"rightfront\":-1,\"expiretime\":1826639999000,\"lng\":106.622679,\"odometer\":21967138,\"groupid\":0,\"externalpower\":-1,\"trunkdoor\":-1,\"overspeed\":80,\"leftfront\":-1,\"carnumber\":\"\",\"hastirePressure\":false,\"hasrecord\":false,\"airconditiontime\":0,\"gpstime\":1795857953000,\"defencestatus\":-1,\"status\":\"00060400000000000000000000000000\",\"temperaturelist\":[],\"rightrear\":-1,\"displaybubblefield\":[],\"lockmechanical\":-1,\"speed\":0,\"engineidlestarttime\":0,\"leftrear\":-1,\"engineidlestatus\":0,\"temperature\":\"\",\"course\":25,\"validate\":true,\"airconditionstatus\":-1,\"todaymileage\":0,\"accstatus\":-1,\"systime\":1795857781000,\"deviceid\":2213061,\"fueltime\":\"\",\"doorstatus\":-1,\"imei\":\"355468592470843\",\"devicename\":\"71H4 - 8700 (TX)\",\"fuelconsumption\":8}],\"excessflag\":false,\"servertime\":1795945063868,\"groups\":[],\"errorcode\":0})",
+  "monitorJsonp": "jsonp535464({\"limitnum\":800,\"records\":[{\"chargestatus\":1,\"enginehood\":-1,\"temperaturelist\":[],\"fuel\":\"\",\"rightrear\":-1,\"lockmechanical\":-1,\"battery\":\"100%\",\"speed\":0,\"engineidlestarttime\":0,\"fuelpercentage\":\"\",\"leftrear\":-1,\"hearttime\":1795944974000,\"engineidlestatus\":0,\"locationstatus\":0,\"temperature\":\"\",\"course\":224,\"humidity\":\"\",\"lockstatus\":-1,\"block\":false,\"temperaturetime\":\"\",\"acctime\":1795853097000,\"lat\":10.771108,\"oilpowerstatus\":1,\"rightfront\":-1,\"airconditionstatus\":-1,\"todaymileage\":0,\"lng\":106.622602,\"odometer\":9400944,\"externalpower\":-1,\"accstatus\":0,\"systime\":1795855991000,\"trunkdoor\":-1,\"deviceid\":2411776,\"fueltime\":\"\",\"doorstatus\":-1,\"leftfront\":-1,\"fuelconsumption\":8,\"airconditiontime\":0,\"gpstime\":1795856129000,\"defencestatus\":0,\"status\":\"00060400000000000000000000000000\"},{\"chargestatus\":-1,\"enginehood\":-1,\"temperaturelist\":[],\"fuel\":\"\",\"rightrear\":-1,\"lockmechanical\":-1,\"speed\":0,\"engineidlestarttime\":0,\"fuelpercentage\":\"\",\"leftrear\":-1,\"hearttime\":1795944926000,\"engineidlestatus\":0,\"locationstatus\":0,\"temperature\":\"\",\"course\":0,\"humidity\":\"\",\"lockstatus\":-1,\"block\":false,\"temperaturetime\":\"\",\"acctime\":0,\"lat\":10.771197,\"oilpowerstatus\":-1,\"rightfront\":-1,\"airconditionstatus\":-1,\"todaymileage\":0,\"lng\":106.622512,\"odometer\":61356393,\"externalpower\":-1,\"accstatus\":-1,\"systime\":1795859097000,\"trunkdoor\":-1,\"deviceid\":1276100,\"fueltime\":\"\",\"doorstatus\":-1,\"leftfront\":-1,\"fuelconsumption\":8,\"airconditiontime\":0,\"gpstime\":1795878527000,\"defencestatus\":-1,\"status\":\"00060400000000000000000000000000\"},{\"chargestatus\":-1,\"enginehood\":-1,\"temperaturelist\":[],\"fuel\":\"\",\"rightrear\":-1,\"lockmechanical\":-1,\"speed\":0,\"engineidlestarttime\":0,\"fuelpercentage\":\"\",\"leftrear\":-1,\"hearttime\":1795944969000,\"engineidlestatus\":0,\"locationstatus\":0,\"temperature\":\"\",\"course\":25,\"humidity\":\"\",\"lockstatus\":-1,\"block\":false,\"temperaturetime\":\"\",\"acctime\":0,\"lat\":10.771293,\"oilpowerstatus\":-1,\"rightfront\":-1,\"airconditionstatus\":-1,\"todaymileage\":0,\"lng\":106.622924,\"odometer\":54681914,\"externalpower\":-1,\"accstatus\":-1,\"systime\":1795859030000,\"trunkdoor\":-1,\"deviceid\":1276225,\"fueltime\":\"\",\"doorstatus\":-1,\"leftfront\":-1,\"fuelconsumption\":8,\"airconditiontime\":0,\"gpstime\":1795871111000,\"defencestatus\":-1,\"status\":\"00060400000000000000000000000000\"},{\"chargestatus\":-1,\"enginehood\":-1,\"temperaturelist\":[],\"fuel\":\"\",\"rightrear\":-1,\"lockmechanical\":-1,\"speed\":0,\"engineidlestarttime\":0,\"fuelpercentage\":\"\",\"leftrear\":-1,\"hearttime\":1795944913000,\"engineidlestatus\":0,\"locationstatus\":0,\"temperature\":\"\",\"course\":69,\"humidity\":\"\",\"lockstatus\":-1,\"block\":false,\"temperaturetime\":\"\",\"acctime\":0,\"lat\":10.770393,\"oilpowerstatus\":-1,\"rightfront\":-1,\"airconditionstatus\":-1,\"todaymileage\":0,\"lng\":106.622653,\"odometer\":13810444,\"externalpower\":-1,\"accstatus\":-1,\"systime\":1795855896000,\"trunkdoor\":-1,\"deviceid\":2213171,\"fueltime\":\"\",\"doorstatus\":-1,\"leftfront\":-1,\"fuelconsumption\":8,\"airconditiontime\":0,\"gpstime\":1795931732000,\"defencestatus\":-1,\"status\":\"00060400000000000000000000000000\"},{\"chargestatus\":-1,\"enginehood\":-1,\"temperaturelist\":[],\"fuel\":\"\",\"rightrear\":-1,\"lockmechanical\":-1,\"speed\":0,\"engineidlestarttime\":0,\"fuelpercentage\":\"\",\"leftrear\":-1,\"hearttime\":1795944901000,\"engineidlestatus\":0,\"locationstatus\":0,\"temperature\":\"\",\"course\":25,\"humidity\":\"\",\"lockstatus\":-1,\"block\":false,\"temperaturetime\":\"\",\"acctime\":0,\"lat\":10.771087,\"oilpowerstatus\":-1,\"rightfront\":-1,\"airconditionstatus\":-1,\"todaymileage\":0,\"lng\":106.622679,\"odometer\":21967138,\"externalpower\":-1,\"accstatus\":-1,\"systime\":1795857781000,\"trunkdoor\":-1,\"deviceid\":2213061,\"fueltime\":\"\",\"doorstatus\":-1,\"leftfront\":-1,\"fuelconsumption\":8,\"airconditiontime\":0,\"gpstime\":1795857953000,\"defencestatus\":-1,\"status\":\"00060400000000000000000000000000\"}],\"excessflag\":false,\"servertime\":1795945073947,\"errorcode\":0})",
+  "treecustomer": {
+    "record": [
+      {
+        "role": 0,
+        "pid": 905991,
+        "ownnum": 6,
+        "type": 2,
+        "hadchild": false,
+        "totalnum": 6,
+        "isread": 0,
+        "name": "a phương",
+        "roletype": 2,
+        "id": 1247909
+      },
+      {
+        "role": 0,
+        "pid": 905991,
+        "ownnum": 1,
+        "type": 2,
+        "hadchild": false,
+        "totalnum": 1,
+        "isread": 0,
+        "name": "Anh.Toàn",
+        "roletype": 2,
+        "id": 1248586
+      }
+    ],
+    "errorcode": 0
+  },
+  "treeCustomerDetail": {
+    "record": {
+      "role": 0,
+      "timezone": 420,
+      "zsimportpoint": 0,
+      "monthpoint": 0,
+      "type": 1,
+      "hadchild": true,
+      "childcount": 2,
+      "lifelongpoint": 0,
+      "totalnum": 12,
+      "block": false,
+      "roletype": 1,
+      "id": 905991,
+      "createtime": 1675478771000,
+      "ownnum": 5,
+      "isread": 0,
+      "importpoint": 0,
+      "customerid": 905991,
+      "name": "Anh Toàn",
+      "isdemo": 0
+    },
+    "errorcode": 0
+  },
+  "emptyWithoutBrowserHeaders": "{\"errorcode\":0}"
+}

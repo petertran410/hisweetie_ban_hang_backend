@@ -13,6 +13,7 @@ import {
 } from 'class-validator';
 import { Type } from 'class-transformer';
 import { CustomerAddressDto } from './customer-address.dto';
+import { CustomerCarrierLinkDto } from './customer-carrier-link.dto';
 
 export class CreateCustomerDto {
   @IsOptional() @IsString() code?: string;
@@ -54,6 +55,12 @@ export class CreateCustomerDto {
   @IsInt({ message: 'Sale PIC không hợp lệ' })
   @Type(() => Number)
   salePicId?: number;
+  /** Chành xe gắn với khách (1 chành mặc định); không gửi = không đổi, [] = bỏ hết */
+  @IsOptional()
+  @IsArray()
+  @ValidateNested({ each: true })
+  @Type(() => CustomerCarrierLinkDto)
+  carriers?: CustomerCarrierLinkDto[];
   @IsArray()
   @ArrayMinSize(1, { message: 'Phải có ít nhất 1 địa chỉ giao hàng' })
   @ValidateNested({ each: true })

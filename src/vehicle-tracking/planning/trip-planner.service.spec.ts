@@ -1,0 +1,458 @@
+import { DELIVERY_TRIP_CHANGED_EVENT } from '../vehicle-tracking.types';
+import { TripPlannerService } from './trip-planner.service';
+
+const DEPART = new Date('2026-11-30T03:00:00Z'); // 10:00 giờ VN
+
+const customer = (id: number, extra: Record<string, unknown> = {}) => ({
+  id,
+  name: `Khách ${id}`,
+  addresses: [
+    {
+      id: id * 100,
+      address: `${id} Lê Lợi`,
+      isDefault: true,
+      wardName: 'Phường Bến Thành',
+      districtName: 'Quận 1',
+      cityName: 'Thành phố Hồ Chí Minh',
+      newWardName: null,
+      newCityName: null,
+      latitude: 10.77 + id / 1000,
+      longitude: 106.7,
+      geocodePrecision: 'EXACT',
+      geocodeProvider: 'trackasia',
+    },
+  ],
+  ...extra,
+});
+
+function setup() {
+  const trip = {
+    id: 5,
+    packingLoadingId: 9,
+    branchId: 1,
+    status: 'planned',
+    plannedDepartAt: DEPART,
+    actualDepartAt: null,
+    routingProfile: 'truck',
+    etaUpdatedAt: null as Date | null,
+  };
+  const rows = [
+    {
+      invoice: { id: 1, status: 6, delivery: null, customer: customer(1) },
+      consignment: null,
+    },
+    // chọn giao chành nhưng chành không còn
+    {
+      invoice: {
+        id: 2,
+        status: 6,
+        deliveryMode: 'carrier',
+        deliveryCarrier: null,
+        delivery: { oldCityName: 'Tỉnh Nghệ An', address: 'x' },
+        customer: customer(2),
+      },
+      consignment: null,
+    },
+    // đã giao → bỏ
+    {
+      invoice: { id: 3, status: 7, delivery: null, customer: customer(3) },
+      consignment: null,
+    },
+    // chưa có toạ độ → geocode + ghi ngược
+    {
+      invoice: null,
+      consignment: {
+        id: 4,
+        status: 4,
+        delivery: null,
+        customer: customer(4, {
+          addresses: [
+            {
+              ...customer(4).addresses[0],
+              latitude: null,
+              longitude: null,
+              geocodePrecision: null,
+              geocodeProvider: null,
+            },
+          ],
+        }),
+      },
+    },
+  ];
+  const prisma: any = {
+    deliveryTrip: {
+      findUnique: jest.fn(async () => trip),
+      update: jest.fn(async () => trip),
+    },
+    branch: {
+      findUnique: jest.fn(async () => ({
+        id: 1,
+        name: 'Kho Sài Gòn',
+        code: 'KHO_SG',
+        address: 'Kho',
+        latitude: 10.7712,
+        longitude: 106.6228,
+      })),
+    },
+    packingLoadingInvoice: { findMany: jest.fn(async () => rows) },
+    customerAddress: { update: jest.fn(async () => ({})) },
+    vehicleTrackingRuntime: { findUnique: jest.fn(async () => null) },
+    deliveryTripStop: {
+      deleteMany: jest.fn(async () => ({})),
+      createMany: jest.fn(async () => ({})),
+      update: jest.fn(async () => ({})),
+      findMany: jest.fn(async () => []),
+    },
+    $transaction: jest.fn(async (ops: unknown[]) => Promise.all(ops)),
+  };
+  const routing: any = {
+    matrix: jest.fn(async (_p: string, points: unknown[]) => ({
+      durations: points.map((_a, i) =>
+        points.map((_b, j) => (i === j ? 0 : 600 + 60 * Math.abs(i - j))),
+      ),
+      distances: points.map((_a, i) =>
+        points.map((_b, j) => (i === j ? 0 : 3000 + 100 * (i + j))),
+      ),
+    })),
+    directions: jest.fn(async (_p: string, points: unknown[]) => ({
+      polyline: 'poly',
+      legs: points.slice(1).map(() => ({ distanceM: 3000, durationS: 600 })),
+    })),
+    vrpOrder: jest.fn(async (_p: string, _m: unknown, serviceS: number[]) =>
+      serviceS.map((_x, i) => serviceS.length - i),
+    ),
+  };
+  const geocoder: any = {
+    geocode: jest.fn(async () => ({
+      lat: 10.8,
+      lng: 106.71,
+      precision: 'WARD',
+    })),
+  };
+  const realtime: any = { emitVehicleTracking: jest.fn() };
+  const svc = new TripPlannerService(prisma, routing, geocoder, realtime);
+  jest.spyOn((svc as any).logger, 'warn').mockImplementation(() => undefined);
+  jest.spyOn((svc as any).logger, 'error').mockImplementation(() => undefined);
+  return { svc, prisma, routing, geocoder, realtime, trip };
+}
+
+describe('TripPlannerService', () => {
+  it('lập kế hoạch: kho đầu/cuối, điểm cờ sau kho về, bỏ hoá đơn đã giao, geocode ghi ngược', async () => {
+    const { svc, prisma, routing, geocoder, realtime } = setup();
+    await svc.replan(5);
+
+    expect(geocoder.geocode).toHaveBeenCalledTimes(1);
+    expect(prisma.customerAddress.update).toHaveBeenCalledWith({
+      where: { id: 400 },
+      data: expect.objectContaining({
+        latitude: 10.8,
+        longitude: 106.71,
+        geocodePrecision: 'WARD',
+        geocodeProvider: 'trackasia',
+      }),
+    });
+    expect(routing.matrix).toHaveBeenCalledWith('truck', expect.any(Array));
+    expect(routing.matrix.mock.calls[0][1]).toHaveLength(3); // kho + 2 điểm
+    const path = routing.directions.mock.calls[0][1];
+    expect(path).toHaveLength(4);
+    expect(path[0]).toEqual(path[3]); // về đúng kho
+
+    const data = prisma.deliveryTripStop.createMany.mock.calls[0][0].data;
+    expect(data.map((r: any) => [r.seq, r.kind, r.flag ?? null])).toEqual([
+      [0, 'depot_out', null],
+      [1, 'customer', null],
+      [2, 'customer', null],
+      [3, 'depot_in', null],
+      [4, 'carrier', 'no_carrier'],
+    ]);
+    expect(data.flatMap((r: any) => r.invoiceIds ?? [])).not.toContain(3);
+    const approx = data.find((r: any) => r.consignmentIds?.includes(4));
+    expect(approx.geocodeStatus).toBe('approx');
+    // ETA: rời kho 10:00, chặng 600s, dừng trả hàng 10' (DEFAULT_DWELL_MIN)
+    expect(data[0].plannedDepartAt).toEqual(DEPART);
+    expect(data[1].plannedArriveAt).toEqual(
+      new Date(DEPART.getTime() + 600_000),
+    );
+    expect(data[1].plannedDepartAt).toEqual(
+      new Date(DEPART.getTime() + 1_200_000),
+    );
+
+    const tripUpdate = prisma.deliveryTrip.update.mock.calls.at(-1)[0].data;
+    expect(tripUpdate).toMatchObject({
+      planStatus: 'partial',
+      planError: '1 điểm chành không còn',
+      routeGeometry: 'poly',
+      plannedDistanceM: 9000,
+    });
+    expect(realtime.emitVehicleTracking).toHaveBeenCalledWith(
+      1,
+      DELIVERY_TRIP_CHANGED_EVENT,
+      {
+        tripId: 5,
+        branchId: 1,
+      },
+    );
+  });
+
+  it('điểm giao theo lựa chọn trên chứng từ: hoá đơn / ký gửi giao chành hoặc trực tiếp; chưa chọn → tận nơi', async () => {
+    const { svc, prisma, geocoder } = setup();
+    const carrier = (id: number, branchId: number) => ({
+      id,
+      name: `Chành ${id}`,
+      pickupAddress: `Bến ${id}`,
+      latitude: 21 + id / 100,
+      longitude: 105.8,
+      branchId,
+    });
+    prisma.packingLoadingInvoice.findMany.mockResolvedValue([
+      // Khách HCM nhưng hoá đơn chọn giao chành → điểm chành
+      {
+        invoice: {
+          id: 1,
+          status: 6,
+          deliveryMode: 'carrier',
+          deliveryCarrier: carrier(7, 1),
+          delivery: null,
+          customer: customer(1),
+        },
+        consignment: null,
+      },
+      // Khách có chành nhưng hoá đơn chọn giao trực tiếp → điểm khách
+      {
+        invoice: {
+          id: 2,
+          status: 6,
+          deliveryMode: 'direct',
+          deliveryCarrier: null,
+          delivery: null,
+          customer: customer(2),
+        },
+        consignment: null,
+      },
+      // Ký gửi chọn giao chành → điểm chành; ký gửi cũ (chưa chọn) → tận nơi
+      {
+        invoice: null,
+        consignment: {
+          id: 3,
+          status: 4,
+          deliveryMode: 'carrier',
+          deliveryCarrier: carrier(10, 1),
+          delivery: null,
+          customer: customer(3),
+        },
+      },
+      {
+        invoice: null,
+        consignment: {
+          id: 4,
+          status: 4,
+          deliveryMode: null,
+          deliveryCarrier: null,
+          delivery: null,
+          customer: customer(4),
+        },
+      },
+    ]);
+    await svc.replan(5);
+    expect(geocoder.geocode).not.toHaveBeenCalled();
+    const data = prisma.deliveryTripStop.createMany.mock.calls[0][0].data;
+    const route = data.filter(
+      (r: any) => r.kind !== 'depot_out' && r.kind !== 'depot_in',
+    );
+    expect(
+      route
+        .map((r: any) => [
+          r.kind,
+          r.carrierId,
+          r.customerId,
+          [...r.invoiceIds, ...r.consignmentIds],
+        ])
+        .sort((a: any, b: any) => a[3][0] - b[3][0]),
+    ).toEqual([
+      ['carrier', 7, null, [1]],
+      ['customer', null, 2, [2]],
+      ['carrier', 10, null, [3]],
+      ['customer', null, 4, [4]],
+    ]);
+  });
+
+  it('VRP TrackAsia: gửi ma trận (kho + điểm) + thời gian dừng; VRP lỗi → vẫn lập bằng bộ giải nội bộ', async () => {
+    const { svc, prisma, routing } = setup();
+    await svc.replan(5);
+    expect(routing.vrpOrder).toHaveBeenCalledTimes(1);
+    const [profile, m, service] = routing.vrpOrder.mock.calls[0];
+    expect(profile).toBe('truck');
+    expect(m.durations).toHaveLength(3);
+    expect(m.durations[0][0]).toBe(0);
+    expect(m.distances[1][2]).toBe(3300);
+    expect(service).toEqual([600, 600]);
+    expect(prisma.deliveryTrip.update.mock.calls.at(-1)[0].data).toMatchObject({
+      planStatus: 'partial',
+    });
+
+    const b = setup();
+    b.routing.vrpOrder.mockRejectedValue(new Error('VRP down'));
+    await b.svc.replan(5);
+    expect(b.routing.directions).toHaveBeenCalledTimes(1);
+    expect(
+      b.prisma.deliveryTrip.update.mock.calls.at(-1)[0].data,
+    ).toMatchObject({ routeGeometry: 'poly' });
+  });
+
+  it('kho chưa có toạ độ → failed "Chưa nhập toạ độ kho", không gọi routing', async () => {
+    const { svc, prisma, routing } = setup();
+    prisma.branch.findUnique.mockResolvedValue({
+      id: 1,
+      name: 'Kho',
+      code: null,
+      address: null,
+      latitude: null,
+      longitude: null,
+    });
+    await svc.replan(5);
+    expect(routing.matrix).not.toHaveBeenCalled();
+    expect(prisma.deliveryTrip.update.mock.calls.at(-1)[0].data).toMatchObject({
+      planStatus: 'failed',
+      planError: 'Chưa nhập toạ độ kho',
+    });
+  });
+
+  it('TrackAsia lỗi → failed, vẫn ghi điểm dừng theo thứ tự gốc', async () => {
+    const { svc, prisma, routing } = setup();
+    routing.matrix.mockRejectedValue(
+      new Error('TrackAsia Distance Matrix lỗi: HTTP 503'),
+    );
+    await svc.replan(5);
+    const data = prisma.deliveryTripStop.createMany.mock.calls[0][0].data;
+    expect(data.map((r: any) => r.seqSource)).toEqual([0, 1, 3, 4, 2]);
+    expect(prisma.deliveryTrip.update.mock.calls.at(-1)[0].data).toMatchObject({
+      planStatus: 'failed',
+      planError: 'TrackAsia Distance Matrix lỗi: HTTP 503',
+    });
+  });
+
+  it('hook phiếu loading không ném lỗi ra luồng gọi', () => {
+    const { svc, prisma } = setup();
+    prisma.packingLoading = {
+      findUnique: jest.fn().mockRejectedValue(new Error('db')),
+    };
+    expect(() => svc.onLoadingCreated(9)).not.toThrow();
+  });
+
+  it('shiftEta: dời ETA theo giờ đi thật, giữ thứ tự, cập nhật etaUpdatedAt', async () => {
+    const { svc, prisma } = setup();
+    prisma.deliveryTripStop.findMany.mockResolvedValue([
+      {
+        id: 1,
+        seq: 0,
+        kind: 'depot_out',
+        lat: 10.5,
+        lng: 107.2,
+        dwellMin: 0,
+        legDurationS: null,
+      },
+      {
+        id: 2,
+        seq: 1,
+        kind: 'customer',
+        lat: 10.5,
+        lng: 107.2,
+        dwellMin: 15,
+        legDurationS: 600,
+      },
+      {
+        id: 3,
+        seq: 2,
+        kind: 'depot_in',
+        lat: 10.5,
+        lng: 107.2,
+        dwellMin: 0,
+        legDurationS: 600,
+      },
+    ]);
+    const actual = new Date(DEPART.getTime() + 4 * 3_600_000); // 14:00 VN, ngoài cao điểm
+    await svc.shiftEta(5, actual);
+    const calls = prisma.deliveryTripStop.update.mock.calls.map(
+      (c: any) => c[0],
+    );
+    expect(calls[0]).toEqual({
+      where: { id: 1 },
+      data: { plannedDepartAt: actual },
+    });
+    expect(calls[1].data.plannedArriveAt).toEqual(
+      new Date(actual.getTime() + 600_000),
+    );
+    expect(calls[2].data.plannedArriveAt).toEqual(
+      new Date(actual.getTime() + 2_100_000),
+    );
+    expect(prisma.deliveryTrip.update).toHaveBeenCalledWith({
+      where: { id: 5 },
+      data: { etaUpdatedAt: expect.any(Date) },
+    });
+  });
+
+  it('recomputeEta: Matrix 1×k từ vị trí hiện tại; trong 2 phút từ lần trước → bỏ qua', async () => {
+    const { svc, prisma, routing, trip } = setup();
+    trip.status = 'running';
+    prisma.deliveryTripStop.findMany.mockResolvedValue([
+      {
+        id: 2,
+        seq: 1,
+        kind: 'customer',
+        status: 'departed',
+        lat: 10.5,
+        lng: 107.2,
+        dwellMin: 15,
+        legDurationS: 600,
+      },
+      {
+        id: 3,
+        seq: 2,
+        kind: 'customer',
+        status: 'pending',
+        lat: 10.5,
+        lng: 107.2,
+        dwellMin: 10,
+        legDurationS: 600,
+      },
+      {
+        id: 4,
+        seq: 3,
+        kind: 'depot_in',
+        status: 'pending',
+        lat: 10.5,
+        lng: 107.2,
+        dwellMin: 0,
+        legDurationS: 900,
+      },
+    ]);
+    routing.matrix.mockResolvedValue({
+      durations: [[300, 1000]],
+      distances: [[1, 1]],
+    });
+    const now = new Date('2026-11-30T07:00:00Z'); // 14:00 VN
+    await svc.recomputeEta(5, { lat: 10.5, lng: 107.2 }, now);
+    expect(routing.matrix).toHaveBeenCalledWith('truck', expect.any(Array), {
+      sources: [0],
+      destinations: [1, 2],
+    });
+    const calls = prisma.deliveryTripStop.update.mock.calls.map(
+      (c: any) => c[0],
+    );
+    expect(calls[0].data.plannedArriveAt).toEqual(
+      new Date(now.getTime() + 300_000),
+    );
+    expect(calls[1].data.plannedArriveAt).toEqual(
+      new Date(now.getTime() + 300_000 + 600_000 + 900_000),
+    );
+
+    routing.matrix.mockClear();
+    trip.etaUpdatedAt = now;
+    await svc.recomputeEta(
+      5,
+      { lat: 10.5, lng: 107.2 },
+      new Date(now.getTime() + 60_000),
+    );
+    expect(routing.matrix).not.toHaveBeenCalled();
+  });
+});

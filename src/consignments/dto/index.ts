@@ -10,6 +10,10 @@ import {
   Min,
 } from 'class-validator';
 import { Transform, Type } from 'class-transformer';
+import {
+  DELIVERY_MODES,
+  type DeliveryMode,
+} from '../../carriers/delivery-choice';
 
 export class ConsignmentDeliveryDto {
   @IsString()
@@ -146,6 +150,16 @@ export class CreateConsignmentDto {
   @Type(() => ConsignmentDeliveryDto)
   @IsOptional()
   delivery?: ConsignmentDeliveryDto;
+
+  /** Giao hàng: direct = tận nơi | carrier = tới chành deliveryCarrierId; null = chưa chọn (phiếu cũ); không gửi = không đổi */
+  @IsOptional()
+  @IsIn(DELIVERY_MODES, { message: 'Kiểu giao hàng không hợp lệ' })
+  deliveryMode?: DeliveryMode | null;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt({ message: 'Chành xe không hợp lệ' })
+  deliveryCarrierId?: number | null;
 }
 
 export class UpdateConsignmentDto {
@@ -204,6 +218,16 @@ export class UpdateConsignmentDto {
   @Type(() => ConsignmentDeliveryDto)
   @IsOptional()
   delivery?: ConsignmentDeliveryDto;
+
+  /** Giao hàng: direct = tận nơi | carrier = tới chành deliveryCarrierId; null = chưa chọn (phiếu cũ); không gửi = không đổi */
+  @IsOptional()
+  @IsIn(DELIVERY_MODES, { message: 'Kiểu giao hàng không hợp lệ' })
+  deliveryMode?: DeliveryMode | null;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt({ message: 'Chành xe không hợp lệ' })
+  deliveryCarrierId?: number | null;
 }
 
 /**

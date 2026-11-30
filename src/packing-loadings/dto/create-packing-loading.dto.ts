@@ -7,6 +7,10 @@ export class CreatePackingLoadingDto {
   @IsInt()
   loadingById: number;
 
+  /** Xe chở hàng: xe đang dùng của cùng chi nhánh phiếu */
+  @IsInt()
+  vehicleId: number;
+
   @IsOptional()
   @IsArray()
   @IsInt({ each: true })

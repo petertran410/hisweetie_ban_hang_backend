@@ -12,6 +12,7 @@ import {
 } from 'class-validator';
 import { Type } from 'class-transformer';
 import { CustomerAddressDto } from './customer-address.dto';
+import { CustomerCarrierLinkDto } from './customer-carrier-link.dto';
 
 export class UpdateCustomerDto {
   @IsOptional() @IsString() code?: string;
@@ -53,6 +54,12 @@ export class UpdateCustomerDto {
   @IsInt({ message: 'Sale PIC không hợp lệ' })
   @Type(() => Number)
   salePicId?: number;
+  /** Chành xe gắn với khách (1 chành mặc định); không gửi = không đổi, [] = bỏ hết */
+  @IsOptional()
+  @IsArray()
+  @ValidateNested({ each: true })
+  @Type(() => CustomerCarrierLinkDto)
+  carriers?: CustomerCarrierLinkDto[];
   @IsOptional() @IsBoolean() isActive?: boolean;
   @IsOptional()
   @IsArray()

@@ -26,6 +26,10 @@ import {
   getSeverityFromActionCode,
   renderAuditMessage,
 } from '../audit-logs/audit-templates';
+import {
+  CARRIER_BRIEF_SELECT,
+  resolveDeliveryChoice,
+} from '../carriers/delivery-choice';
 
 /**
  * Phiếu ký gửi.
@@ -110,8 +114,13 @@ export class ConsignmentsService {
         dto.delivery,
       );
 
+      const deliveryChoice = await resolveDeliveryChoice(tx, dto, {
+        customerId: dto.customerId ?? null,
+        branchId,
+      });
       const consignment = await tx.consignment.create({
         data: {
+          ...deliveryChoice,
           code,
           customerId: dto.customerId,
           branchId,
@@ -316,6 +325,18 @@ export class ConsignmentsService {
         await tx.consignmentItem.createMany({ data: itemsData });
       }
 
+      const deliveryChoice = await resolveDeliveryChoice(
+        tx,
+        dto,
+        {
+          customerId:
+            dto.customerId !== undefined ? dto.customerId : existing.customerId,
+          branchId: existing.branchId,
+        },
+        existing,
+      );
+      if (deliveryChoice) Object.assign(updateData, deliveryChoice);
+
       await tx.consignment.update({ where: { id }, data: updateData });
 
       if (dto.delivery) {
@@ -443,6 +464,9 @@ export class ConsignmentsService {
         status: true,
         statusValue: true,
         customer: { select: { id: true, name: true } },
+        // Giao tới chành → hiện chành khi chọn chứng từ báo đơn / loading
+        deliveryMode: true,
+        deliveryCarrier: { select: CARRIER_BRIEF_SELECT },
       },
       orderBy: { createdAt: 'desc' },
       take,
@@ -804,6 +828,7 @@ export class ConsignmentsService {
     return this.prisma.consignment.findUnique({
       where: { id },
       include: {
+        deliveryCarrier: { select: CARRIER_BRIEF_SELECT },
         customer: {
           include: {
             addresses: {

@@ -1,0 +1,211 @@
+import {
+  countLogin,
+  customersToPoll,
+  gpsConfig,
+  loginDecision,
+  loginsTodayOf,
+  mergeByImei,
+  motionOf,
+  pollBackoffMs,
+  readStoredTree,
+  vnDay,
+} from './gps-policy';
+import type { VntrackDeviceRecord } from './vntrack.types';
+
+const NOW = new Date('2026-11-29T05:00:00Z'); // 12:00 giờ VN
+const ago = (ms: number) => new Date(NOW.getTime() - ms);
+const MIN = 60_000;
+
+describe('gpsConfig', () => {
+  it('mặc định tắt, 12 lần login/ngày, giữ tick 180 ngày', () => {
+    expect(gpsConfig({})).toEqual({
+      enabled: false,
+      rootCustomerId: null,
+      maxLoginsPerDay: 12,
+      retentionDays: 180,
+    });
+  });
+
+  it('đọc env', () => {
+    expect(
+      gpsConfig({
+        VEHICLE_TRACKING_ENABLED: 'true',
+        VNTRACK_CUSTOMER_ID: '905991',
+        VNTRACK_MAX_LOGINS_PER_DAY: '0',
+        VEHICLE_GPS_RETENTION_DAYS: '90',
+      }),
+    ).toEqual({
+      enabled: true,
+      rootCustomerId: 905991,
+      maxLoginsPerDay: 0,
+      retentionDays: 90,
+    });
+    expect(gpsConfig({ VEHICLE_TRACKING_ENABLED: '1' }).enabled).toBe(false);
+  });
+});
+
+describe('motionOf', () => {
+  const base = { speed: 0, gpsTime: ago(60 * MIN), heartTime: ago(MIN) };
+  it('accStatus=0 → acc_off (kể cả heartTime cũ)', () => {
+    expect(
+      motionOf({ ...base, accStatus: 0, heartTime: ago(120 * MIN) }, NOW),
+    ).toBe('acc_off');
+  });
+  it('ACC on mà heartTime cũ > 15 phút → offline', () => {
+    expect(
+      motionOf({ ...base, accStatus: 1, heartTime: ago(16 * MIN) }, NOW),
+    ).toBe('offline');
+  });
+  it('ACC không rõ: dùng heartTime, thiếu thì gpsTime', () => {
+    expect(motionOf({ ...base, accStatus: null, heartTime: null }, NOW)).toBe(
+      'offline',
+    );
+    expect(motionOf({ ...base, accStatus: null }, NOW)).toBe('stopped');
+  });
+  it('speed ≥ 5 → moving, dưới 5 → stopped', () => {
+    expect(motionOf({ ...base, accStatus: 1, speed: 5 }, NOW)).toBe('moving');
+    expect(motionOf({ ...base, accStatus: 1, speed: 4.9 }, NOW)).toBe(
+      'stopped',
+    );
+  });
+});
+
+describe('login: cooldown 10 phút + giới hạn / ngày (giờ VN)', () => {
+  const fresh = { lastLoginAt: null, loginsDay: null, loginsToday: 0 };
+
+  it('chưa login lần nào → được', () => {
+    expect(loginDecision(fresh, NOW, 12)).toEqual({ allowed: true });
+  });
+
+  it('trong cooldown → chờ, hết cooldown → được', () => {
+    const c = countLogin(fresh, ago(9 * MIN));
+    const d = loginDecision(c, NOW, 12);
+    expect(d.allowed).toBe(false);
+    expect(!d.allowed && d.reason).toContain('1 phút');
+    expect(loginDecision(countLogin(fresh, ago(10 * MIN)), NOW, 12)).toEqual({
+      allowed: true,
+    });
+  });
+
+  it('đủ N lần hôm nay → dừng; sang ngày mới (giờ VN) → đếm lại', () => {
+    const c = {
+      lastLoginAt: ago(60 * MIN),
+      loginsDay: vnDay(NOW),
+      loginsToday: 12,
+    };
+    const d = loginDecision(c, NOW, 12);
+    expect(d.allowed).toBe(false);
+    expect(!d.allowed && d.reason).toContain('12 lần');
+    // 00:30 giờ VN hôm sau = 17:30 UTC
+    const tomorrow = new Date('2026-11-29T17:30:00Z');
+    expect(vnDay(tomorrow)).toBe('2026-11-30');
+    expect(loginsTodayOf(c, tomorrow)).toBe(0);
+    expect(loginDecision(c, tomorrow, 12)).toEqual({ allowed: true });
+  });
+
+  it('countLogin tăng trong ngày, reset khi qua ngày', () => {
+    const c1 = countLogin(fresh, NOW);
+    expect(c1).toEqual({
+      lastLoginAt: NOW,
+      loginsDay: '2026-11-29',
+      loginsToday: 1,
+    });
+    expect(countLogin(c1, NOW).loginsToday).toBe(2);
+    expect(countLogin(c1, new Date('2026-11-29T17:30:00Z')).loginsToday).toBe(
+      1,
+    );
+  });
+
+  it('max = 0 → không bao giờ login', () => {
+    expect(loginDecision(fresh, NOW, 0).allowed).toBe(false);
+  });
+});
+
+describe('customersToPoll (§2.4)', () => {
+  const tree = readStoredTree([
+    {
+      customerId: 905991,
+      name: 'Gốc',
+      deviceCount: 5,
+      devices: [{ imei: 'A1', deviceName: 'x' }],
+    },
+    {
+      customerId: 1247909,
+      name: 'a phương',
+      deviceCount: 6,
+      devices: [{ imei: 'B1', deviceName: 'y' }],
+    },
+    { customerId: 1248586, name: 'Anh.Toàn', deviceCount: 1 },
+  ]);
+
+  it('chỉ nhánh có thiết bị đã gán; nhánh không gán xe không bị poll', () => {
+    expect(customersToPoll(['A1', 'B1'], tree, new Map())).toEqual({
+      customerIds: [905991, 1247909],
+      unlocated: [],
+    });
+    expect(customersToPoll(['A1'], tree, new Map()).customerIds).toEqual([
+      905991,
+    ]);
+  });
+
+  it('IMEI không có trong cây → dùng vntrack_customer_id trong state', () => {
+    expect(
+      customersToPoll(['C9'], tree, new Map([['C9', 1247909]])).customerIds,
+    ).toEqual([1247909]);
+  });
+
+  it('thiết bị đã chuyển nhánh trên VN Track: cây (danh sách thiết bị mới tải) thắng nhánh cũ trong state', () => {
+    // B1 nay nằm ở 1247909 theo cây, state còn ghi nhánh cũ 905991 → phải poll 1247909
+    expect(
+      customersToPoll(['B1'], tree, new Map([['B1', 905991]])).customerIds,
+    ).toEqual([1247909]);
+  });
+
+  it('IMEI chưa rõ nhánh → poll mọi nhánh', () => {
+    expect(customersToPoll(['A1', 'Z9'], tree, new Map())).toEqual({
+      customerIds: [905991, 1247909, 1248586],
+      unlocated: ['Z9'],
+    });
+  });
+
+  it('không có xe gán → không poll', () => {
+    expect(customersToPoll([], tree, new Map()).customerIds).toEqual([]);
+  });
+});
+
+describe('mergeByImei', () => {
+  const rec = (imei: string, customerId: number, t: number) =>
+    ({ imei, customerId, gpsTime: new Date(t) }) as VntrackDeviceRecord;
+
+  it('gộp theo imei giữ gpsTime mới nhất, bỏ IMEI chưa gán', () => {
+    const out = mergeByImei(
+      [rec('A', 1, 100), rec('A', 2, 200), rec('B', 1, 50), rec('X', 1, 1)],
+      new Set(['A', 'B']),
+    );
+    expect(out.map((r) => [r.imei, r.customerId])).toEqual([
+      ['A', 2],
+      ['B', 1],
+    ]);
+  });
+});
+
+describe('pollBackoffMs', () => {
+  it('tăng dần, trần 5 phút', () => {
+    const mid = () => 0.5;
+    expect(pollBackoffMs(1, null, mid)).toBe(22_500);
+    expect(pollBackoffMs(3, null, mid)).toBe(90_000);
+    expect(pollBackoffMs(20, null, mid)).toBe(5 * MIN);
+    expect(pollBackoffMs(1, 60_000, mid)).toBe(60_000);
+  });
+});
+
+describe('readStoredTree', () => {
+  it('bỏ dữ liệu hỏng', () => {
+    expect(readStoredTree(null)).toEqual([]);
+    expect(
+      readStoredTree([{ customerId: 'x' }, { customerId: 5, name: 'N' }]),
+    ).toEqual([
+      { customerId: 5, name: 'N', deviceCount: 0, devices: undefined },
+    ]);
+  });
+});

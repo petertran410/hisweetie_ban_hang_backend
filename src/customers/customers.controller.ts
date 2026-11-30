@@ -243,6 +243,15 @@ export class CustomersController {
     return this.customersService.getSalePic(+id);
   }
 
+  @Get(':id/carriers')
+  @RequirePermissions('customers:view')
+  @ApiOperation({
+    summary: 'Chành xe khách gắn (★ mặc định trước) — POS chọn điểm giao',
+  })
+  getCarriers(@Param('id') id: string) {
+    return this.customersService.getCarriers(+id);
+  }
+
   @Get(':id/debt-policy')
   @RequirePermissions('customers:view')
   @ApiOperation({ summary: 'Hình thức + quy tắc công nợ của khách (POS)' })

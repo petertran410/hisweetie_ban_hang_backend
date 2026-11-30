@@ -3,6 +3,7 @@ import {
   NotFoundException,
   BadRequestException,
 } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import {
   CreatePackingLoadingDto,
@@ -34,6 +35,15 @@ import { assertCanDeliverForCustomers } from '../common/debt-delivery.util';
 import { resolveActivePackingInvoiceIds } from '../common/packing-invoice-target.util';
 import { buildColdCargoWarning } from '../common/cold-cargo.util';
 import { USER_PUBLIC_SELECT } from '../common/user-select.util';
+import { CARRIER_BRIEF_SELECT } from '../carriers/delivery-choice';
+import { TripPlannerService } from '../vehicle-tracking/planning/trip-planner.service';
+
+/** Xe hiển thị trên danh sách / chi tiết phiếu loading */
+export const LOADING_VEHICLE_SELECT = {
+  id: true,
+  plate: true,
+  vehicleType: true,
+} as const;
 
 @Injectable()
 export class PackingLoadingsService {
@@ -42,6 +52,7 @@ export class PackingLoadingsService {
     private auditLogsService: AuditLogsService,
     private larkLoadingNotification: LarkLoadingNotificationService,
     private larkProductSync: LarkProductSyncService,
+    private tripPlanner: TripPlannerService,
   ) {}
 
   async findAll(query: PackingLoadingQueryDto) {
@@ -83,6 +94,7 @@ export class PackingLoadingsService {
           branch: { select: { id: true, name: true } },
           creator: { select: { id: true, name: true } },
           loadingBy: { select: { id: true, name: true } },
+          vehicle: { select: LOADING_VEHICLE_SELECT },
           invoices: {
             include: {
               invoice: {
@@ -134,6 +146,7 @@ export class PackingLoadingsService {
         branch: { select: { id: true, name: true } },
         creator: { select: { id: true, name: true } },
         loadingBy: { select: { id: true, name: true } },
+        vehicle: { select: LOADING_VEHICLE_SELECT },
         invoices: {
           include: {
             invoice: {
@@ -143,6 +156,8 @@ export class PackingLoadingsService {
                 customerId: true,
                 purchaseDate: true,
                 grandTotal: true,
+                deliveryMode: true,
+                deliveryCarrier: { select: CARRIER_BRIEF_SELECT },
                 customer: {
                   select: {
                     id: true,
@@ -175,6 +190,8 @@ export class PackingLoadingsService {
                 customerId: true,
                 consignDate: true,
                 grandTotal: true,
+                deliveryMode: true,
+                deliveryCarrier: { select: CARRIER_BRIEF_SELECT },
                 customer: {
                   select: { id: true, name: true, contactNumber: true },
                 },
@@ -197,38 +214,118 @@ export class PackingLoadingsService {
   }
 
   async create(dto: CreatePackingLoadingDto, userId: number) {
-    const isConsignment = !!dto.consignmentIds && dto.consignmentIds.length > 0;
+    // 1 phiếu loading chứa được cả hóa đơn lẫn phiếu ký gửi (cùng chi nhánh)
+    const consignmentIds = [...new Set(dto.consignmentIds ?? [])];
+    const hasInvoices = (dto.invoiceIds?.length ?? 0) > 0;
+    if (!hasInvoices && consignmentIds.length === 0) {
+      throw new BadRequestException('Chọn ít nhất 1 hóa đơn hoặc phiếu ký gửi');
+    }
     const touchedProductIds = new Set<number>();
 
     const packingLoading = await this.prisma.$transaction(async (tx) => {
-      if (isConsignment) {
-        const code = await this.generateCode(tx);
-        const created = await tx.packingLoading.create({
-          data: {
-            code,
-            branchId: dto.branchId,
-            loadingById: dto.loadingById,
-            numberOfPackages: dto.numberOfPackages,
-            note: dto.note,
-            createdBy: userId,
-            invoices: {
-              create: dto.consignmentIds!.map((consignmentId) => ({
-                consignmentId,
-              })),
-            },
-            images: dto.imageUrls
-              ? { create: dto.imageUrls.map((url) => ({ imageUrl: url })) }
-              : undefined,
-          },
-          include: {
-            branch: true,
-            creator: { select: USER_PUBLIC_SELECT },
-            loadingBy: { select: USER_PUBLIC_SELECT },
-            invoices: { include: { invoice: true, consignment: true } },
-            images: true,
+      await this.assertVehicle(tx, dto.vehicleId, dto.branchId);
+
+      const invoiceIds = hasInvoices
+        ? await resolveActivePackingInvoiceIds(tx, dto.invoiceIds!)
+        : [];
+      let invoiceBranchId: number | null | undefined;
+      if (hasInvoices) {
+        const invoices = await tx.invoice.findMany({
+          where: { id: { in: invoiceIds } },
+          select: {
+            id: true,
+            code: true,
+            status: true,
+            branchId: true,
+            customerId: true,
+            orderId: true,
           },
         });
 
+        if (invoices.length === 0) {
+          throw new BadRequestException('Không tìm thấy hóa đơn');
+        }
+
+        await assertCanDeliverForCustomers(
+          tx,
+          invoices.map((invoice) => invoice.customerId),
+        );
+
+        // Chặn loading cho hóa đơn đã giao hàng thành công (DELIVERED)
+        // hoặc đã hoàn thành (COMPLETED).
+        const delivered = invoices.find(
+          (inv) =>
+            inv.status === INVOICE_STATUS.DELIVERED ||
+            inv.status === INVOICE_STATUS.COMPLETED,
+        );
+        if (delivered) {
+          throw new BadRequestException(
+            `Hóa đơn ${delivered.code} đã giao hàng, không thể loading`,
+          );
+        }
+
+        invoiceBranchId = invoices[0].branchId;
+        const hasDifferentBranch = invoices.some(
+          (inv) => inv.branchId !== invoiceBranchId,
+        );
+
+        if (hasDifferentBranch) {
+          throw new BadRequestException('Các hóa đơn phải cùng chi nhánh');
+        }
+      }
+
+      if (consignmentIds.length > 0) {
+        const consignments = await tx.consignment.findMany({
+          where: { id: { in: consignmentIds } },
+          select: { id: true, branchId: true },
+        });
+        if (consignments.length !== consignmentIds.length) {
+          throw new BadRequestException('Không tìm thấy phiếu ký gửi');
+        }
+        const branchOf =
+          invoiceBranchId !== undefined
+            ? invoiceBranchId
+            : consignments[0].branchId;
+        if (consignments.some((c) => c.branchId !== branchOf)) {
+          throw new BadRequestException(
+            hasInvoices
+              ? 'Hóa đơn và phiếu ký gửi phải cùng chi nhánh'
+              : 'Các phiếu ký gửi phải cùng chi nhánh',
+          );
+        }
+      }
+
+      const code = await this.generateCode(tx);
+
+      const created = await tx.packingLoading.create({
+        data: {
+          code,
+          branchId: dto.branchId,
+          loadingById: dto.loadingById,
+          vehicleId: dto.vehicleId,
+          numberOfPackages: dto.numberOfPackages,
+          note: dto.note,
+          createdBy: userId,
+          invoices: {
+            create: [
+              ...invoiceIds.map((invoiceId) => ({ invoiceId })),
+              ...consignmentIds.map((consignmentId) => ({ consignmentId })),
+            ],
+          },
+          images: dto.imageUrls
+            ? { create: dto.imageUrls.map((url) => ({ imageUrl: url })) }
+            : undefined,
+        },
+        include: {
+          branch: true,
+          creator: { select: USER_PUBLIC_SELECT },
+          loadingBy: { select: USER_PUBLIC_SELECT },
+          invoices: { include: { invoice: true, consignment: true } },
+          images: true,
+        },
+      });
+
+      if (consignmentIds.length > 0) {
         // Fetch người thực hiện trong tx để ghi userId/createdByName vào
         // InventoryLog CONSIGNMENT_OUT (truy vết ai xuất kho ký gửi).
         const consignActorUser = await tx.user.findUnique({
@@ -241,7 +338,7 @@ export class PackingLoadingsService {
         );
         const touched = await applyPackingToConsignments(
           tx,
-          dto.consignmentIds!,
+          consignmentIds,
           'loading',
           consignActor,
         );
@@ -258,7 +355,7 @@ export class PackingLoadingsService {
           snapshot: {
             packingCode: created.code,
             packingType: 'loading',
-            consignmentIds: dto.consignmentIds,
+            consignmentIds,
             productCount: touched.size,
           },
           message: renderAuditMessage('CONSIGNMENT_STOCK_OUT', {
@@ -271,98 +368,26 @@ export class PackingLoadingsService {
             consignActorUser?.name || consignActorUser?.email || 'System',
           branchId: created.branchId || undefined,
         });
-        return created;
       }
 
-      const invoiceIds = await resolveActivePackingInvoiceIds(
-        tx,
-        dto.invoiceIds ?? [],
-      );
-      const invoices = await tx.invoice.findMany({
-        where: { id: { in: invoiceIds } },
-        select: {
-          id: true,
-          code: true,
-          status: true,
-          branchId: true,
-          customerId: true,
-          orderId: true,
-        },
-      });
-
-      if (invoices.length === 0) {
-        throw new BadRequestException('Không tìm thấy hóa đơn');
-      }
-
-      await assertCanDeliverForCustomers(
-        tx,
-        invoices.map((invoice) => invoice.customerId),
-      );
-
-      // Chặn loading cho hóa đơn đã giao hàng thành công (DELIVERED)
-      // hoặc đã hoàn thành (COMPLETED).
-      const delivered = invoices.find(
-        (inv) =>
-          inv.status === INVOICE_STATUS.DELIVERED ||
-          inv.status === INVOICE_STATUS.COMPLETED,
-      );
-      if (delivered) {
-        throw new BadRequestException(
-          `Hóa đơn ${delivered.code} đã giao hàng, không thể loading`,
-        );
-      }
-
-      const firstBranchId = invoices[0].branchId;
-      const hasDifferentBranch = invoices.some(
-        (inv) => inv.branchId !== firstBranchId,
-      );
-
-      if (hasDifferentBranch) {
-        throw new BadRequestException('Các hóa đơn phải cùng chi nhánh');
-      }
-
-      const code = await this.generateCode(tx);
-
-      const created = await tx.packingLoading.create({
-        data: {
-          code,
-          branchId: dto.branchId,
-          loadingById: dto.loadingById,
-          numberOfPackages: dto.numberOfPackages,
-          note: dto.note,
-          createdBy: userId,
-          invoices: {
-            create: invoiceIds.map((invoiceId) => ({ invoiceId })),
+      if (invoiceIds.length > 0) {
+        await tx.invoice.updateMany({
+          where: {
+            id: { in: invoiceIds },
+            status: {
+              notIn: [
+                INVOICE_STATUS.CANCELLED,
+                INVOICE_STATUS.COMPLETED,
+                INVOICE_STATUS.DELIVERED,
+              ],
+            },
           },
-          images: dto.imageUrls
-            ? { create: dto.imageUrls.map((url) => ({ imageUrl: url })) }
-            : undefined,
-        },
-        include: {
-          branch: true,
-          creator: { select: USER_PUBLIC_SELECT },
-          loadingBy: { select: USER_PUBLIC_SELECT },
-          invoices: { include: { invoice: true } },
-          images: true,
-        },
-      });
-
-      await tx.invoice.updateMany({
-        where: {
-          id: { in: invoiceIds },
-          status: {
-            notIn: [
-              INVOICE_STATUS.CANCELLED,
-              INVOICE_STATUS.COMPLETED,
-              INVOICE_STATUS.DELIVERED,
-            ],
+          data: {
+            status: INVOICE_STATUS.LOADING,
+            statusValue: getStatusLabel(INVOICE_STATUS.LOADING),
           },
-        },
-        data: {
-          status: INVOICE_STATUS.LOADING,
-          statusValue: getStatusLabel(INVOICE_STATUS.LOADING),
-        },
-      });
+        });
+      }
 
       return created;
     });
@@ -397,9 +422,12 @@ export class PackingLoadingsService {
 
     // Gửi card thông báo loading vào Lark group theo chi nhánh
     // (fire-and-forget — lỗi gửi không làm fail việc tạo phiếu)
-    if (!isConsignment) {
+    // (phiếu chỉ có ký gửi: không gửi, như trước)
+    if (hasInvoices) {
       this.larkLoadingNotification.notifyLoadingCreatedAsync(packingLoading.id);
     }
+    // Lập chuyến giao hàng theo xe của phiếu (chạy nền, lỗi không chặn tạo phiếu)
+    this.tripPlanner.onLoadingCreated(packingLoading.id);
 
     return packingLoading;
   }
@@ -418,10 +446,39 @@ export class PackingLoadingsService {
     const packingLoading = await this.findOne(id);
 
     const updated = await this.prisma.$transaction(async (tx) => {
+      // Đổi xe hoặc đổi chi nhánh → xe (mới hoặc đang gán) phải thuộc chi nhánh của phiếu
+      const vehicleId = dto.vehicleId ?? packingLoading.vehicleId;
+      if (
+        vehicleId &&
+        (dto.vehicleId !== undefined || dto.branchId !== undefined)
+      )
+        await this.assertVehicle(
+          tx,
+          vehicleId,
+          dto.branchId ?? packingLoading.branchId,
+        );
+      // Phiếu ký gửi đã xuất kho lúc tạo loading → không thêm / bớt khi sửa
+      const consignmentIds = (packingLoading.invoices || [])
+        .map((i) => i.consignmentId)
+        .filter((cid): cid is number => cid != null);
+      if (
+        dto.consignmentIds &&
+        (dto.consignmentIds.length !== consignmentIds.length ||
+          dto.consignmentIds.some((cid) => !consignmentIds.includes(cid)))
+      ) {
+        throw new BadRequestException(
+          'Không thêm / bớt phiếu ký gửi khi sửa loading (đã xuất kho lúc tạo phiếu)',
+        );
+      }
       const invoiceIds = dto.invoiceIds
         ? await resolveActivePackingInvoiceIds(tx, dto.invoiceIds)
         : undefined;
-      if (invoiceIds) {
+      if (invoiceIds && invoiceIds.length === 0 && !consignmentIds.length) {
+        throw new BadRequestException(
+          'Chọn ít nhất 1 hóa đơn hoặc phiếu ký gửi',
+        );
+      }
+      if (invoiceIds?.length) {
         const invoices = await tx.invoice.findMany({
           where: { id: { in: invoiceIds } },
           select: { id: true, branchId: true, customerId: true },
@@ -445,13 +502,15 @@ export class PackingLoadingsService {
       const updateData: any = {
         branchId: dto.branchId,
         loadingById: dto.loadingById,
+        vehicleId: dto.vehicleId,
         numberOfPackages: dto.numberOfPackages,
         note: dto.note,
       };
 
       if (invoiceIds) {
+        // Chỉ thay dòng hóa đơn, giữ dòng phiếu ký gửi
         await tx.packingLoadingInvoice.deleteMany({
-          where: { packingLoadingId: id },
+          where: { packingLoadingId: id, invoiceId: { not: null } },
         });
         updateData.invoices = {
           create: invoiceIds.map((invoiceId) => ({ invoiceId })),
@@ -503,6 +562,7 @@ export class PackingLoadingsService {
         branchId: packingLoading.branchId || undefined,
       });
     }
+    this.tripPlanner.onLoadingUpdated(id);
 
     return updated;
   }
@@ -544,6 +604,7 @@ export class PackingLoadingsService {
     for (const productId of touchedProductIds) {
       this.larkProductSync.enqueueSync(productId);
     }
+    this.tripPlanner.onLoadingCancelled(id);
 
     if (userId) {
       const user = await this.prisma.user.findUnique({
@@ -571,6 +632,33 @@ export class PackingLoadingsService {
     }
 
     return { message: 'Hủy phiếu xếp hàng lên xe thành công' };
+  }
+
+  /** Xe chọn được cho phiếu loading: xe đang dùng của chi nhánh, sắp theo biển số */
+  vehicleOptions(branchId: number) {
+    return this.prisma.vehicle.findMany({
+      where: { branchId, isActive: true },
+      select: { id: true, plate: true, label: true, vehicleType: true },
+      orderBy: { plate: 'asc' },
+    });
+  }
+
+  /** Xe phải tồn tại, đang dùng và cùng chi nhánh với phiếu loading */
+  private async assertVehicle(
+    tx: Prisma.TransactionClient,
+    vehicleId: number,
+    branchId: number,
+  ) {
+    const vehicle = await tx.vehicle.findUnique({
+      where: { id: vehicleId },
+      select: { branchId: true, isActive: true, plate: true },
+    });
+    if (!vehicle || !vehicle.isActive)
+      throw new BadRequestException('Xe không tồn tại hoặc đã ngừng dùng');
+    if (vehicle.branchId !== branchId)
+      throw new BadRequestException(
+        `Xe ${vehicle.plate} không thuộc chi nhánh của phiếu loading`,
+      );
   }
 
   private async generateCode(tx: any): Promise<string> {

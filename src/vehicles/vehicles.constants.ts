@@ -26,7 +26,13 @@ export const VEHICLE_ATTACHMENT_KIND = {
 
 export const VEHICLE_ATTACHMENT_KINDS = Object.values(VEHICLE_ATTACHMENT_KIND);
 
-export const VEHICLE_TYPES = ['CAR', 'MOTORBIKE'] as const;
+export const VEHICLE_TYPES = [
+  'CAR',
+  'MOTORBIKE',
+  'PICKUP',
+  'TRUCK_SMALL',
+  'TRUCK_LARGE',
+] as const;
 export const VEHICLE_FUEL_TYPES = ['GASOLINE', 'DIESEL'] as const;
 
 export const VEHICLE_SCOPES = [

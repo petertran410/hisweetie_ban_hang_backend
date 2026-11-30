@@ -14,6 +14,10 @@ import {
 } from 'class-validator';
 import { Transform, Type } from 'class-transformer';
 import { CreatePaymentNoteDto } from '../../payment-notes/create-payment-note.dto';
+import {
+  DELIVERY_MODES,
+  type DeliveryMode,
+} from '../../carriers/delivery-choice';
 
 export class DeliveryInfoDto {
   @IsString()
@@ -258,6 +262,16 @@ export class CreateOrderDto {
   @Type(() => DeliveryInfoDto)
   @IsOptional()
   delivery?: DeliveryInfoDto;
+
+  /** Giao hàng: direct = tận nơi | carrier = tới chành deliveryCarrierId; null = chưa chọn (chứng từ cũ); không gửi = không đổi */
+  @IsOptional()
+  @IsIn(DELIVERY_MODES, { message: 'Kiểu giao hàng không hợp lệ' })
+  deliveryMode?: DeliveryMode | null;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt({ message: 'Chành xe không hợp lệ' })
+  deliveryCarrierId?: number | null;
 }
 
 /** 1 khoản "Khách thanh toán" gửi kèm PUT /orders/:id (orderId lấy từ URL). */
@@ -355,6 +369,16 @@ export class UpdateOrderDto {
   @Type(() => DeliveryInfoDto)
   @IsOptional()
   delivery?: DeliveryInfoDto;
+
+  /** Giao hàng: direct = tận nơi | carrier = tới chành deliveryCarrierId; null = chưa chọn (chứng từ cũ); không gửi = không đổi */
+  @IsOptional()
+  @IsIn(DELIVERY_MODES, { message: 'Kiểu giao hàng không hợp lệ' })
+  deliveryMode?: DeliveryMode | null;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt({ message: 'Chành xe không hợp lệ' })
+  deliveryCarrierId?: number | null;
 
   // Tiền khách trả của lần lưu này (Bán hàng → Sửa ĐH). Ghi trong CÙNG
   // transaction với đơn: lưu đơn lỗi thì không để lại phiếu thu.

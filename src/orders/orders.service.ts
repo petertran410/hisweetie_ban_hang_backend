@@ -45,6 +45,10 @@ import {
   findOrderPriceWarningIds,
   findOrderPriceWarnings,
 } from './order-price-warnings.query';
+import {
+  CARRIER_BRIEF_SELECT,
+  resolveDeliveryChoice,
+} from '../carriers/delivery-choice';
 
 // Cùng giá trị với INVOICE_TX_OPTIONS: mặc định 5s của Prisma không đủ khi
 // đơn nhiều dòng có khuyến mãi và pool đang bận.
@@ -670,8 +674,13 @@ export class OrdersService {
         dto.delivery,
       );
 
+      const deliveryChoice = await resolveDeliveryChoice(tx, dto, {
+        customerId: dto.customerId ?? null,
+        branchId,
+      });
       const order = await tx.order.create({
         data: {
+          ...deliveryChoice,
           code: orderCode,
           customerId: dto.customerId,
           branchId: branchId,
@@ -1052,6 +1061,17 @@ export class OrdersService {
           updateData.priceBookName = null;
         }
       }
+
+      const deliveryChoice = await resolveDeliveryChoice(
+        tx,
+        dto,
+        {
+          customerId: dto.customerId ?? existingOrder.customerId,
+          branchId: dto.branchId ?? existingOrder.branchId,
+        },
+        existingOrder,
+      );
+      if (deliveryChoice) Object.assign(updateData, deliveryChoice);
 
       await tx.order.update({
         where: { id },
@@ -1928,6 +1948,7 @@ export class OrdersService {
           },
         },
         branch: true,
+        deliveryCarrier: { select: CARRIER_BRIEF_SELECT },
         soldBy: { select: { id: true, name: true } },
         creator: { select: { id: true, name: true } },
         items: {
