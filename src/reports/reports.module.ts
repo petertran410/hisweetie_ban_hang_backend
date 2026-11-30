@@ -25,6 +25,7 @@ import { AnalyticsMuaHangController } from './analytics/analytics-mua-hang.contr
 import { AnalyticsMuaHangService } from './analytics/analytics-mua-hang.service';
 import { AnalyticsKpiSaleController } from './analytics/analytics-kpi-sale.controller';
 import { AnalyticsKpiSaleService } from './analytics/analytics-kpi-sale.service';
+import { AnalyticsKpiRulesService } from './analytics/analytics-kpi-rules.service';
 import { ReportsPermissionGuard } from './reports-permission.guard';
 import {
   AnalyticsCacheInterceptor,
@@ -65,6 +66,7 @@ import { AuthModule } from '../auth/auth.module';
     AnalyticsKeToanService,
     AnalyticsMuaHangService,
     AnalyticsKpiSaleService,
+    AnalyticsKpiRulesService,
     ReportsPermissionGuard,
     AnalyticsCacheService,
     AnalyticsCacheInterceptor,

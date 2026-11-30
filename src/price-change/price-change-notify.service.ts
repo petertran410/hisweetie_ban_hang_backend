@@ -181,6 +181,10 @@ export class PriceChangeNotifyService {
         data: {
           kind,
           recipients: deliveries,
+          // Lý do không nhắn riêng — lịch sử phiếu phân biệt với "chưa cấu hình nhóm duyệt"
+          skippedActor: ownerUsers
+            .filter((u) => u.id === ctx.actorId)
+            .map((u) => u.name),
           ...(groupPost ? { group: groupPost } : {}),
         } as any,
       },

@@ -19,14 +19,20 @@ import {
   todayVn,
 } from './analytics-period';
 import {
+  KPI_RULES_FROM,
+  KPI_UNMATCHED,
+  KPI_UNMATCHED_LABEL,
+  KpiRuleSet,
+  kpiOwnerCtes,
+  kpiUnitTargetCond,
+} from './analytics-kpi-rules';
+import {
   KpiIncomeRuleDto,
   KpiIncomeRuleUpdateDto,
   KpiProductMapDto,
   KpiProductMapUpdateDto,
   KpiProductTargetDto,
   KpiProductTargetUpdateDto,
-  KpiRepRuleDto,
-  KpiRepRuleUpdateDto,
   KpiRevenueTargetDto,
   KpiRevenueTargetUpdateDto,
   KpiSaleDailyQueryDto,
@@ -42,8 +48,10 @@ import {
 //   • Dòng hàng: sub_total = SL×giá − SL×giảm giá; mã hàng gộp theo bảng
 //     analytics_kpi_product_code_maps trước khi lấy loại hàng / nhóm hàng 2026.
 //   • revenue_detail = SUM(sub_total) bỏ STTTW01 từ 01/07/2026.
-//   • Người đại diện (dim_customers[sale_rep]) theo analytics_kpi_sale_rep_rules
-//     (có hiệu lực theo ngày mua → xử lý bàn giao tranglt → trangtt từ 09/2026).
+//   • Chỉ tính hoá đơn từ 01/11/2026 (KPI_RULES_FROM): rep = mã của nhân viên gắn dòng KPI
+//     khớp quy tắc tính KPI (analytics-kpi-rules.ts); không khớp quy tắc nào →
+//     KPI_UNMATCHED (không vào KPI của ai, không vào KPI phòng). Cách gán theo nhóm khách
+//     mang mã sale của Power BI (người đại diện) đã bỏ 30/11/2026.
 //   • "Tính thu nhập" (check_logic) theo analytics_kpi_income_rules.
 //   • Chỉ tiêu: analytics_kpi_revenue_targets / analytics_kpi_product_targets.
 //   • Phân quyền theo dòng (RLS của Power BI): Super Admin hoặc user có
@@ -72,13 +80,12 @@ export const KPI_REVENUE_EXCLUDE = {
 export const KPI_CONFIG_TABLES = {
   'revenue-targets': 'analytics_kpi_revenue_targets',
   'product-targets': 'analytics_kpi_product_targets',
-  'rep-rules': 'analytics_kpi_sale_rep_rules',
   'income-rules': 'analytics_kpi_income_rules',
   'product-maps': 'analytics_kpi_product_code_maps',
 } as const;
 export type KpiConfigTable = keyof typeof KPI_CONFIG_TABLES;
-/** Năm đầu của dim_month (CALENDAR từ 01/01/2024). */
-const KPI_FIRST_YEAR = 2024;
+/** Năm / tháng đầu có số KPI Sale. */
+const KPI_FIRST = parts(KPI_RULES_FROM);
 
 /** Người xem (req.user) — dùng để áp RLS. */
 export interface KpiViewer {
@@ -176,12 +183,26 @@ export class AnalyticsKpiSaleService {
     return { restricted: true, code: code || null };
   }
 
+  /**
+   * Kỳ xem, chỉ gồm các tháng từ KPI_RULES_FROM. Không chọn tháng: tới tháng hiện tại
+   * (không cộng chỉ tiêu của tháng chưa tới). Không còn tháng nào → kỳ rỗng.
+   */
   private period(q: KpiSaleQueryDto) {
-    const months = (
-      q.months?.length
-        ? [...new Set(q.months)]
-        : [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
-    ).sort((a, b) => a - b);
+    const today = parts(todayVn());
+    const last = q.year === today.y ? today.m : 12;
+    const picked = q.months?.length
+      ? [...new Set(q.months)]
+      : Array.from({ length: last }, (_, i) => i + 1);
+    const months = picked
+      .filter((m) => q.year * 100 + m >= KPI_FIRST.y * 100 + KPI_FIRST.m)
+      .sort((a, b) => a - b);
+    if (!months.length)
+      return {
+        year: q.year,
+        months,
+        from: KPI_RULES_FROM,
+        to: addDays(KPI_RULES_FROM, -1),
+      };
     return {
       year: q.year,
       months,
@@ -208,15 +229,11 @@ export class AnalyticsKpiSaleService {
   // CTE dữ liệu (tương đương invoice / invoice_detail / dim_customers / dim_product)
   // ─────────────────────────────────────────────────────────────────────────
   /**
-   * CTE: du (dim_user), rr / ir (quy tắc), kc (dim_customers), invr (hoá đơn đã
-   * lọc + người đại diện), lnx (dòng hàng + nhóm hàng + check_logic + cờ loại trừ).
+   * CTE: du (dim_user), ir (quy tắc thu nhập), kc (dim_customers), invr (hoá đơn đã
+   * lọc + dòng KPI), lnx (dòng hàng + nhóm hàng + check_logic + cờ loại trừ).
    */
   private async factCtes(o: FactOptions): Promise<Prisma.Sql> {
-    const lake = await this.base.dataLakeReady();
-    const prov = lake
-      ? Prisma.sql`SELECT lower(name) AS lname, replace(region, 'Miền ', '') AS region FROM data_lake.new_province`
-      : Prisma.sql`SELECT NULL::text AS lname, NULL::text AS region WHERE false`;
-
+    const kpi = await this.base.kpiRules();
     const invConds: Prisma.Sql[] = [];
     if (o.months?.length && o.months.length < 12)
       invConds.push(
@@ -252,14 +269,10 @@ export class AnalyticsKpiSaleService {
       c.length ? Prisma.sql`AND ${Prisma.join(c, ' AND ')}` : Prisma.empty;
 
     return Prisma.sql`
+      ${kpiOwnerCtes(kpi, { from: o.from, to: o.to })},
       du AS (
         SELECT DISTINCT ON (split_part(email, '@', 1)) split_part(email, '@', 1) AS user_key, name
         FROM users ORDER BY split_part(email, '@', 1), id
-      ),
-      rr AS MATERIALIZED (
-        SELECT id, priority, sale_pic, lower(customer_type) AS ctype, lower(region) AS region,
-               sale_code, valid_from, valid_to
-        FROM analytics_kpi_sale_rep_rules WHERE is_active
       ),
       ir AS MATERIALIZED (
         SELECT sale_code,
@@ -276,53 +289,31 @@ export class AnalyticsKpiSaleService {
           AND i."purchaseDate" >= (${o.from}::date - interval '7 hour')
           AND i."purchaseDate" < (${o.to}::date + 1 - interval '7 hour')
       ),
-      sp AS (
-        SELECT DISTINCT ON (g."customerId") g."customerId", cg.name
-        FROM customer_group_details g JOIN customer_groups cg ON cg.id = g."customerGroupId"
-        WHERE cg.name IN (SELECT sale_pic FROM rr)
-        ORDER BY g."customerId", cg.name DESC
-      ),
       ct AS (
         SELECT DISTINCT ON (g."customerId") g."customerId", cg.name
         FROM customer_group_details g JOIN customer_groups cg ON cg.id = g."customerGroupId"
         WHERE cg.name IN (${Prisma.join(CUSTOMER_TYPE_GROUPS)})
         ORDER BY g."customerId", cg.name
       ),
-      addr AS (
-        SELECT DISTINCT ON ("customerId") "customerId", "newCityName"
-        FROM customer_addresses WHERE "newCityCode" IS NOT NULL
-        ORDER BY "customerId", "updatedAt" DESC
-      ),
-      prov AS (${prov}),
       kc AS MATERIALIZED (
-        SELECT c.id, c.code, c.name, sp.name AS sale_pic, ct.name AS customer_type,
-               COALESCE(pv.region, 'Chưa Phân Loại') AS region
+        SELECT c.id, c.code, c.name, pu.name AS sale_pic, ct.name AS customer_type
         FROM customers c
-        LEFT JOIN sp ON sp."customerId" = c.id
+        LEFT JOIN customer_debt_policies dp ON dp.customer_id = c.id
+        LEFT JOIN users pu ON pu.id = dp.sale_pic_id
         LEFT JOIN ct ON ct."customerId" = c.id
-        LEFT JOIN addr a ON a."customerId" = c.id
-        LEFT JOIN prov pv ON pv.lname = lower(a."newCityName")
         WHERE c.id IN (SELECT customer_id FROM inv)
       ),
       invr AS MATERIALIZED (
         SELECT * FROM (
           SELECT x.id, x.code, x.d, x.seller_id, su.name AS seller_name,
                  kc.id AS customer_id, kc.code AS customer_code, kc.name AS customer_name,
-                 kc.sale_pic, kc.customer_type, kc.region,
-                 CASE WHEN kc.id IS NULL THEN NULL
-                      WHEN kc.sale_pic IS NULL THEN ${NONAME}
-                      ELSE COALESCE((
-                   SELECT r.sale_code FROM rr r
-                   WHERE r.sale_pic = kc.sale_pic
-                     AND (r.ctype IS NULL OR r.ctype = lower(kc.customer_type))
-                     AND (r.region IS NULL OR r.region = lower(kc.region))
-                     AND (r.valid_from IS NULL OR r.valid_from <= x.d)
-                     AND (r.valid_to IS NULL OR r.valid_to >= x.d)
-                   ORDER BY r.priority, r.id LIMIT 1
-                 ), kc.sale_pic) END AS rep
+                 kc.sale_pic, kc.customer_type,
+                 COALESCE(ku.code, ${KPI_UNMATCHED}) AS rep
           FROM inv x
           LEFT JOIN kc ON kc.id = x.customer_id
           LEFT JOIN users su ON su.id = x.seller_id
+          LEFT JOIN kpi_own ko ON ko.invoice_id = x.id
+          LEFT JOIN kpi_unit ku ON ku.id = ko.unit_id
         ) x
         WHERE true ${and(invConds)} ${and(repConds)}
       ),
@@ -375,12 +366,14 @@ export class AnalyticsKpiSaleService {
   private targetWhere(
     p: { year: number; months: number[] },
     scope: Scope,
+    kpi: KpiRuleSet,
     users?: string[],
     pageFilter = true,
   ): Prisma.Sql {
     const conds: Prisma.Sql[] = [
       Prisma.sql`t.year = ${p.year}`,
       Prisma.sql`t.month = ANY(${p.months}::int[])`,
+      kpiUnitTargetCond(kpi),
     ];
     if (scope.restricted)
       conds.push(Prisma.sql`t.sale_code = ${scope.code ?? ''}`);
@@ -393,7 +386,20 @@ export class AnalyticsKpiSaleService {
     return Prisma.join(conds, ' AND ');
   }
 
+  /** Tên hiển thị của mã nhân viên: mã có dòng KPI hiện tên dòng KPI (vd "Thương hiệu"). */
   private async userNames(codes: string[]): Promise<Map<string, string>> {
+    const [names, kpi] = await Promise.all([
+      this.plainNames(codes),
+      this.base.kpiRules(),
+    ]);
+    for (const u of kpi.units)
+      if (codes.includes(u.code)) names.set(u.code, u.name);
+    if (codes.includes(KPI_UNMATCHED))
+      names.set(KPI_UNMATCHED, KPI_UNMATCHED_LABEL);
+    return names;
+  }
+
+  private async plainNames(codes: string[]): Promise<Map<string, string>> {
     if (!codes.length) return new Map();
     const rows = await this.prisma.$queryRaw<{ code: string; name: string }[]>`
       SELECT DISTINCT ON (split_part(email, '@', 1)) split_part(email, '@', 1) AS code, name
@@ -409,32 +415,32 @@ export class AnalyticsKpiSaleService {
     const scope = this.scopeOf(user);
     const today = todayVn();
     const years: number[] = [];
-    for (let y = KPI_FIRST_YEAR; y <= parts(today).y; y++) years.push(y);
+    for (let y = KPI_FIRST.y; y <= parts(today).y; y++) years.push(y);
 
-    const [codes, salePics] = await Promise.all([
-      this.prisma.$queryRaw<{ code: string }[]>`
-        SELECT sale_code AS code FROM analytics_kpi_sale_rep_rules WHERE is_active
-        UNION SELECT sale_pic FROM analytics_kpi_sale_rep_rules WHERE is_active
-        UNION SELECT sale_code FROM analytics_kpi_revenue_targets
-        UNION SELECT sale_code FROM analytics_kpi_product_targets`,
+    const [kpi, pics] = await Promise.all([
+      this.base.kpiRules(),
       this.prisma.$queryRaw<{ name: string }[]>`
-        SELECT DISTINCT sale_pic AS name FROM analytics_kpi_sale_rep_rules WHERE is_active ORDER BY 1`,
+        SELECT DISTINCT u.name FROM customer_debt_policies p
+        JOIN users u ON u.id = p.sale_pic_id ORDER BY 1`,
     ]);
-    let list = codes.map((c) => c.code);
-    if (scope.restricted) list = scope.code ? [scope.code] : [];
+    const list = scope.restricted
+      ? scope.code
+        ? [scope.code]
+        : []
+      : kpi.units.filter((u) => u.isActive).map((u) => u.code);
     const names = await this.userNames(list);
     const users = list
       .filter((c) => names.has(c))
-      .map((c) => ({ code: c, name: names.get(c)! }))
-      .sort((a, b) => a.name.localeCompare(b.name, 'vi'));
+      .map((c) => ({ code: c, name: names.get(c)! }));
 
     return {
       years,
+      rulesFrom: KPI_RULES_FROM,
       restricted: scope.restricted,
       viewerCode: scope.code,
       users,
       productGroups: KPI_PRODUCT_GROUPS,
-      salePics: salePics.map((r) => r.name),
+      salePics: pics.map((r) => r.name),
       week: this.currentWeek(today),
     };
   }
@@ -446,6 +452,7 @@ export class AnalyticsKpiSaleService {
     const scope = this.scopeOf(user);
     const p = this.period(q);
     const week = this.currentWeek();
+    const kpi = await this.base.kpiRules();
     const ctes = await this.factCtes({
       from: p.from,
       to: p.to,
@@ -459,18 +466,11 @@ export class AnalyticsKpiSaleService {
       this.fact<
         { rep: string; ym: string; grp: string | null; rev: Num; week: Num }[]
       >`
-        WITH ${ctes},
-        steam AS (
-          SELECT DISTINCT split_part(u.email, '@', 1) AS code
-          FROM analytics_sale_team_members m
-          JOIN analytics_sale_teams t ON t.id = m.team_id AND t.is_sale
-          JOIN users u ON u.id = m.user_id
-        )
+        WITH ${ctes}
         SELECT l.rep, to_char(l.d, 'YYYY-MM') AS ym, l.grp,
           SUM(l.sub_total) FILTER (WHERE NOT l.excluded)::float8 AS rev,
           SUM(l.sub_total) FILTER (
             WHERE NOT l.excluded AND l.d BETWEEN ${week.from}::date AND ${week.to}::date
-              AND l.rep IN (SELECT code FROM steam)
           )::float8 AS week
         FROM lnx l
         GROUP BY 1, 2, 3`,
@@ -480,14 +480,14 @@ export class AnalyticsKpiSaleService {
         SELECT t.sale_code AS code, t.month, SUM(t.kpi_value)::float8 AS kpi,
                MAX(t.basic_salary)::float8 AS salary
         FROM analytics_kpi_revenue_targets t
-        WHERE ${this.targetWhere(p, scope, q.users)}
+        WHERE ${this.targetWhere(p, scope, kpi, q.users)}
         GROUP BY 1, 2`,
       this.prisma.$queryRaw<
         { code: string; month: number; grp: string; kpi: Num }[]
       >`
         SELECT t.sale_code AS code, t.month, t.product_group AS grp, SUM(t.kpi_value)::float8 AS kpi
         FROM analytics_kpi_product_targets t
-        WHERE ${this.targetWhere(p, scope, q.users)}
+        WHERE ${this.targetWhere(p, scope, kpi, q.users)}
         GROUP BY 1, 2, 3`,
     ]);
 
@@ -551,6 +551,11 @@ export class AnalyticsKpiSaleService {
 
     const codes = [...new Set([...income.values()].map((r) => r.code))];
     const names = await this.userNames(codes);
+    // Thứ tự dòng KPI như màn Cấu hình.
+    const order = new Map(kpi.units.map((u, i) => [u.code, i]));
+    const byUnit = (a: string, b: string) =>
+      (order.get(a) ?? 1e9) - (order.get(b) ?? 1e9) ||
+      nameOf(a).localeCompare(nameOf(b), 'vi');
     const nameOf = (c: string) => names.get(c) ?? c;
 
     const finish = (r: Omit<IncomeRow, 'code' | 'ym'>) => ({
@@ -563,10 +568,7 @@ export class AnalyticsKpiSaleService {
     });
     const incomeRows = [...income.values()]
       .map((r) => ({ ...r, name: nameOf(r.code), ...finish(r) }))
-      .sort(
-        (a, b) =>
-          a.name.localeCompare(b.name, 'vi') || a.ym.localeCompare(b.ym),
-      );
+      .sort((a, b) => byUnit(a.code, b.code) || a.ym.localeCompare(b.ym));
     const sum = (key: 'kpi' | 'revenue' | 'kpiProduct') =>
       incomeRows.reduce<number | null>((s, r) => add(s, r[key]), null);
     const totals = finish({
@@ -579,9 +581,7 @@ export class AnalyticsKpiSaleService {
       period: p,
       restricted: scope.restricted,
       week,
-      users: codes
-        .map((c) => ({ code: c, name: nameOf(c) }))
-        .sort((a, b) => a.name.localeCompare(b.name, 'vi')),
+      users: codes.sort(byUnit).map((c) => ({ code: c, name: nameOf(c) })),
       cards: {
         kpi: totals.kpi,
         revenue: totals.revenue,
@@ -602,9 +602,11 @@ export class AnalyticsKpiSaleService {
   async getDaily(q: KpiSaleDailyQueryDto, user?: KpiViewer) {
     const scope = this.scopeOf(user);
     const p = this.period(q);
-    let from = q.from && q.from > p.from ? q.from : p.from;
-    let to = q.to && q.to < p.to ? q.to : p.to;
-    if (from > to) [from, to] = [to, from];
+    // Người dùng chọn ngược ngày thì đảo lại, rồi cắt trong kỳ xem.
+    const swap = !!q.from && !!q.to && q.from > q.to;
+    const [qFrom, qTo] = swap ? [q.to, q.from] : [q.from, q.to];
+    const from = qFrom && qFrom > p.from ? qFrom : p.from;
+    const to = qTo && qTo < p.to ? qTo : p.to;
     const ctes = await this.factCtes({
       from,
       to,
@@ -809,6 +811,12 @@ export class AnalyticsKpiSaleService {
          FROM pg) AS customers`;
     const bySeller = one?.by_seller ?? [];
     const customers = one?.customers ?? [];
+    const kpi = await this.base.kpiRules();
+    const unitNames = new Map<string | null, string>([
+      ...kpi.units.map((u) => [u.code, u.name] as const),
+      [KPI_UNMATCHED, KPI_UNMATCHED_LABEL],
+    ]);
+    const repOf = (c: string | null) => unitNames.get(c) ?? c;
 
     return {
       period: p,
@@ -816,7 +824,7 @@ export class AnalyticsKpiSaleService {
       bySeller: bySeller.map((r) => ({
         sellerId: r.seller_id,
         seller: r.seller_name,
-        rep: r.rep,
+        rep: repOf(r.rep),
         revenue: r.rev === null ? null : Number(r.rev),
         invoices: Number(r.invoices ?? 0),
       })),
@@ -832,7 +840,7 @@ export class AnalyticsKpiSaleService {
           code: r.customer_code,
           name: r.customer_name,
           salePic: r.sale_pic,
-          rep: r.rep,
+          rep: repOf(r.rep),
           revenue: r.rev === null ? null : Number(r.rev),
         })),
       },
@@ -853,7 +861,7 @@ export class AnalyticsKpiSaleService {
       scope,
       users: q.users,
     });
-    const [split, repRules, incomeRules, maps] = await Promise.all([
+    const [split, incomeRules, maps] = await Promise.all([
       this.fact<
         {
           rep: string | null;
@@ -868,7 +876,6 @@ export class AnalyticsKpiSaleService {
           SUM(sub_total) FILTER (WHERE NOT excluded)::float8 AS rev,
           SUM(sub_total) FILTER (WHERE income)::float8 AS income
         FROM lnx GROUP BY 1, 2, 3`,
-      this.listRepRules(),
       this.listIncomeRules(),
       this.listProductMaps(),
     ]);
@@ -879,7 +886,8 @@ export class AnalyticsKpiSaleService {
       period: p,
       restricted: scope.restricted,
       exclude: KPI_REVENUE_EXCLUDE,
-      repRules: repRules.filter((r) => r.isActive),
+      rulesFrom: KPI_RULES_FROM,
+      kpiUnits: await this.describeUnits(),
       incomeRules: incomeRules.filter((r) => r.isActive),
       productMaps: maps,
       split: split.map((r) => ({
@@ -894,6 +902,41 @@ export class AnalyticsKpiSaleService {
     };
   }
 
+  /** Các dòng KPI đang bật, điều kiện ghi bằng tên (bảng ở trang Logic). */
+  private async describeUnits() {
+    const { units } = await this.base.kpiRules();
+    const active = units.filter((u) => u.isActive);
+    if (!active.length) return [];
+    const rules = active.flatMap((u) => u.rules.filter((r) => r.isActive));
+    const userIds = rules.flatMap((r) => [...r.sellerIds, ...r.salePicIds]);
+    const groupIds = rules.flatMap((r) => r.customerGroupIds);
+    const [users, groups] = await Promise.all([
+      this.prisma.$queryRaw<{ id: number; name: string }[]>`
+        SELECT id, name FROM users WHERE id = ANY(${userIds}::int[])`,
+      this.prisma.$queryRaw<{ id: number; name: string }[]>`
+        SELECT id, name FROM customer_groups WHERE id = ANY(${groupIds}::int[])`,
+    ]);
+    const pick = (rows: { id: number; name: string }[], ids: number[]) =>
+      ids.map((id) => rows.find((r) => r.id === id)?.name ?? `#${id}`);
+    return active.map((u) => ({
+      id: u.id,
+      name: u.name,
+      code: u.code,
+      rules: u.rules
+        .filter((r) => r.isActive)
+        .map((r) => ({
+          id: r.id,
+          sellers: pick(users, r.sellerIds),
+          salePics: pick(users, r.salePicIds),
+          groups: pick(groups, r.customerGroupIds),
+          groupNameContains: r.groupNameContains,
+          nameContains: r.nameContains,
+          validFrom: r.validFrom,
+          validTo: r.validTo,
+        })),
+    }));
+  }
+
   // ─────────────────────────────────────────────────────────────────────────
   // Cấu hình (CRUD) — quyền reports:analytics_config
   // ─────────────────────────────────────────────────────────────────────────
@@ -906,7 +949,6 @@ export class AnalyticsKpiSaleService {
           AND ("isActive" OR split_part(email, '@', 1) IN (
             SELECT sale_code FROM analytics_kpi_revenue_targets
             UNION SELECT sale_code FROM analytics_kpi_product_targets
-            UNION SELECT sale_code FROM analytics_kpi_sale_rep_rules
             UNION SELECT sale_code FROM analytics_kpi_income_rules))
         ORDER BY split_part(email, '@', 1), id`,
       this.prisma.$queryRaw<{ name: string }[]>`
@@ -990,71 +1032,6 @@ export class AnalyticsKpiSaleService {
           sale_code = COALESCE(${d.saleCode?.trim() ?? null}::text, sale_code),
           product_group = COALESCE(${d.productGroup?.trim() ?? null}::text, product_group),
           kpi_value = COALESCE(${d.kpiValue ?? null}::float8, kpi_value),
-          updated_at = now()
-        WHERE id = ${id} RETURNING id`,
-    );
-  }
-
-  // ── Quy tắc người đại diện ───────────────────────────────────────────────
-  async listRepRules() {
-    const rows = await this.prisma.$queryRaw<
-      {
-        id: number;
-        priority: number;
-        salePic: string;
-        customerType: string | null;
-        region: string | null;
-        saleCode: string;
-        validFrom: Date | null;
-        validTo: Date | null;
-        isActive: boolean;
-        note: string | null;
-      }[]
-    >`
-      SELECT id, priority, sale_pic AS "salePic", customer_type AS "customerType", region,
-             sale_code AS "saleCode", valid_from AS "validFrom", valid_to AS "validTo",
-             is_active AS "isActive", note
-      FROM analytics_kpi_sale_rep_rules ORDER BY priority, id`;
-    const day = (d: Date | null) => (d ? d.toISOString().slice(0, 10) : null);
-    return rows.map((r) => ({
-      ...r,
-      validFrom: day(r.validFrom),
-      validTo: day(r.validTo),
-    }));
-  }
-
-  async createRepRule(d: KpiRepRuleDto) {
-    this.checkRange(d.validFrom, d.validTo);
-    return this.write(
-      'analytics_kpi_sale_rep_rules',
-      Prisma.sql`
-        INSERT INTO analytics_kpi_sale_rep_rules
-          (priority, sale_pic, customer_type, region, sale_code, valid_from, valid_to, is_active, note)
-        VALUES (${d.priority}, ${d.salePic.trim()}, ${this.blank(d.customerType)}, ${this.blank(d.region)},
-                ${d.saleCode.trim()}, ${d.validFrom || null}::date, ${d.validTo || null}::date,
-                ${d.isActive ?? true}, ${this.blank(d.note)})
-        RETURNING id`,
-    );
-  }
-
-  async updateRepRule(id: number, d: KpiRepRuleUpdateDto) {
-    this.checkRange(d.validFrom, d.validTo);
-    // Trường có trong body (kể cả null) mới được ghi; thiếu = giữ nguyên.
-    const has = (k: keyof KpiRepRuleUpdateDto) =>
-      Object.prototype.hasOwnProperty.call(d, k) as boolean;
-    return this.write(
-      'analytics_kpi_sale_rep_rules',
-      Prisma.sql`
-        UPDATE analytics_kpi_sale_rep_rules SET
-          priority = COALESCE(${d.priority ?? null}::int, priority),
-          sale_pic = COALESCE(${d.salePic?.trim() ?? null}::text, sale_pic),
-          customer_type = CASE WHEN ${has('customerType')} THEN ${this.blank(d.customerType)}::text ELSE customer_type END,
-          region = CASE WHEN ${has('region')} THEN ${this.blank(d.region)}::text ELSE region END,
-          sale_code = COALESCE(${d.saleCode?.trim() ?? null}::text, sale_code),
-          valid_from = CASE WHEN ${has('validFrom')} THEN ${d.validFrom || null}::date ELSE valid_from END,
-          valid_to = CASE WHEN ${has('validTo')} THEN ${d.validTo || null}::date ELSE valid_to END,
-          is_active = COALESCE(${d.isActive ?? null}::boolean, is_active),
-          note = CASE WHEN ${has('note')} THEN ${this.blank(d.note)}::text ELSE note END,
           updated_at = now()
         WHERE id = ${id} RETURNING id`,
     );
@@ -1192,10 +1169,5 @@ export class AnalyticsKpiSaleService {
 
   private clean(v: string[]): string[] {
     return [...new Set(v.map((s) => s.trim()).filter(Boolean))];
-  }
-
-  private checkRange(from?: string | null, to?: string | null) {
-    if (from && to && from > to)
-      throw new BadRequestException('"Từ ngày" phải trước "Đến ngày"');
   }
 }

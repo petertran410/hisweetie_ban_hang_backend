@@ -98,7 +98,7 @@ describe('nhóm Lark dạng topic', () => {
       decidedByRole: 'Kế toán trưởng',
     });
     const { title, content } = post.zh_cn;
-    expect(title).toBe('CEO duyệt thay đổi giá vốn');
+    expect(title).toBe('CEO duyệt thay đổi giá');
     expect(content[0]).toEqual([
       { tag: 'at', user_id: 'ou_c', user_name: 'CEO' },
       { tag: 'text', text: ' ' },
@@ -109,7 +109,7 @@ describe('nhóm Lark dạng topic', () => {
       { tag: 'text', text: ' (Kế toán trưởng) đã duyệt.' },
     ]);
     expect(content[2]).toEqual([
-      { tag: 'text', text: 'Đề nghị CEO duyệt thay đổi giá vốn.' },
+      { tag: 'text', text: 'Đề nghị CEO duyệt thay đổi giá.' },
     ]);
     expect(content[3]).toEqual([
       { tag: 'a', text: 'Mở phiếu để xử lý', href: 'http://pos/x&open=1' },

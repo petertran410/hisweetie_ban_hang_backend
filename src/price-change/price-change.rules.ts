@@ -18,7 +18,6 @@ import type { CostLine, PriceLine } from './price-change.constants';
 export interface RuleTicket {
   stage: string;
   createdById?: number | null;
-  hasCost?: boolean | null;
   kttDecision?: string | null;
   ceoDecision?: string | null;
 }
@@ -35,29 +34,19 @@ export function isFinalStage(stage: string): boolean {
   return (FINAL_STAGES as string[]).includes(stage);
 }
 
-/** Các bước phiếu đi qua: có đổi giá vốn thì thêm bước CEO. */
-export function stagePath(hasCost: boolean): PcStage[] {
-  return hasCost
-    ? [
-        PC_STAGE.PROPOSAL,
-        PC_STAGE.CHIEF_ACCOUNTANT,
-        PC_STAGE.CEO,
-        PC_STAGE.DATA,
-        PC_STAGE.DONE,
-      ]
-    : [
-        PC_STAGE.PROPOSAL,
-        PC_STAGE.CHIEF_ACCOUNTANT,
-        PC_STAGE.DATA,
-        PC_STAGE.DONE,
-      ];
-}
+/** Các bước của mọi phiếu: đổi giá vốn hay giá bán đều qua CEO duyệt. */
+export const STAGE_PATH: PcStage[] = [
+  PC_STAGE.PROPOSAL,
+  PC_STAGE.CHIEF_ACCOUNTANT,
+  PC_STAGE.CEO,
+  PC_STAGE.DATA,
+  PC_STAGE.DONE,
+];
 
 /** Bước kế tiếp khi bước hiện tại được duyệt / hoàn tất. */
-export function nextStage(stage: string, hasCost: boolean): PcStage | null {
-  const path = stagePath(hasCost);
-  const i = path.indexOf(stage as PcStage);
-  return i >= 0 && i < path.length - 1 ? path[i + 1] : null;
+export function nextStage(stage: string): PcStage | null {
+  const i = STAGE_PATH.indexOf(stage as PcStage);
+  return i >= 0 && i < STAGE_PATH.length - 1 ? STAGE_PATH[i + 1] : null;
 }
 
 /** Có quyết định Từ chối → Rejected; đã tới Phòng Dữ Liệu / Hoàn thành → Approved. */
@@ -72,6 +61,20 @@ export function computeStatus(ticket: RuleTicket): PcStatus {
     return PC_STATUS.APPROVED;
   }
   return PC_STATUS.UNDER_REVIEW;
+}
+
+/**
+ * Điều kiện lọc theo trạng thái. Phiếu đã kết thúc chỉ còn tính là "Từ chối" (nếu bị từ chối),
+ * không nằm trong Đang duyệt / Đã duyệt.
+ */
+export function statusWhere(statuses: string[]) {
+  return {
+    status: { in: statuses },
+    OR: [
+      { stage: { not: PC_STAGE.ENDED as string } },
+      { status: PC_STATUS.REJECTED as string },
+    ],
+  };
 }
 
 export interface ItemInput {

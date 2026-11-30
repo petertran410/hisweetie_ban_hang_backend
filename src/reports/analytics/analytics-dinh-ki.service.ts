@@ -19,6 +19,15 @@ import {
   todayVn,
 } from './analytics-period';
 import {
+  KpiRuleSet,
+  kpiOldInvoiceCond,
+  kpiOwnerCtes,
+  kpiRulesApply,
+  kpiRulesOn,
+  kpiTargetCodes,
+  kpiTargetCond,
+} from './analytics-kpi-rules';
+import {
   DinhKiBrandQueryDto,
   DinhKiDateQueryDto,
   DinhKiDetailQueryDto,
@@ -48,6 +57,8 @@ import {
 //     week_offset = 0 / Orders_ThisWeek / KH mới = cả tuần thứ 2 → CN.
 //   • Khách mới = khách có hoá đơn đầu tiên (mọi thời gian, của nhân viên sale /
 //     của team khi tính theo team) nằm trong kỳ.
+//   • Từ 01/11/2026 hoá đơn thuộc team / nhân viên theo quy tắc tính KPI
+//     (analytics-kpi-rules.ts); trước đó theo người bán.
 //   • Chỉ tiêu theo sale: analytics_kpi_revenue_targets (sale_code = phần trước @
 //     của email nhân viên). Chỉ tiêu theo nhóm hàng: analytics_dk_group_targets.
 // Mỗi trang gom mọi số liệu dòng hàng / hoá đơn / khách mới vào 1 câu SQL (collect)
@@ -62,7 +73,7 @@ type DimCol =
   | 'group2026'
   | 'visual_group'
   | 'team_id'
-  | 'user_id'
+  | 'owner_name'
   | 'region'
   | 'customer_type'
   | 'product_type'
@@ -578,7 +589,7 @@ export class AnalyticsDinhKiService {
           line: {
             group: ['group2026'],
             visual: ['visual_group'],
-            user: ['user_id'],
+            user: ['owner_name'],
           },
         },
         f,
@@ -652,17 +663,13 @@ export class AnalyticsDinhKiService {
       };
     });
 
-    // Hiệu quả nhân sự — doanh thu dòng hàng theo nhân viên
-    const userIds = [...keysCurPrev('user')].map(Number).filter(Boolean);
-    const users = userIds.length
-      ? await this.prisma.$queryRaw<{ id: number; name: string }[]>`
-          SELECT id, name FROM users WHERE id = ANY(${userIds}::int[])`
-      : [];
-    const staff = users
-      .map((u) => ({
-        name: u.name,
-        previous: get('prev', 'user', String(u.id)).amount,
-        current: get('cur', 'user', String(u.id)).amount,
+    // Hiệu quả nhân sự — doanh thu dòng hàng theo nhân viên (từ 01/11/2026: dòng KPI)
+    const staff = [...keysCurPrev('user')]
+      .filter(Boolean)
+      .map((name) => ({
+        name,
+        previous: get('prev', 'user', name).amount,
+        current: get('cur', 'user', name).amount,
       }))
       .filter((u) => u.previous || u.current)
       .sort((a, b) => viSort(a.name, b.name));
@@ -737,6 +744,7 @@ export class AnalyticsDinhKiService {
       ? inMonths.filter((d) => weekSet.has(monday(d)))
       : inMonths;
 
+    const kpi = await this.base.kpiRules();
     const sellers = await this.prisma.$queryRaw<
       {
         user_id: number;
@@ -757,32 +765,49 @@ export class AnalyticsDinhKiService {
       LEFT JOIN analytics_sale_teams t ON t.id = m.team_id
       ORDER BY s.sort_order, s.seller_group, u.name`;
 
-    const teamOptions = [
-      ...new Map(
-        sellers
-          .filter((s) => s.team_id !== null)
-          .sort((a, b) => (a.team_sort ?? 0) - (b.team_sort ?? 0))
-          .map((s) => [s.team_id!, { id: s.team_id!, name: s.team_name! }]),
-      ).values(),
-    ];
+    const r = dates[dates.length - 1];
+    // Ngày mốc từ 01/11/2026: nhóm "Người Bán" = dòng KPI; nhóm cũ của nhân viên gắn dòng
+    // KPI mang tên dòng đó để số tháng trước không tách thành dòng khác.
+    const newEra = !!dates.length && kpiRulesApply(kpi, r);
+    const oldGroupOf = new Map(sellers.map((s) => [s.user_id, s.seller_group]));
+    const unitOfGroup = new Map(
+      [...kpi.units]
+        .reverse()
+        .map((u) => [oldGroupOf.get(u.userId) ?? '', u] as const),
+    );
+    const groupLabel = (g: string) => (newEra && unitOfGroup.get(g)?.name) || g;
+    const unitLabel = (u: KpiRuleSet['units'][number]) =>
+      newEra ? u.name : (oldGroupOf.get(u.userId) ?? u.name);
+    const teams = sellers
+      .filter((s) => s.team_id !== null)
+      .sort((a, b) => (a.team_sort ?? 0) - (b.team_sort ?? 0))
+      .map((s) => ({ id: s.team_id!, name: s.team_name! }));
+    if (newEra)
+      for (const u of kpi.units)
+        if (u.isActive && u.teamId !== null)
+          teams.push({ id: u.teamId, name: u.teamName ?? '' });
+    const activeLabels = newEra
+      ? kpi.units.filter((u) => u.isActive).map(unitLabel)
+      : [];
     const options = {
       weeks: weekOptions,
-      teams: teamOptions,
-      sellerGroups: [...new Set(sellers.map((s) => s.seller_group))],
+      teams: [...new Map(teams.map((t) => [t.id, t])).values()],
+      sellerGroups: [
+        ...new Set([
+          ...activeLabels,
+          ...sellers.map((s) => groupLabel(s.seller_group)),
+        ]),
+      ],
     };
     const updatedAt = new Date().toISOString();
     if (!dates.length) return { empty: true as const, options, updatedAt };
 
-    const r = dates[dates.length - 1];
     const teamIds = q.saleTeamIds?.length ? new Set(q.saleTeamIds) : null;
     const groupNames = q.sellerGroups?.length ? new Set(q.sellerGroups) : null;
     const userFiltered = !!(teamIds || groupNames);
-    const selected = sellers.filter(
-      (s) =>
-        (!teamIds || (s.team_id !== null && teamIds.has(s.team_id))) &&
-        (!groupNames || groupNames.has(s.seller_group)),
-    );
-    const allIds = sellers.map((s) => s.user_id);
+    const pass = (group: string, ...teamId: (number | null)[]) =>
+      (!teamIds || teamId.some((t) => t !== null && teamIds.has(t))) &&
+      (!groupNames || groupNames.has(group));
 
     // Các khoảng ngày cần doanh thu theo ngày.
     const pmDate = edate(r, -1);
@@ -809,7 +834,7 @@ export class AnalyticsDinhKiService {
     const hi = maxD(r, today);
 
     const [daily, kpiRows] = await Promise.all([
-      this.v2Daily(lo, hi),
+      this.v2Daily(lo, hi, kpi),
       this.prisma.$queryRaw<
         { year: number; month: number; sc: string; v: number }[]
       >`
@@ -819,14 +844,68 @@ export class AnalyticsDinhKiService {
         GROUP BY year, month, lower(sale_code)`,
     ]);
 
-    // Doanh thu theo user × ngày (amount) + phần của khách mới trong tháng (isNew).
+    // Thành viên = (nhóm, người bán): nhóm Hằng Tuần trước 01/11/2026, dòng KPI từ đó.
+    type Member = {
+      key: string;
+      group: string;
+      userId: number;
+      name: string;
+      teams: (number | null)[];
+      sc: string | null;
+    };
+    const members = new Map<string, Member>();
+    const unitById = new Map(kpi.units.map((u) => [u.id, u]));
+    const addMember = (
+      group: string,
+      userId: number,
+      name: string,
+      team: number | null,
+      sc: string | null,
+    ) => {
+      const key = `${group}|${userId}`;
+      const m = members.get(key);
+      if (m) m.teams.push(team);
+      else members.set(key, { key, group, userId, name, teams: [team], sc });
+      return key;
+    };
+    const oldKey = new Map<number, string>();
+    for (const u of kpi.units)
+      if (newEra && u.isActive)
+        addMember(unitLabel(u), u.userId, '', u.teamId, null);
+    for (const x of sellers) {
+      const g = groupLabel(x.seller_group);
+      const key = addMember(g, x.user_id, x.name, x.team_id, x.sc);
+      Object.assign(members.get(key)!, { name: x.name, sc: x.sc });
+      oldKey.set(x.user_id, key);
+    }
+
+    // Doanh thu theo thành viên × ngày (amount) + phần của khách mới trong tháng (isNew).
     const dayRev = new Map<string, { amount: number; isNew: number }>();
-    for (const row of daily)
-      dayRev.set(`${row.user_id}|${this.iso(row.d)}`, {
+    for (const row of daily) {
+      const unit = row.unit_id === null ? null : unitById.get(row.unit_id);
+      const uid = row.user_id ?? 0;
+      const key = unit
+        ? addMember(
+            unitLabel(unit),
+            uid,
+            row.seller_name ?? '(Trống)',
+            unit.teamId,
+            null,
+          )
+        : oldKey.get(uid);
+      if (!key) continue;
+      const m = members.get(key)!;
+      if (!m.name) m.name = row.seller_name ?? '(Trống)';
+      dayRev.set(`${key}|${this.iso(row.d)}`, {
         amount: Number(row.amount),
         isNew: Number(row.new_amount),
       });
-    const sumDays = (ids: number[], list: IsoDate[], newOnly = false) => {
+    }
+    const all = [...members.values()];
+    for (const m of all) m.name ||= m.group;
+    const selected = all.filter((m) => pass(m.group, ...m.teams));
+    const allIds = all.map((m) => m.key);
+    const sumDays = (ids: string[], list: IsoDate[], newOnly = false) => {
       let s = 0;
       for (const d of list)
         for (const id of ids) {
@@ -840,32 +919,46 @@ export class AnalyticsDinhKiService {
       for (let d = from; d <= to; d = addDays(d, 1)) out.push(d);
       return out;
     };
-    const rev = (ids: number[], from: IsoDate, to: IsoDate) =>
+    const rev = (ids: string[], from: IsoDate, to: IsoDate) =>
       sumDays(ids, span(from, to));
 
     // KPI tháng theo sale_code; không lọc người bán → mọi dòng KPI của tháng.
-    const kpiOf = (sc: (string | null)[] | null, yy: number, mm: number) => {
-      const set = sc ? new Set(sc.filter((x): x is string => !!x)) : null;
+    // Trước 11/2026 theo mã của người bán, từ 11/2026 theo mã của dòng KPI.
+    type KpiSel = { sc: (string | null)[]; units: string[] };
+    const kpiOf = (sel: KpiSel | null, yy: number, mm: number) => {
+      const allowed = kpiTargetCodes(kpi, yy, mm);
+      const set = sel ? new Set(allowed ? sel.units : sel.sc) : null;
       return kpiRows
         .filter(
-          (k) => k.year === yy && k.month === mm && (!set || set.has(k.sc)),
+          (k) =>
+            k.year === yy &&
+            k.month === mm &&
+            (!allowed || allowed.has(k.sc)) &&
+            (!set || set.has(k.sc)),
         )
         .reduce((s, k) => s + Number(k.v), 0);
     };
+    const unitCodes = (pred: (u: KpiRuleSet['units'][number]) => boolean) =>
+      kpi.units.filter(pred).map((u) => u.code.toLowerCase());
 
     const ry = parts(r).y;
     const rm = parts(r).m;
-    const selIds = selected.map((s) => s.user_id);
-    const selSc = userFiltered ? selected.map((s) => s.sc) : null;
+    const selIds = selected.map((m) => m.key);
+    const selKpi: KpiSel | null = userFiltered
+      ? {
+          sc: selected.map((m) => m.sc),
+          units: unitCodes((u) => pass(unitLabel(u), u.teamId)),
+        }
+      : null;
     const weekStarts = new Set(dates.map(monday));
     // DS_selected_week: đúng 1 tuần đang lọc → doanh số tuần đó, ngược lại tuần hiện tại.
-    const selectedWeek = (ids: number[]) =>
+    const selectedWeek = (ids: string[]) =>
       weekStarts.size === 1
         ? sumDays(ids, dates)
         : rev(ids, curWeek.from, curWeek.to);
 
-    const metrics = (ids: number[], sc: (string | null)[] | null) => {
-      const kpi = kpiOf(sc, ry, rm);
+    const metrics = (ids: string[], sel: KpiSel | null) => {
+      const kpi = kpiOf(sel, ry, rm);
       const ds = rev(ids, monthStart(r), r);
       const dsPrev = rev(ids, prevMtd.from, prevMtd.to);
       const wk = rev(ids, weekR.from, weekR.to);
@@ -884,38 +977,59 @@ export class AnalyticsDinhKiService {
     const nonEmpty = (x: ReturnType<typeof metrics>) =>
       !!(x.kpi || x.revenue || x.previousMtd || x.thisWeek || x.lastWeek);
 
-    const self = metrics(selIds, selSc);
+    const self = metrics(selIds, selKpi);
     const deptKpi = kpiOf(null, ry, rm);
     const deptRevenue = rev(allIds, monthStart(r), r);
     const selWeek = selectedWeek(selIds);
     const deptWeek = selectedWeek(allIds);
 
     // Pivot "Hiệu suất nhân viên sale": Người Bán → Cá Nhân.
-    const pivot = [...new Set(selected.map((s) => s.seller_group))]
+    const pivot = [...new Set(selected.map((m) => m.group))]
       .map((g) => {
-        const members = selected.filter((s) => s.seller_group === g);
+        const list = selected.filter((m) => m.group === g);
         return {
           name: g,
           ...metrics(
-            members.map((s) => s.user_id),
-            members.map((s) => s.sc),
+            list.map((m) => m.key),
+            {
+              sc: list.map((m) => m.sc),
+              units: unitCodes((u) => unitLabel(u) === g),
+            },
           ),
-          users: members
-            .map((s) => ({ name: s.name, ...metrics([s.user_id], [s.sc]) }))
+          users: list
+            .map((m) => ({
+              name: m.name,
+              ...metrics([m.key], {
+                sc: [m.sc],
+                units: unitCodes(
+                  (u) => unitLabel(u) === g && u.userId === m.userId,
+                ),
+              }),
+            }))
             .filter(nonEmpty),
         };
       })
       .filter(nonEmpty);
     // KPI của sale_code không thuộc người bán nào (Power BI hiện dòng trống).
     if (!userFiltered) {
-      const known = new Set(sellers.map((s) => s.sc));
+      const allowed = kpiTargetCodes(kpi, ry, rm);
+      const known = new Set([
+        ...sellers.map((x) => x.sc),
+        ...(allowed ? unitCodes(() => true) : []),
+      ]);
       const orphan = kpiRows
-        .filter((k) => k.year === ry && k.month === rm && !known.has(k.sc))
+        .filter(
+          (k) =>
+            k.year === ry &&
+            k.month === rm &&
+            (!allowed || allowed.has(k.sc)) &&
+            !known.has(k.sc),
+        )
         .reduce((s, k) => s + Number(k.v), 0);
       if (orphan)
         pivot.push({
           name: '(Trống)',
-          ...metrics([], []),
+          ...metrics([], { sc: [], units: [] }),
           kpi: orphan,
           users: [],
         });
@@ -930,7 +1044,7 @@ export class AnalyticsDinhKiService {
     const kpiByMonth = new Map<string, number>();
     const cumulative = dates.map((d) => {
       if (!kpiByMonth.has(ym(d)))
-        kpiByMonth.set(ym(d), kpiOf(selSc, parts(d).y, parts(d).m));
+        kpiByMonth.set(ym(d), kpiOf(selKpi, parts(d).y, parts(d).m));
       return {
         date: d,
         label: ddmm(d),
@@ -971,10 +1085,26 @@ export class AnalyticsDinhKiService {
    * Doanh thu theo nhân viên × ngày của báo cáo Hằng Tuần (Revenue của version 2:
    * Σ sub_total không làm tròn, bỏ STTTW01 từ 01/07/2026, chỉ nhân viên trong
    * analytics_dk_weekly_sellers) + phần doanh thu của "khách mới trong tháng"
-   * (tháng của hoá đơn = tháng mua đầu tiên của khách cha).
+   * (tháng của hoá đơn = tháng mua đầu tiên của khách cha). Từ 01/11/2026: hoá đơn
+   * khớp quy tắc tính KPI, kèm dòng KPI (unit_id; NULL = cách cũ).
    */
-  private async v2Daily(lo: IsoDate, hi: IsoDate) {
+  private async v2Daily(lo: IsoDate, hi: IsoDate, kpi: KpiRuleSet) {
     const lake = await this.base.dataLakeReady();
+    const on = kpiRulesApply(kpi, hi);
+    const ownCtes = on
+      ? Prisma.sql`${kpiOwnerCtes(kpi, { to: hi })},`
+      : Prisma.empty;
+    const oldCond = kpiOldInvoiceCond(kpi);
+    const kpiRows = (cols: Prisma.Sql, cond: Prisma.Sql) =>
+      on
+        ? Prisma.sql`
+        UNION ALL
+        SELECT ${cols}
+        FROM kpi_own o
+        JOIN kpi_inv v ON v.id = o.invoice_id
+        LEFT JOIN customers c ON c.id = v.customer_id
+        WHERE o.unit_id IS NOT NULL ${cond}`
+        : Prisma.empty;
     const oldInv = lake
       ? Prisma.sql`
         UNION ALL
@@ -986,15 +1116,24 @@ export class AnalyticsDinhKiService {
         WHERE o.status <> 2`
       : Prisma.empty;
     return this.base.q<
-      { user_id: number; d: Date; amount: number; new_amount: number }[]
+      {
+        unit_id: number | null;
+        user_id: number | null;
+        seller_name: string | null;
+        d: Date;
+        amount: number;
+        new_amount: number;
+      }[]
     >(Prisma.sql`
-      WITH hist AS (
+      WITH ${ownCtes}
+      hist AS (
         SELECT (i."purchaseDate" + interval '7 hour')::date AS d, c.code AS customer_code
         FROM invoices i
         JOIN analytics_dk_weekly_sellers s ON s.user_id = i."soldById"
         LEFT JOIN customers c ON c.id = i."customerId"
-        WHERE i.status <> 2
+        WHERE i.status <> 2 ${oldCond}
         ${oldInv}
+        ${kpiRows(Prisma.sql`v.d, c.code AS customer_code`, Prisma.empty)}
       ),
       ${this.base.custCte(Prisma.sql`c.code IN (SELECT customer_code FROM hist WHERE customer_code IS NOT NULL)`)},
       first_p AS (
@@ -1003,20 +1142,25 @@ export class AnalyticsDinhKiService {
         GROUP BY 1
       ),
       inv AS (
-        SELECT i.id, i."soldById" AS user_id, (i."purchaseDate" + interval '7 hour')::date AS d,
-               c.code AS customer_code
+        SELECT NULL::int AS unit_id, i.id, i."soldById" AS user_id,
+               (i."purchaseDate" + interval '7 hour')::date AS d, c.code AS customer_code
         FROM invoices i
         JOIN analytics_dk_weekly_sellers s ON s.user_id = i."soldById"
         LEFT JOIN customers c ON c.id = i."customerId"
-        WHERE i.status <> 2
+        WHERE i.status <> 2 ${oldCond}
           AND (i."purchaseDate" + interval '7 hour')::date BETWEEN ${lo}::date AND ${hi}::date
+        ${kpiRows(
+          Prisma.sql`o.unit_id, v.id, v.seller_id, v.d, c.code`,
+          Prisma.sql`AND v.d BETWEEN ${lo}::date AND ${hi}::date`,
+        )}
       )
-      SELECT x.user_id, x.d,
+      SELECT x.unit_id, x.user_id, MAX(su.name) AS seller_name, x.d,
         COALESCE(SUM(v.sub_total), 0)::float8 AS amount,
         COALESCE(SUM(v.sub_total) FILTER (
           WHERE date_trunc('month', fp.fd) = date_trunc('month', x.d)), 0)::float8 AS new_amount
       FROM inv x
       JOIN invoice_details dd ON dd."invoiceId" = x.id
+      LEFT JOIN users su ON su.id = x.user_id
       LEFT JOIN products p ON p.id = dd."productId"
       CROSS JOIN LATERAL (
         SELECT (COALESCE(dd.quantity, 0) * COALESCE(dd.price, 0)
@@ -1025,7 +1169,7 @@ export class AnalyticsDinhKiService {
       LEFT JOIN cust cu ON cu.code = x.customer_code
       LEFT JOIN first_p fp ON fp.p = COALESCE(cu.parent_name, ${BLANK})
       WHERE x.d < ${V2_EXCLUDE_FROM}::date OR COALESCE(p.code, '') <> ${V2_EXCLUDED_PRODUCT}
-      GROUP BY x.user_id, x.d`);
+      GROUP BY x.unit_id, x.user_id, x.d`);
   }
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -1277,19 +1421,12 @@ export class AnalyticsDinhKiService {
       saleTeamId: f.saleTeamId,
       parentName: f.parentName,
     } as AnalyticsBusinessQueryDto;
-    const base = await this.base.baseCtes(q, dateCond);
-    // Người bán của hoá đơn cũ (mã KiotViet → users.kiot_viet_id): truy vấn con
-    // theo từng hoá đơn cũ (khoá chính code) — tránh nested loop trên CTE.
-    const oldUser = lake
-      ? Prisma.sql`(SELECT ou.id FROM data_lake.invoice o
-           JOIN users ou ON ou.kiot_viet_id::text = o."soldById"
-           WHERE o.code = x.code LIMIT 1)`
-      : Prisma.sql`NULL::int`;
+    const base = await this.base.baseCtes(q, dateCond, { kpiRules: true });
     // Dòng hàng hoá đơn cũ (giống line_raw của baseCtes).
     const oldLines = lake
       ? Prisma.sql`
         UNION ALL
-        SELECT x.code, x.d, x.ok, x.customer_code, x.region, x.customer_type, x.team_id, x.user_id,
+        SELECT x.code, x.d, x.ok, x.customer_code, x.region, x.customer_type, x.team_id, x.owner_name,
                od."productCode",
                COALESCE(od.quantity, 0)::float8,
                (COALESCE(od.quantity, 0) * COALESCE(od.price, 0)
@@ -1301,27 +1438,16 @@ export class AnalyticsDinhKiService {
       ? Prisma.sql`WHERE pr.group2026 = ${f.productGroup}`
       : Prisma.empty;
     return Prisma.sql`${base},
-      dk_inv0 AS MATERIALIZED (
-        SELECT x.id, x.is_new, x.code, x.d, x.ok, x.total, x.customer_code, x.parent_name,
-               x.customer_type, x.region, i."soldById" AS user_id
-        FROM invx x JOIN invoices i ON i.id = x.id
-        WHERE x.is_new
-        UNION ALL
-        SELECT x.id, x.is_new, x.code, x.d, x.ok, x.total, x.customer_code, x.parent_name,
-               x.customer_type, x.region, ${oldUser} AS user_id
-        FROM invx x
-        WHERE NOT x.is_new
-      ),
       dk_inv AS MATERIALIZED (
-        SELECT x.*, m.team_id
-        FROM dk_inv0 x
-        LEFT JOIN analytics_sale_team_members m ON m.user_id = x.user_id
+        SELECT x.id, x.is_new, x.code, x.d, x.ok, x.total, x.customer_code, x.parent_name,
+               x.customer_type, x.region, x.team_id, x.owner_name
+        FROM invx x
       ),
       dk_pname AS (
         SELECT DISTINCT ON (code) code, name FROM products ORDER BY code, id
       ),
       dk_line0 AS (
-        SELECT x.code, x.d, x.ok, x.customer_code, x.region, x.customer_type, x.team_id, x.user_id,
+        SELECT x.code, x.d, x.ok, x.customer_code, x.region, x.customer_type, x.team_id, x.owner_name,
                p.code AS product_code,
                COALESCE(d.quantity, 0)::float8 AS quantity,
                (COALESCE(d.quantity, 0) * COALESCE(d.price, 0)
@@ -1332,7 +1458,7 @@ export class AnalyticsDinhKiService {
         ${oldLines}
       ),
       dk_line AS (
-        SELECT l.code, l.d, l.ok, l.customer_code, l.region, l.customer_type, l.team_id, l.user_id,
+        SELECT l.code, l.d, l.ok, l.customer_code, l.region, l.customer_type, l.team_id, l.owner_name,
                ROUND(l.quantity)::float8 AS quantity, ROUND(l.sub_total)::float8 AS sub_total,
                l.product_code, pn.name AS product_name,
                pr.product_type, pr.category, pr.group2026, pr.visual_group
@@ -1377,26 +1503,39 @@ export class AnalyticsDinhKiService {
       const oldHist = lake
         ? Prisma.sql`
           UNION ALL
-          SELECT c.code, m.team_id, (o."purchaseDate" + interval '7 hour')::date
+          SELECT c.code, s.team_id, (o."purchaseDate" + interval '7 hour')::date
           FROM data_lake.invoice o
           JOIN seller s ON s.kiot_viet_id::text = o."soldById"
           JOIN customers c ON c.code = o."customerCode"
           JOIN dk_cand cd ON cd.customer_code = c.code
-          LEFT JOIN analytics_sale_team_members m ON m.user_id = s.user_id
           WHERE o.status <> 2`
+        : Prisma.empty;
+      const kpi = await this.base.kpiRules();
+      const teamCond = f.saleTeamId
+        ? Prisma.sql`AND u.team_id = ${f.saleTeamId}`
+        : Prisma.empty;
+      const kpiHist = kpiRulesOn(kpi)
+        ? Prisma.sql`
+          UNION ALL
+          SELECT c.code, u.team_id, o.d
+          FROM (SELECT o.unit_id, v.customer_id, v.d
+                FROM kpi_own o JOIN kpi_inv v ON v.id = o.invoice_id) o
+          JOIN kpi_unit u ON u.id = o.unit_id AND u.team_id IS NOT NULL ${teamCond}
+          JOIN customers c ON c.id = o.customer_id
+          JOIN dk_cand cd ON cd.customer_code = c.code`
         : Prisma.empty;
       // Lịch sử hoá đơn (mọi thời gian) của các khách có hoá đơn trong kỳ.
       ncCtes = Prisma.sql`,
         dk_cand AS (SELECT DISTINCT customer_code FROM dk_inv WHERE customer_code IS NOT NULL),
         dk_hist AS (
-          SELECT c.code AS customer_code, m.team_id, (i."purchaseDate" + interval '7 hour')::date AS d
+          SELECT c.code AS customer_code, s.team_id, (i."purchaseDate" + interval '7 hour')::date AS d
           FROM invoices i
           JOIN seller s ON s.user_id = i."soldById"
           JOIN customers c ON c.id = i."customerId"
           JOIN dk_cand cd ON cd.customer_code = c.code
-          LEFT JOIN analytics_sale_team_members m ON m.user_id = i."soldById"
-          WHERE i.status <> 2
+          WHERE i.status <> 2 ${kpiOldInvoiceCond(kpi)}
           ${oldHist}
+          ${kpiHist}
         ),
         dk_fa AS (
           SELECT customer_code, MIN(d) AS fd FROM dk_hist
@@ -1592,8 +1731,9 @@ export class AnalyticsDinhKiService {
     >`
       WITH km AS (
         SELECT lower(sale_code) AS sc, SUM(kpi_value) AS v
-        FROM analytics_kpi_revenue_targets
+        FROM analytics_kpi_revenue_targets t
         WHERE year = ${year} AND month = ${month}
+          AND ${kpiTargetCond(await this.base.kpiRules())}
         GROUP BY lower(sale_code)
       ),
       su AS (
