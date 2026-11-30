@@ -431,7 +431,11 @@ export class LarkApprovalMirrorService {
             branchId,
             receipt: mirror.direction === 'RECEIPT',
             amount: Number(amount),
-            at: mirror.occurredAt || completedAt,
+            // PHIẾU CHI dò theo ngày duyệt, giống lúc quyết định ghi quỹ.
+            at:
+              mirror.formKind === 'PHIEU_CHI'
+                ? completedAt
+                : mirror.occurredAt || completedAt,
           })));
       // Đơn từ mốc trở đi mà quỹ không có tiền ra / vào: không tạo dòng "Đã chi".
       if (!existing && !fundRow && !ledgerOnLark) return null;

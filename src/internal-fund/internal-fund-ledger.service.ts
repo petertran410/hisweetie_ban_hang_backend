@@ -5,8 +5,12 @@ import { randomUUID } from 'crypto';
 import {
   ApprovalFormItem,
   RECEIPT_FIELD_IDS,
+  larkFundCutoff,
   larkLedgerCutoff,
   readFundReceipt,
+  readPaymentVoucherDate,
+  readSalaryAdvanceDate,
+  savedLarkFormDate,
 } from '../approval-lifecycle/approval-lifecycle.constants';
 import {
   INTERNAL_FINANCE_STATUS,
@@ -105,6 +109,33 @@ interface LarkCashRequest {
   createdById: number;
   completedAt: Date | null;
   formSnapshot: unknown;
+  detailSnapshot?: unknown;
+}
+
+/**
+ * Ngày ghi quỹ của đơn PHIẾU CHI ("Ngày chi tiền") và TẠM ỨNG LƯƠNG ("Ngày đề
+ * xuất"): ngày trên phiếu, không phải ngày duyệt. Ngày trước mốc quỹ lên POS của
+ * loại đơn ghi vào đầu ngày mốc như phiếu chi tuần. Đơn duyệt trước mốc (chỉ
+ * lệnh gộp sổ VPSG ghi quỹ) giữ ngày duyệt. Trả null thì ghi theo ngày duyệt.
+ */
+export function larkCashFundDate(
+  request: Pick<
+    LarkCashRequest,
+    'branchId' | 'completedAt' | 'formSnapshot' | 'detailSnapshot'
+  >,
+  sourceType: string,
+): Date | null {
+  const paidAt = savedLarkFormDate(
+    request,
+    sourceType === FUND_SOURCE_TYPE.LARK_SALARY_ADVANCE
+      ? readSalaryAdvanceDate
+      : readPaymentVoucherDate,
+  );
+  if (!paidAt || !request.branchId) return null;
+  const cutoff = larkFundCutoff(request.branchId, sourceType);
+  if (request.completedAt && request.completedAt < cutoff) return null;
+  const date = fundDayStart(paidAt);
+  return date < cutoff ? cutoff : date;
 }
 
 export interface SystemFundTransactionInput {
@@ -1178,7 +1209,8 @@ export class InternalFundLedgerService {
     return row;
   }
 
-  // Đơn PHIẾU CHI tạo trên Lark: duyệt thì trừ quỹ, thu hồi sau duyệt thì hủy.
+  // Đơn PHIẾU CHI tạo trên Lark: duyệt thì trừ quỹ vào ngày chi trên phiếu, thu
+  // hồi sau duyệt thì hủy.
   applyPaymentVoucher(
     tx: Prisma.TransactionClient,
     request: LarkCashRequest,
@@ -1197,7 +1229,8 @@ export class InternalFundLedgerService {
     );
   }
 
-  // Đơn TẠM ỨNG LƯƠNG chi tiền mặt từ quỹ: duyệt thì trừ quỹ, thu hồi thì hủy.
+  // Đơn TẠM ỨNG LƯƠNG chi tiền mặt từ quỹ: duyệt thì trừ quỹ vào ngày đề xuất
+  // trên phiếu, thu hồi thì hủy.
   applySalaryAdvance(
     tx: Prisma.TransactionClient,
     request: LarkCashRequest,
@@ -1251,7 +1284,10 @@ export class InternalFundLedgerService {
       transactionType: 'EXPENSE',
       codeKind: 'CHI',
       amount: cash.amount,
-      occurredAt: request.completedAt || new Date(),
+      occurredAt:
+        larkCashFundDate(request, kind.sourceType) ||
+        request.completedAt ||
+        new Date(),
       description: cash.description || kind.fallbackDescription,
       sourceType: kind.sourceType,
       sourceKey: key,

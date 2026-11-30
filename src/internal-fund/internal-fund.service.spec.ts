@@ -514,6 +514,158 @@ describe('Internal fund ledger', () => {
     expect(f.transactions[0].status).toBe('CANCELLED');
   });
 
+  describe('Lark cash order fund date', () => {
+    const paymentDate = (value: string) => ({
+      id: 'widget17321750020230001',
+      name: 'Ngày chi tiền',
+      type: 'date',
+      value,
+    });
+    const voucher = (
+      branchId: number,
+      completedAt: string,
+      paid?: string,
+      latest?: string,
+    ) => ({
+      id: 51,
+      status: 'APPROVED',
+      branchId,
+      createdById: 7,
+      completedAt: new Date(completedAt),
+      formSnapshot: {
+        form: paid ? [paymentDate(paid)] : [],
+        metadata: { amount: 500000, description: 'Mua bìa' },
+      },
+      ...(latest
+        ? { detailSnapshot: { form: JSON.stringify([paymentDate(latest)]) } }
+        : {}),
+    });
+
+    it.each([
+      [
+        'the payment date, not the approval date',
+        voucher(6, '2026-11-28T10:00:00+07:00', '2026-11-26T00:00:00+07:00'),
+        '2026-11-26T00:00:00+07:00',
+      ],
+      [
+        'a payment date after the approval',
+        voucher(6, '2026-11-28T10:00:00+07:00', '2026-11-30T00:00:00+07:00'),
+        '2026-11-30T00:00:00+07:00',
+      ],
+      [
+        'the date edited on Lark while waiting for approval',
+        voucher(
+          1,
+          '2026-11-28T10:00:00+07:00',
+          '2026-11-20T00:00:00+07:00',
+          '2026-11-27T00:00:00+07:00',
+        ),
+        '2026-11-27T00:00:00+07:00',
+      ],
+      [
+        'the approval time when the payment date is missing',
+        voucher(6, '2026-11-28T10:00:00+07:00'),
+        '2026-11-28T10:00:00+07:00',
+      ],
+      [
+        'the first POS day for VPSG money spent before it',
+        voucher(7, '2026-11-05T10:00:00+07:00', '2026-11-01T00:00:00+07:00'),
+        '2026-11-04T00:00:00+07:00',
+      ],
+      [
+        'the approval time for orders approved before the POS cutoff (VPSG merge)',
+        voucher(7, '2026-10-20T10:00:00+07:00', '2026-10-18T00:00:00+07:00'),
+        '2026-10-20T10:00:00+07:00',
+      ],
+    ])('uses %s', async (_name, request, expected) => {
+      const f = fixture();
+      await f.ledger.applyPaymentVoucher(f.prisma, request);
+      expect(f.transactions).toHaveLength(1);
+      expect(f.transactions[0].occurredAt).toEqual(new Date(expected));
+    });
+
+    it('flags closings from the payment date for reconciliation', async () => {
+      const f = fixture();
+      await f.ledger.applyPaymentVoucher(
+        f.prisma,
+        voucher(6, '2026-11-28T10:00:00+07:00', '2026-11-26T00:00:00+07:00'),
+      );
+      expect(f.prisma.internalFundDailyClosing.updateMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: expect.objectContaining({
+            branchId: 6,
+            closingDate: { gte: new Date('2026-11-26T00:00:00Z') },
+          }),
+        }),
+      );
+    });
+
+    const advance = (...args: Parameters<typeof voucher>) => {
+      const request = voucher(...args);
+      const amount = {
+        id: 'widget17321752802850001',
+        name: 'Số tiền',
+        type: 'amount',
+        value: '500000',
+      };
+      return {
+        ...request,
+        formSnapshot: {
+          ...request.formSnapshot,
+          form: [...request.formSnapshot.form, amount],
+        },
+        ...(args[3]
+          ? {
+              detailSnapshot: {
+                form: JSON.stringify([paymentDate(args[3]), amount]),
+              },
+            }
+          : {}),
+      };
+    };
+
+    it.each([
+      [
+        'the request date, not the approval date',
+        advance(1, '2026-11-28T10:00:00+07:00', '2026-11-26T00:00:00+07:00'),
+        '2026-11-26T00:00:00+07:00',
+      ],
+      [
+        'the request date edited on Lark while waiting for approval',
+        advance(
+          4,
+          '2026-11-28T10:00:00+07:00',
+          '2026-11-20T00:00:00+07:00',
+          '2026-11-27T00:00:00+07:00',
+        ),
+        '2026-11-27T00:00:00+07:00',
+      ],
+      [
+        'the approval time when the request date is missing',
+        advance(1, '2026-11-28T10:00:00+07:00'),
+        '2026-11-28T10:00:00+07:00',
+      ],
+      [
+        'the first day salary advances are booked on POS (02/11)',
+        advance(6, '2026-11-03T10:00:00+07:00', '2026-10-28T00:00:00+07:00'),
+        '2026-11-02T00:00:00+07:00',
+      ],
+      [
+        'the VPSG first POS day (04/11)',
+        advance(7, '2026-11-05T10:00:00+07:00', '2026-11-02T00:00:00+07:00'),
+        '2026-11-04T00:00:00+07:00',
+      ],
+    ])('salary advance uses %s', async (_name, request, expected) => {
+      const f = fixture();
+      await f.ledger.applySalaryAdvance(f.prisma, request);
+      expect(f.transactions).toHaveLength(1);
+      expect(f.transactions[0]).toMatchObject({
+        sourceType: 'LARK_SALARY_ADVANCE',
+        occurredAt: new Date(expected),
+      });
+    });
+  });
+
   it('posts an approved cash salary advance under its own key and cancels it when reverted', async () => {
     const f = fixture();
     const request = {
