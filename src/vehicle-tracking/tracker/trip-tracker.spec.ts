@@ -1,0 +1,424 @@
+import {
+  applyDelivered,
+  applyTrackResult,
+  dedupeKey,
+  pickTrackedTrips,
+  replay,
+  trackTick,
+  type ReplayTick,
+  type TrackStop,
+  type TrackTrip,
+} from './trip-tracker';
+
+// 08:00 giờ VN
+const T0 = new Date('2026-11-30T01:00:00Z');
+const at = (min: number) => new Date(T0.getTime() + min * 60_000);
+
+const DEPOT = { lat: 10.8, lng: 106.7 };
+const C1 = { lat: 10.83, lng: 106.7 };
+const C2 = { lat: 10.83, lng: 106.74 };
+
+const stop = (
+  p: Partial<TrackStop> & Pick<TrackStop, 'id' | 'seq' | 'kind'>,
+): TrackStop => ({
+  lat: null,
+  lng: null,
+  radiusM: 200,
+  dwellMin: 15,
+  flag: null,
+  status: 'pending',
+  plannedArriveAt: null,
+  plannedDepartAt: null,
+  actualArriveAt: null,
+  actualDepartAt: null,
+  deliveredAt: null,
+  invoiceIds: [],
+  consignmentIds: [],
+  ...p,
+});
+
+/** Kho → C1 → (C3 skipped) → C2 → Kho; C4 chưa gắn chành (flag) xếp sau depot_in */
+function makeTrip(over: Partial<TrackTrip> = {}): TrackTrip {
+  return {
+    id: 7,
+    status: 'planned',
+    plannedDepartAt: T0,
+    actualDepartAt: null,
+    actualReturnAt: null,
+    emittedKeys: [],
+    route: [DEPOT, C1, C2, DEPOT],
+    stops: [
+      stop({
+        id: 1,
+        seq: 0,
+        kind: 'depot_out',
+        ...DEPOT,
+        radiusM: 500,
+        plannedDepartAt: at(0),
+      }),
+      stop({
+        id: 2,
+        seq: 1,
+        kind: 'customer',
+        ...C1,
+        plannedArriveAt: at(30),
+        plannedDepartAt: at(45),
+        invoiceIds: [11, 12],
+      }),
+      stop({
+        id: 3,
+        seq: 2,
+        kind: 'customer',
+        lat: 10.85,
+        lng: 106.7,
+        status: 'skipped',
+        plannedArriveAt: at(55),
+      }),
+      stop({
+        id: 4,
+        seq: 3,
+        kind: 'carrier',
+        ...C2,
+        plannedArriveAt: at(70),
+        plannedDepartAt: at(85),
+        invoiceIds: [13],
+      }),
+      stop({
+        id: 5,
+        seq: 4,
+        kind: 'depot_in',
+        ...DEPOT,
+        radiusM: 500,
+        plannedArriveAt: at(100),
+      }),
+      stop({
+        id: 6,
+        seq: 5,
+        kind: 'customer',
+        flag: 'no_carrier',
+        invoiceIds: [14],
+      }),
+    ],
+    ...over,
+  };
+}
+
+const tick = (
+  min: number,
+  lat: number,
+  lng: number,
+  speed = 30,
+  accStatus: number | null = 1,
+): ReplayTick => ({
+  lat,
+  lng,
+  speed,
+  accStatus,
+  gpsTime: at(min),
+  heartTime: at(min),
+});
+
+/** Chuyến đã rời kho (ETA đã dời theo giờ đi thật = T0) */
+const runningTrip = (over: Partial<TrackTrip> = {}) => {
+  const t = makeTrip({ status: 'running', actualDepartAt: T0, ...over });
+  t.stops[0] = { ...t.stops[0], status: 'departed', actualDepartAt: T0 };
+  return t;
+};
+
+describe('trip-tracker — kịch bản 1 chuyến (replay)', () => {
+  const ticks: ReplayTick[] = [
+    tick(5, DEPOT.lat, DEPOT.lng, 0), // còn trong kho
+    tick(20, 10.81, 106.7), // ra khỏi kho → DEPARTED_DEPOT, ETA dời +20'
+    tick(30, 10.82, 106.7),
+    tick(35, 10.8301, 106.7, 2), // vào geofence C1, tick 1
+    tick(36, 10.8301, 106.7, 0), // tick 2 → ARRIVED (lúc 35)
+    tick(37, 10.8301, 106.7, 0, 0), // tắt máy tại điểm → không ACC_OFF
+    tick(80, 10.8301, 106.7, 0), // ở 45' > 15 + 20 → DWELL_TOO_LONG
+    tick(81, 10.8301, 106.7, 0),
+    tick(85, 10.83, 106.705), // cách ~550 m > 200 + 300 → DEPARTED
+    tick(90, 10.86, 106.72), // lệch tuyến ~3,3 km
+    tick(91, 10.86, 106.72),
+    tick(92, 10.86, 106.72), // tick 3 → OFF_ROUTE
+    tick(93, 10.86, 106.72),
+    tick(101, 10.86, 106.72), // C2 dự kiến 90 (đã dời) → trễ 11' → DELAY_10
+    tick(102, 10.86, 106.72),
+    tick(112, 10.86, 106.72), // trễ 22' → DELAY_20
+    tick(115, 10.8301, 106.74, 0),
+    tick(116, 10.8301, 106.74, 0), // ARRIVED C2
+    tick(130, 10.836, 106.74), // DEPARTED C2 (~660 m)
+    tick(140, 10.82, 106.72, 0, 0), // tắt máy dọc đường → ACC_OFF
+    tick(141, 10.82, 106.72, 0, 0),
+    tick(150, 10.8005, 106.7, 10), // về kho → TRIP_DONE
+    tick(155, 10.8005, 106.7, 0),
+  ];
+
+  const { events, effects, trip } = replay(makeTrip(), ticks);
+
+  it('event đúng thứ tự, không trùng', () => {
+    expect(events.map((e) => `${e.type}@${e.stopId ?? '-'}`)).toEqual([
+      'DEPARTED_DEPOT@1',
+      'ARRIVED@2',
+      'DWELL_TOO_LONG@2',
+      'DEPARTED@2',
+      'OFF_ROUTE@4',
+      'DELAY_10@4',
+      'DELAY_20@4',
+      'ARRIVED@4',
+      'DEPARTED@4',
+      'ACC_OFF@5',
+      'TRIP_DONE@-',
+    ]);
+    expect(new Set(events.map((e) => e.dedupeKey)).size).toBe(events.length);
+    expect(events[0].dedupeKey).toBe('7:1:DEPARTED_DEPOT');
+    expect(events[events.length - 1].dedupeKey).toBe('7:trip:TRIP_DONE');
+  });
+
+  it('rời kho → running, actualDepartAt, yêu cầu shiftEta; giữ ETA gốc trong detail', () => {
+    expect(effects[0]).toEqual({ kind: 'shiftEta', actualDepartAt: at(20) });
+    expect(trip.actualDepartAt).toEqual(at(20));
+    const originalEta = events[0].detail.originalEta as {
+      stopId: number;
+      plannedArriveAt: Date;
+    }[];
+    expect(originalEta.find((e) => e.stopId === 2)?.plannedArriveAt).toEqual(
+      at(30),
+    );
+  });
+
+  it('DEPARTED và OFF_ROUTE yêu cầu recomputeEta từ vị trí hiện tại', () => {
+    expect(effects.filter((e) => e.kind === 'recomputeEta')).toEqual([
+      { kind: 'recomputeEta', from: { lat: 10.83, lng: 106.705 }, at: at(85) },
+      { kind: 'recomputeEta', from: { lat: 10.86, lng: 106.72 }, at: at(92) },
+      { kind: 'recomputeEta', from: { lat: 10.836, lng: 106.74 }, at: at(130) },
+    ]);
+  });
+
+  it("ARRIVED lấy giờ tick đầu trong geofence; không EARLY khi sớm < 30'", () => {
+    const c1 = trip.stops.find((s) => s.id === 2)!;
+    expect(c1.actualArriveAt).toEqual(at(35));
+    expect(c1.actualDepartAt).toEqual(at(85));
+    expect(c1.status).toBe('departed');
+    expect(events.some((e) => e.type === 'EARLY')).toBe(false);
+  });
+
+  it('kết thúc: done + actualReturnAt; điểm skipped / flag không bị đụng', () => {
+    expect(trip.status).toBe('done');
+    expect(trip.actualReturnAt).toEqual(at(150));
+    const pick = (s?: TrackStop) =>
+      s && [s.status, s.actualArriveAt, s.actualDepartAt, s.deliveredAt];
+    expect(pick(trip.stops.find((s) => s.id === 3))).toEqual([
+      'skipped',
+      null,
+      null,
+      null,
+    ]);
+    expect(pick(trip.stops.find((s) => s.id === 6))).toEqual([
+      'pending',
+      null,
+      null,
+      null,
+    ]);
+    expect(events.some((e) => e.stopId === 3 || e.stopId === 6)).toBe(false);
+  });
+
+  it('chuyến xong → tick sau không làm gì', () => {
+    const r = trackTick(trip, tick(200, 10.9, 106.9), at(200));
+    expect(r.events).toEqual([]);
+    expect(r.trip).toBeNull();
+  });
+});
+
+describe('trip-tracker — quy tắc riêng', () => {
+  it("chưa tới giờ đi − 60' thì ra khỏi kho không tính DEPARTED_DEPOT", () => {
+    const r = trackTick(makeTrip(), tick(-90, 10.81, 106.7), at(-90));
+    expect(r.events).toEqual([]);
+    expect(r.trip).toBeNull();
+  });
+
+  it('STALE_PLAN: planned quá 12h chưa rời kho — chỉ 1 lần, không tự huỷ', () => {
+    const trip = makeTrip();
+    const r1 = trackTick(
+      trip,
+      tick(13 * 60, DEPOT.lat, DEPOT.lng, 0),
+      at(13 * 60),
+    );
+    expect(r1.events.map((e) => e.type)).toEqual(['STALE_PLAN']);
+    expect(r1.trip).toBeNull();
+    const r2 = trackTick(applyTrackResult(trip, r1), null, at(13 * 60 + 1));
+    expect(r2.events).toEqual([]);
+  });
+
+  it('DELAY_10 chỉ 1 lần; chuyến planned không báo trễ', () => {
+    expect(trackTick(makeTrip(), null, at(45)).events).toEqual([]);
+
+    let trip = runningTrip();
+    const r1 = trackTick(trip, null, at(41));
+    expect(r1.events.map((e) => e.type)).toEqual(['DELAY_10']);
+    trip = applyTrackResult(trip, r1);
+    expect(trackTick(trip, null, at(42)).events).toEqual([]);
+    const r3 = trackTick(trip, null, at(51));
+    expect(r3.events.map((e) => e.dedupeKey)).toEqual(['7:2:DELAY_20']);
+  });
+
+  it('DELAY: dedupe theo key đã có trong DB (sau restart)', () => {
+    const trip = runningTrip({ emittedKeys: [dedupeKey(7, 2, 'DELAY_10')] });
+    expect(trackTick(trip, null, at(45)).events).toEqual([]);
+  });
+
+  it('nhảy cóc qua nhiều ngưỡng → phát đủ các ngưỡng đã vượt', () => {
+    const r = trackTick(runningTrip(), null, at(65));
+    expect(r.events.map((e) => e.type)).toEqual([
+      'DELAY_10',
+      'DELAY_20',
+      'DELAY_30',
+    ]);
+  });
+
+  it("EARLY khi tới sớm ≥ 30'", () => {
+    const trip = runningTrip();
+    trip.stops[1] = { ...trip.stops[1], plannedArriveAt: at(60) };
+    const { events } = replay(trip, [
+      tick(25, 10.8301, 106.7, 0),
+      tick(26, 10.8301, 106.7, 0),
+    ]);
+    expect(events.map((e) => e.type)).toEqual(['ARRIVED', 'EARLY']);
+    expect(events[1].detail.earlyMin).toBe(35);
+  });
+
+  it('2 điểm sát nhau (180 m): sang đứng ở điểm sau → rời điểm trước, tới điểm sau; không DWELL nhầm điểm trước', () => {
+    // C1b cách C1 ~180 m về phía Bắc (trong geofence 200 m của nhau)
+    const C1b = { lat: 10.83162, lng: 106.7 };
+    const trip = runningTrip();
+    trip.stops[3] = {
+      ...trip.stops[3],
+      kind: 'customer',
+      ...C1b,
+      plannedArriveAt: at(50),
+    };
+    const { events } = replay(trip, [
+      tick(28, C1.lat, C1.lng, 0),
+      tick(29, C1.lat, C1.lng, 0), // tới C1
+      tick(40, C1.lat, C1.lng, 0), // còn ở C1 (gần C1 hơn) → chưa rời
+      tick(41, C1b.lat, C1b.lng, 5), // sang C1b → rời C1
+      tick(42, C1b.lat, C1b.lng, 0),
+      tick(43, C1b.lat, C1b.lng, 0), // tới C1b
+      tick(100, C1b.lat, C1b.lng, 0), // ở C1b lâu → DWELL của C1b, không phải C1
+    ]);
+    const seq = events.map((e) => `${e.type}:${e.stopId}`);
+    expect(seq).toEqual([
+      'ARRIVED:2',
+      'DEPARTED:2',
+      'ARRIVED:4',
+      'DWELL_TOO_LONG:4',
+    ]);
+    expect(events[1].at).toEqual(at(41));
+  });
+
+  it('ARRIVED cần đủ ARRIVE_MIN_TICKS tick liên tiếp đứng yên trong geofence', () => {
+    const { events } = replay(runningTrip(), [
+      tick(25, 10.8301, 106.7, 0),
+      tick(26, 10.8301, 106.7, 20), // còn chạy → đếm lại
+      tick(27, 10.8301, 106.7, 0),
+    ]);
+    expect(events).toEqual([]);
+  });
+
+  it('điểm skipped bị bỏ qua: đứng ở điểm skipped không ARRIVED', () => {
+    const trip = runningTrip();
+    trip.stops[1] = {
+      ...trip.stops[1],
+      status: 'departed',
+      actualDepartAt: at(20),
+    };
+    const { events } = replay(trip, [
+      tick(30, 10.85, 106.7, 0),
+      tick(31, 10.85, 106.7, 0),
+    ]);
+    expect(events.some((e) => e.stopId === 3)).toBe(false);
+  });
+
+  it('ACC_OFF: tắt máy dọc đường (kể cả heartTime cũ) — không phải OFFLINE', () => {
+    const p = { ...tick(25, 10.815, 106.7, 0, 0), heartTime: at(5) };
+    const r = trackTick(runningTrip(), p, at(25));
+    expect(r.events.map((e) => e.type)).toEqual(['ACC_OFF']);
+  });
+
+  it('ACC_OFF không phát khi tắt máy trong geofence điểm', () => {
+    const r = trackTick(runningTrip(), tick(25, 10.8301, 106.7, 0, 0), at(25));
+    expect(r.events).toEqual([]);
+  });
+
+  it("OFFLINE: máy nổ mà heartTime cũ > 15' → không xét geofence", () => {
+    const p = { ...tick(5, 10.8301, 106.7, 0, 1), heartTime: at(5) };
+    const r1 = trackTick(runningTrip(), p, at(25));
+    expect(r1.events.map((e) => e.type)).toEqual(['OFFLINE']);
+    const r2 = trackTick(
+      applyTrackResult(runningTrip(), r1),
+      p,
+      at(26),
+      r1.memory,
+    );
+    expect(r2.events).toEqual([]);
+    expect(r2.stops).toEqual([]);
+  });
+
+  it('pickTrackedTrips: running ưu tiên; không có → planned mới nhất đã tới giờ', () => {
+    const a = { id: 1, status: 'planned', plannedDepartAt: at(-24 * 60) };
+    const b = { id: 2, status: 'planned', plannedDepartAt: at(0) };
+    const c = { id: 3, status: 'planned', plannedDepartAt: at(300) };
+    expect(pickTrackedTrips([a, b, c], at(10))).toEqual({
+      full: [b],
+      timeOnly: [a, c],
+    });
+    const r = { id: 4, status: 'running', plannedDepartAt: at(-30) };
+    expect(pickTrackedTrips([a, b, r], at(10))).toEqual({
+      full: [r],
+      timeOnly: [a, b],
+    });
+  });
+});
+
+describe('applyDelivered', () => {
+  it('giao 1 phần → deliveredAt + DELIVERED; giao đủ → arrived, không lặp event', () => {
+    let trip = runningTrip();
+    const r1 = applyDelivered(trip, [11], [], at(40));
+    expect(r1.events.map((e) => [e.type, e.stopId, e.detail.full])).toEqual([
+      ['DELIVERED', 2, false],
+    ]);
+    expect(r1.stops).toEqual([
+      { id: 2, prevStatus: 'pending', patch: { deliveredAt: at(40) } },
+    ]);
+    trip = applyTrackResult(trip, r1);
+
+    const r2 = applyDelivered(trip, [12], [], at(42), new Set([11, 12]));
+    expect(r2.events).toEqual([]);
+    expect(r2.stops).toEqual([
+      {
+        id: 2,
+        prevStatus: 'pending',
+        patch: { status: 'arrived', actualArriveAt: at(42) },
+      },
+    ]);
+  });
+
+  it('điểm đã arrived: chỉ ghi deliveredAt, giữ actualArriveAt', () => {
+    const trip = runningTrip();
+    trip.stops[3] = {
+      ...trip.stops[3],
+      status: 'arrived',
+      actualArriveAt: at(70),
+    };
+    const r = applyDelivered(trip, [13], [], at(75));
+    expect(r.stops).toEqual([
+      { id: 4, prevStatus: 'arrived', patch: { deliveredAt: at(75) } },
+    ]);
+    expect(r.events[0].dedupeKey).toBe('7:4:DELIVERED');
+  });
+
+  it('hoá đơn không thuộc chuyến / chuyến đã xong → không làm gì', () => {
+    expect(applyDelivered(runningTrip(), [99], [], at(40)).events).toEqual([]);
+    expect(
+      applyDelivered(makeTrip({ status: 'done' }), [11, 12], [], at(40)).stops,
+    ).toEqual([]);
+  });
+});

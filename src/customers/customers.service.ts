@@ -29,6 +29,11 @@ import * as ExcelJS from 'exceljs';
 import { LarkCustomerSyncService } from '../lark-sync/services/lark-customer-sync.service';
 import { LarkCustomerNotificationService } from '../lark-sync/services/lark-customer-notification.service';
 import { INVOICE_STATUS } from '../invoices/dto';
+import {
+  CARRIER_BRIEF_SELECT,
+  type CarrierLinkInput,
+  normalizeCarrierLinks,
+} from '../carriers/delivery-choice';
 
 /** Gộp `groupId` (cũ, 1 nhóm) và `groupIds` (nhiều nhóm) thành danh sách id duy nhất. */
 function resolveGroupIds(groupId?: number, groupIds?: number[]): number[] {
@@ -51,6 +56,56 @@ async function assertActiveGroups(
       `Nhóm khách hàng đã hủy: ${cancelled.map((g) => `"${g.name}"`).join(', ')}`,
     );
   }
+}
+
+/**
+ * Ghi danh sách chành của khách (thay toàn bộ): chành phải tồn tại, đúng 1 chành mặc định.
+ * `links` không gửi = không đổi.
+ */
+async function saveCarrierLinks(
+  tx: Pick<PrismaService, 'carrier' | 'customerCarrier'>,
+  customerId: number,
+  links: CarrierLinkInput[] | undefined,
+) {
+  if (links === undefined) return;
+  const rows = normalizeCarrierLinks(links);
+  if (rows.length) {
+    const found = await tx.carrier.count({
+      where: { id: { in: rows.map((r) => r.carrierId) } },
+    });
+    if (found !== rows.length)
+      throw new BadRequestException('Chành xe không tồn tại');
+  }
+  await tx.customerCarrier.deleteMany({ where: { customerId } });
+  if (rows.length)
+    await tx.customerCarrier.createMany({
+      data: rows.map((r) => ({ customerId, ...r })),
+    });
+}
+
+/** Đổi số nhà / phường → toạ độ cũ không còn đúng, xoá để lập chuyến geocode lại (plan Tracking §1). */
+const ADDRESS_LOCATION_FIELDS = [
+  'address',
+  'wardCode',
+  'wardName',
+  'newWardCode',
+  'newWardName',
+] as const;
+const CLEARED_GEOCODE = {
+  latitude: null,
+  longitude: null,
+  geocodePrecision: null,
+  geocodeProvider: null,
+  geocodedAt: null,
+};
+function addressLocationChanged(
+  before: Partial<Record<(typeof ADDRESS_LOCATION_FIELDS)[number], unknown>>,
+  after: Partial<Record<(typeof ADDRESS_LOCATION_FIELDS)[number], unknown>>,
+) {
+  const norm = (v: unknown) => String(v ?? '').trim();
+  return ADDRESS_LOCATION_FIELDS.some(
+    (f) => after[f] !== undefined && norm(after[f]) !== norm(before[f]),
+  );
 }
 
 @Injectable()
@@ -625,6 +680,16 @@ export class CustomersService {
     return { data, total, pageSize, currentItem };
   }
 
+  /** Chành xe khách gắn: mặc định ★ trước, rồi theo thứ tự gắn */
+  async getCarriers(id: number) {
+    const links = await this.prisma.customerCarrier.findMany({
+      where: { customerId: id },
+      orderBy: [{ isDefault: 'desc' }, { id: 'asc' }],
+      select: { isDefault: true, carrier: { select: CARRIER_BRIEF_SELECT } },
+    });
+    return links.map((l) => ({ ...l.carrier, isDefault: l.isDefault }));
+  }
+
   async findOne(id: number) {
     const customer = await this.prisma.customer.findUnique({
       where: { id },
@@ -647,6 +712,10 @@ export class CustomersService {
         },
         addresses: {
           orderBy: [{ isDefault: 'desc' }, { createdAt: 'asc' }],
+        },
+        carrierLinks: {
+          orderBy: [{ isDefault: 'desc' }, { id: 'asc' }],
+          select: { isDefault: true, carrier: { select: CARRIER_BRIEF_SELECT } },
         },
         customerGroupDetails: {
           include: {
@@ -848,7 +917,14 @@ export class CustomersService {
       }
     }
 
-    const { groupIds, birthDate, addresses, salePicId, ...customerData } = dto;
+    const {
+      groupIds,
+      birthDate,
+      addresses,
+      salePicId,
+      carriers,
+      ...customerData
+    } = dto;
 
     const normalizedAddresses = this.normalizeAddresses(addresses);
 
@@ -896,6 +972,7 @@ export class CustomersService {
           debtPolicy: true,
         },
       });
+      await saveCarrierLinks(tx, newCustomer.id, carriers);
 
       if (groupIds && groupIds.length > 0) {
         await assertActiveGroups(tx, groupIds);
@@ -990,7 +1067,14 @@ export class CustomersService {
   async update(id: number, dto: UpdateCustomerDto, userId?: number) {
     await this.checkPhoneDuplicate(dto.contactNumber, dto.phone, id);
 
-    const { groupIds, birthDate, addresses, salePicId, ...customerData } = dto;
+    const {
+      groupIds,
+      birthDate,
+      addresses,
+      salePicId,
+      carriers,
+      ...customerData
+    } = dto;
 
     const existingCustomer = await this.prisma.customer.findUnique({
       where: { id },
@@ -1002,6 +1086,7 @@ export class CustomersService {
     }
 
     const customer = await this.prisma.$transaction(async (tx) => {
+      await saveCarrierLinks(tx, id, carriers);
       const updatedCustomer = await tx.customer.update({
         where: { id },
         data: {
@@ -1087,9 +1172,17 @@ export class CustomersService {
 
         const existingAddresses = await tx.customerAddress.findMany({
           where: { customerId: id },
-          select: { id: true },
+          select: {
+            id: true,
+            address: true,
+            wardCode: true,
+            wardName: true,
+            newWardCode: true,
+            newWardName: true,
+          },
         });
         const existingIds = new Set(existingAddresses.map((a) => a.id));
+        const existingById = new Map(existingAddresses.map((a) => [a.id, a]));
         const incomingIds = new Set(
           normalized.filter((a) => a.id).map((a) => a.id as number),
         );
@@ -1106,9 +1199,13 @@ export class CustomersService {
         for (const addr of normalized) {
           const { id: addrId, ...addrData } = addr;
           if (addrId && existingIds.has(addrId)) {
+            const moved = addressLocationChanged(
+              existingById.get(addrId)!,
+              addrData,
+            );
             await tx.customerAddress.update({
               where: { id: addrId },
-              data: addrData,
+              data: moved ? { ...addrData, ...CLEARED_GEOCODE } : addrData,
             });
           } else {
             await tx.customerAddress.create({
@@ -2084,6 +2181,8 @@ export class CustomersService {
           addrData.contactNumber = row.contactNumber.trim();
 
         if (defaultAddr) {
+          if (addressLocationChanged(defaultAddr, addrData))
+            Object.assign(addrData, CLEARED_GEOCODE);
           await tx.customerAddress.update({
             where: { id: defaultAddr.id },
             data: addrData,

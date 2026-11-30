@@ -1,0 +1,190 @@
+import { retryDelayMs } from '../../message-intel/providers/backoff';
+import {
+  GPS_OFFLINE_AFTER_MS,
+  GPS_RETENTION_DAYS_DEFAULT,
+  GPS_STOPPED_SPEED_KMH,
+  VNTRACK_LOGIN_COOLDOWN_MS,
+  VNTRACK_MAX_LOGINS_PER_DAY_DEFAULT,
+} from '../vehicle-tracking.constants';
+import type { VehicleMotion } from '../vehicle-tracking.types';
+import { text } from './vntrack-parse';
+import type { VntrackDeviceRecord } from './vntrack.types';
+
+/** Hàm thuần của nguồn GPS (cấu hình env, luật login, chọn nhánh cần poll, trạng thái xe) — có spec */
+
+const clamp = (n: number, min: number, max: number) =>
+  Math.min(max, Math.max(min, n));
+
+/**
+ * Env (đọc mỗi lượt): VEHICLE_TRACKING_ENABLED=true mới chạy nền (sandbox / dev luôn false);
+ * VNTRACK_CUSTOMER_ID = customerid tài khoản gốc; VNTRACK_MAX_LOGINS_PER_DAY; VEHICLE_GPS_RETENTION_DAYS.
+ */
+export function gpsConfig(env: NodeJS.ProcessEnv = process.env) {
+  const root = Number(env.VNTRACK_CUSTOMER_ID);
+  const maxLogins = Number(env.VNTRACK_MAX_LOGINS_PER_DAY);
+  const retention = Number(env.VEHICLE_GPS_RETENTION_DAYS);
+  return {
+    enabled: env.VEHICLE_TRACKING_ENABLED === 'true',
+    rootCustomerId: Number.isInteger(root) && root > 0 ? root : null,
+    maxLoginsPerDay:
+      env.VNTRACK_MAX_LOGINS_PER_DAY && Number.isFinite(maxLogins)
+        ? clamp(Math.floor(maxLogins), 0, 100)
+        : VNTRACK_MAX_LOGINS_PER_DAY_DEFAULT,
+    retentionDays:
+      Number.isFinite(retention) && retention > 0
+        ? clamp(Math.floor(retention), 1, 3650)
+        : GPS_RETENTION_DAYS_DEFAULT,
+  };
+}
+
+/** Ngày theo giờ VN (YYYY-MM-DD) — đếm số lần login / ngày */
+export const vnDay = (d: Date) =>
+  new Date(d.getTime() + 7 * 3_600_000).toISOString().slice(0, 10);
+
+export type LoginCounters = {
+  lastLoginAt: Date | null;
+  loginsDay: string | null;
+  loginsToday: number;
+};
+
+/** Số lần login hôm nay (sang ngày mới → 0) */
+export const loginsTodayOf = (c: LoginCounters, now: Date) =>
+  c.loginsDay === vnDay(now) ? c.loginsToday : 0;
+
+/** Được login lại không: cooldown 10' giữa 2 lần + tối đa N lần / ngày (giờ VN) */
+export function loginDecision(
+  c: LoginCounters,
+  now: Date,
+  maxPerDay: number,
+): { allowed: true } | { allowed: false; reason: string } {
+  if (loginsTodayOf(c, now) >= maxPerDay) {
+    return {
+      allowed: false,
+      reason: `Đã đăng nhập VN Track ${maxPerDay} lần hôm nay — chờ dán token tay`,
+    };
+  }
+  if (
+    c.lastLoginAt &&
+    now.getTime() - c.lastLoginAt.getTime() < VNTRACK_LOGIN_COOLDOWN_MS
+  ) {
+    const waitMin = Math.ceil(
+      (VNTRACK_LOGIN_COOLDOWN_MS - (now.getTime() - c.lastLoginAt.getTime())) /
+        60_000,
+    );
+    return {
+      allowed: false,
+      reason: `Chờ ${waitMin} phút nữa mới được đăng nhập lại VN Track`,
+    };
+  }
+  return { allowed: true };
+}
+
+/** Bộ đếm sau 1 lần login (thành công hay không đều tính — tránh login dồn dập) */
+export function countLogin(c: LoginCounters, now: Date): LoginCounters {
+  return {
+    lastLoginAt: now,
+    loginsDay: vnDay(now),
+    loginsToday: loginsTodayOf(c, now) + 1,
+  };
+}
+
+/** Lỗi mạng / 5xx liên tiếp → chờ trước lượt poll sau (backoff message-intel, trần 5 phút) */
+export const pollBackoffMs = (
+  failures: number,
+  retryAfterMs: number | null = null,
+  random = Math.random,
+) => Math.min(5 * 60_000, retryDelayMs(failures, retryAfterMs, random));
+
+/** Nhánh VN Track lưu trong vehicle_tracking_runtime.customer_tree */
+export interface StoredCustomerNode {
+  customerId: number;
+  name: string;
+  deviceCount: number;
+  /** Thiết bị của nhánh (lần lấy danh sách thiết bị gần nhất); thiếu = chưa lấy */
+  devices?: { imei: string; deviceName: string }[];
+}
+
+export function readStoredTree(json: unknown): StoredCustomerNode[] {
+  if (!Array.isArray(json)) return [];
+  const out: StoredCustomerNode[] = [];
+  for (const n of json) {
+    if (!n || typeof n !== 'object') continue;
+    const o = n as Record<string, unknown>;
+    const id = Number(o.customerId);
+    if (!Number.isInteger(id)) continue;
+    out.push({
+      customerId: id,
+      name: text(o.name, String(id)),
+      deviceCount: Number(o.deviceCount) || 0,
+      devices: Array.isArray(o.devices)
+        ? (o.devices as Record<string, unknown>[])
+            .filter((d) => d && typeof d.imei === 'string')
+            .map((d) => ({
+              imei: text(d.imei),
+              deviceName: text(d.deviceName),
+            }))
+        : undefined,
+    });
+  }
+  return out;
+}
+
+/**
+ * Nhánh cần poll (§2.4): chỉ nhánh có thiết bị đã gán xe POS. Vị trí của IMEI biết qua danh sách thiết bị
+ * trong cây (tải mới ở tab Cấu hình), không có mới dùng vehicle_gps_states.vntrack_customer_id — thiết bị bị chuyển
+ * nhánh trên VN Track thì state còn ghi nhánh cũ (poll nhánh cũ không còn trả IMEI đó → xe "mất tín hiệu").
+ * Có IMEI chưa rõ nhánh → poll mọi nhánh cho tới khi thấy (vài call, chỉ lúc mới gán).
+ */
+export function customersToPoll(
+  assignedImeis: string[],
+  tree: StoredCustomerNode[],
+  stateCustomerByImei: Map<string, number>,
+): { customerIds: number[]; unlocated: string[] } {
+  const treeIds = new Set(tree.map((n) => n.customerId));
+  const byImei = new Map<string, number>();
+  for (const n of tree)
+    for (const d of n.devices ?? []) byImei.set(d.imei, n.customerId);
+  const ids = new Set<number>();
+  const unlocated: string[] = [];
+  for (const imei of assignedImeis) {
+    const id = byImei.get(imei) ?? stateCustomerByImei.get(imei);
+    if (id !== undefined && (treeIds.size === 0 || treeIds.has(id)))
+      ids.add(id);
+    else unlocated.push(imei);
+  }
+  if (unlocated.length) for (const id of treeIds) ids.add(id);
+  return { customerIds: [...ids].sort((a, b) => a - b), unlocated };
+}
+
+/** Gộp record nhiều nhánh theo imei, giữ bản gpsTime mới nhất; chỉ IMEI đã gán */
+export function mergeByImei(
+  records: VntrackDeviceRecord[],
+  assigned: Set<string>,
+): VntrackDeviceRecord[] {
+  const best = new Map<string, VntrackDeviceRecord>();
+  for (const r of records) {
+    if (!assigned.has(r.imei)) continue;
+    const cur = best.get(r.imei);
+    if (!cur || r.gpsTime > cur.gpsTime) best.set(r.imei, r);
+  }
+  return [...best.values()];
+}
+
+/**
+ * Trạng thái hiển thị: tắt máy (accStatus=0) → acc_off; còn lại (nổ máy hoặc thiết bị không báo ACC) mà
+ * hearttime (thiếu thì gpstime) cũ hơn 15' → offline; tốc độ ≥ 5 km/h → moving; còn lại stopped.
+ */
+export function motionOf(
+  s: {
+    accStatus: number | null;
+    speed: number;
+    gpsTime: Date;
+    heartTime: Date | null;
+  },
+  now: Date,
+): VehicleMotion {
+  if (s.accStatus === 0) return 'acc_off';
+  const last = s.heartTime ?? s.gpsTime;
+  if (now.getTime() - last.getTime() > GPS_OFFLINE_AFTER_MS) return 'offline';
+  return s.speed >= GPS_STOPPED_SPEED_KMH ? 'moving' : 'stopped';
+}

@@ -14,6 +14,7 @@ import {
   packingCashWarning,
   withInvoicePaymentNote,
 } from '../common/payment-note.util';
+import { LOADING_VEHICLE_SELECT } from '../packing-loadings/packing-loadings.service';
 
 const PACKING_SLIP_LIST_SELECT = {
   id: true,
@@ -139,6 +140,7 @@ const PACKING_LOADING_LIST_SELECT = {
   branch: { select: { id: true, name: true } },
   creator: { select: { id: true, name: true } },
   loadingBy: { select: { id: true, name: true } },
+  vehicle: { select: LOADING_VEHICLE_SELECT },
   invoices: {
     select: {
       id: true,

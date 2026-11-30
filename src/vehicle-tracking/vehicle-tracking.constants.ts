@@ -1,0 +1,78 @@
+import type { RoutingProfile } from './vehicle-tracking.types';
+
+/** Mọi ngưỡng của module Tracking ở một chỗ (plan v3.1 §5, §4.4, §4.6). */
+
+// ── Nguồn GPS (gps/) ────────────────────────────────────────────────
+export const GPS_POLL_INTERVAL_MS = 10_000;
+/** Lease leader: chỉ 1 instance poll / login / emit */
+export const GPS_LEASE_MS = 30_000;
+/** Làm mới cây tài khoản VN Track (treecustomer) */
+export const GPS_TREE_REFRESH_MS = 60 * 60_000;
+/** Không đăng nhập lại VN Track dày hơn mức này */
+export const VNTRACK_LOGIN_COOLDOWN_MS = 10 * 60_000;
+export const VNTRACK_MAX_LOGINS_PER_DAY_DEFAULT = 12;
+/** ACC nổ máy mà heartTime cũ hơn mức này → OFFLINE */
+export const GPS_OFFLINE_AFTER_MS = 15 * 60_000;
+/** Dưới tốc độ này coi là đứng yên (km/h) */
+export const GPS_STOPPED_SPEED_KMH = 5;
+/** Số điểm trail trên bản đồ */
+export const GPS_TRAIL_POINTS = 50;
+export const GPS_RETENTION_DAYS_DEFAULT = 180;
+
+// ── Lập kế hoạch (planning/) ────────────────────────────────────────
+/** Hai phương án chênh thời gian ≤ mức này → chọn quãng đường ngắn hơn */
+export const ROUTE_TIE_SECONDS = 2 * 60;
+/** n điểm ≤ mức này → duyệt chính xác (Held–Karp); lớn hơn → heuristic */
+export const ROUTE_EXACT_MAX_STOPS = 10;
+export const ROUTE_HEURISTIC_BUDGET_MS = 200;
+/** Thời gian dừng trả hàng mỗi điểm (phút) — cộng vào ETA điểm kế tiếp */
+export const DEFAULT_DWELL_MIN = 10;
+/** Điểm gộp nhiều bên nhận (nhiều chành cùng bến / nhiều khách chung địa chỉ): mỗi bên thêm cộng ngần này phút */
+export const EXTRA_PARTY_DWELL_MIN = 5;
+/** Điểm dừng cùng loại cách nhau ≤ mức này (mét) → gộp thành 1 điểm (nhiều khách chung 1 địa chỉ / 1 bến) */
+export const STOP_MERGE_RADIUS_M = 30;
+export const CUSTOMER_RADIUS_M = 200;
+export const DEPOT_RADIUS_M = 500;
+export const CARRIER_RADIUS_M = 500;
+export const TRACKASIA_TIMEOUT_MS = 8_000;
+/** Tính lại ETA khi xe đang chạy: tối đa 1 lần / chuyến / khoảng này */
+export const ETA_RECOMPUTE_MIN_INTERVAL_MS = 2 * 60_000;
+
+/** Loại xe POS → profile TrackAsia (Distance Matrix) và mode (Directions v2) */
+export const ROUTING_PROFILE_BY_VEHICLE_TYPE: Record<string, RoutingProfile> = {
+  MOTORBIKE: 'moto',
+  CAR: 'car',
+  PICKUP: 'car',
+  TRUCK_SMALL: 'truck',
+  TRUCK_LARGE: 'truck',
+};
+export const DIRECTIONS_MODE_BY_PROFILE: Record<RoutingProfile, string> = {
+  car: 'driving',
+  moto: 'motorcycling',
+  truck: 'truck',
+};
+
+/**
+ * Hệ số giờ cao điểm mặc định (nhân vào thời gian TrackAsia) — theo giờ VN, khu vực nội thành cũ / ngoại thành.
+ * Hiệu chỉnh hằng tuần từ GPS sẽ ghi đè bằng vehicle_tracking_runtime.peak_factors.
+ */
+export const DEFAULT_PEAK_FACTORS: {
+  from: string;
+  to: string;
+  core: number;
+  outer: number;
+}[] = [
+  { from: '07:00', to: '09:00', core: 1.4, outer: 1.15 },
+  { from: '11:00', to: '13:00', core: 1.15, outer: 1.05 },
+  { from: '16:30', to: '19:00', core: 1.5, outer: 1.2 },
+];
+
+// ── Theo dõi chuyến (tracker/) ──────────────────────────────────────
+export const ARRIVE_MIN_TICKS = 2;
+export const DEPART_EXTRA_M = 300;
+export const DELAY_THRESHOLDS_MIN = [10, 20, 30] as const;
+export const EARLY_MIN = 30;
+export const OFF_ROUTE_M = 2_000;
+export const OFF_ROUTE_MIN_TICKS = 3;
+export const DWELL_GRACE_MIN = 20;
+export const STALE_PLAN_HOURS = 12;

@@ -11,6 +11,28 @@ import {
   renderAuditMessage,
 } from 'src/audit-logs/audit-templates';
 
+/** Toạ độ kho: nhập đủ cả hai (vĩ độ -90..90, kinh độ -180..180) hoặc bỏ trống cả hai. */
+export function checkCoordinates(data: {
+  latitude?: number | null;
+  longitude?: number | null;
+}) {
+  if (data.latitude === undefined && data.longitude === undefined) return;
+  const lat = data.latitude ?? null;
+  const lng = data.longitude ?? null;
+  if (lat === null && lng === null) return;
+  if (
+    typeof lat !== 'number' ||
+    typeof lng !== 'number' ||
+    !Number.isFinite(lat) ||
+    !Number.isFinite(lng) ||
+    Math.abs(lat) > 90 ||
+    Math.abs(lng) > 180
+  )
+    throw new BadRequestException(
+      'Toạ độ không hợp lệ: nhập đủ vĩ độ (-90..90) và kinh độ (-180..180)',
+    );
+}
+
 @Injectable()
 export class BranchesService {
   constructor(
@@ -109,9 +131,12 @@ export class BranchesService {
       transferLeadtimeColdMax?: number | null;
       transferLeadtimeNormalMin?: number | null;
       transferLeadtimeNormalMax?: number | null;
+      latitude?: number | null;
+      longitude?: number | null;
     },
     performedByUserId?: number,
   ) {
+    checkCoordinates(data);
     if (data.code) {
       const existing = await this.prisma.branch.findUnique({
         where: { code: data.code },
@@ -169,9 +194,12 @@ export class BranchesService {
       transferLeadtimeColdMax?: number | null;
       transferLeadtimeNormalMin?: number | null;
       transferLeadtimeNormalMax?: number | null;
+      latitude?: number | null;
+      longitude?: number | null;
     },
     performedByUserId?: number,
   ) {
+    checkCoordinates(data);
     const branch = await this.prisma.branch.findUnique({ where: { id } });
     if (!branch) throw new NotFoundException('Branch not found');
 

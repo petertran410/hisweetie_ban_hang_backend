@@ -11,6 +11,10 @@ import {
   Min,
 } from 'class-validator';
 import { Type } from 'class-transformer';
+import {
+  DELIVERY_MODES,
+  type DeliveryMode,
+} from '../../carriers/delivery-choice';
 
 class CreateInvoiceDetailDto {
   @IsInt()
@@ -286,6 +290,16 @@ export class CreateInvoiceDto {
   @ValidateNested()
   @Type(() => CreateInvoiceDeliveryDto)
   delivery?: CreateInvoiceDeliveryDto;
+
+  /** Giao hàng: direct = tận nơi | carrier = tới chành deliveryCarrierId; null = chưa chọn (chứng từ cũ); không gửi = không đổi */
+  @IsOptional()
+  @IsIn(DELIVERY_MODES, { message: 'Kiểu giao hàng không hợp lệ' })
+  deliveryMode?: DeliveryMode | null;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt({ message: 'Chành xe không hợp lệ' })
+  deliveryCarrierId?: number | null;
 }
 
 export class CreateInvoiceFromOrderDto {
@@ -374,4 +388,14 @@ export class CreateInvoiceFromOrderDto {
   @ValidateNested({ each: true })
   @Type(() => AppliedPromotionDto)
   appliedPromotions?: AppliedPromotionDto[];
+
+  /** Giao hàng: không gửi = kế thừa từ đơn */
+  @IsOptional()
+  @IsIn(DELIVERY_MODES, { message: 'Kiểu giao hàng không hợp lệ' })
+  deliveryMode?: DeliveryMode | null;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt({ message: 'Chành xe không hợp lệ' })
+  deliveryCarrierId?: number | null;
 }

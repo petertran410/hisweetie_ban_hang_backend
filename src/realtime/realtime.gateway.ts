@@ -16,6 +16,7 @@ import { PermissionCacheService } from '../permission-cache/permission-cache.ser
 
 const SUPER_ADMIN_ROLE = 'Super Admin';
 const ORDER_VIEW_PERMISSION = 'orders:view';
+const VEHICLE_TRACKING_VIEW_PERMISSION = 'vehicle_tracking:view';
 
 /** Kiểm tra lại tài khoản/quyền định kỳ (khóa tài khoản, đổi quyền, đổi chi nhánh). */
 const REVALIDATE_INTERVAL_MS = 5 * 60 * 1000;
@@ -29,6 +30,10 @@ export const ordersBranchRoom = (branchId: number) =>
 export const userRoom = (userId: number) => `user:${userId}`;
 /** Phòng của 1 phiên (thiết bị) — dùng để đăng xuất từ xa đúng thiết bị đó. */
 export const sessionRoom = (sessionId: number) => `session:${sessionId}`;
+/** Module Tracking: vị trí xe / chuyến giao theo chi nhánh (quyền vehicle_tracking:view) và Super Admin */
+export const VEHICLES_ALL_ROOM = 'vehicles:all';
+export const vehiclesBranchRoom = (branchId: number) =>
+  `vehicles:branch:${branchId}`;
 
 interface AccessTokenPayload {
   sub?: number;
@@ -194,11 +199,15 @@ export class RealtimeGateway
 
     if (user.roles?.includes(SUPER_ADMIN_ROLE)) {
       rooms.add(ORDERS_ALL_ROOM);
+      rooms.add(VEHICLES_ALL_ROOM);
     } else {
       for (const branchId of user.branchIds ?? []) {
         const permissions = await this.getBranchPermissions(user.id, branchId);
         if (permissions.includes(ORDER_VIEW_PERMISSION)) {
           rooms.add(ordersBranchRoom(branchId));
+        }
+        if (permissions.includes(VEHICLE_TRACKING_VIEW_PERMISSION)) {
+          rooms.add(vehiclesBranchRoom(branchId));
         }
       }
     }
