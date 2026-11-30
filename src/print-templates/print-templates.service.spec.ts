@@ -503,4 +503,65 @@ describe('PrintTemplatesService', () => {
       },
     );
   });
+
+  describe('Hinh_Thuc_Giao_Hang', () => {
+    const vars = (doc: unknown, delivery: unknown = null) =>
+      (createService() as any).deliveryVars(delivery, null, doc)
+        .Hinh_Thuc_Giao_Hang;
+
+    it('giao chành: tên · bến bãi · địa chỉ nhận hàng; giao trực tiếp: địa chỉ khách; chứng từ cũ: rỗng', () => {
+      expect(
+        vars({
+          deliveryMode: 'carrier',
+          deliveryCarrier: {
+            name: 'Chành Nam Định',
+            yard: 'Bến xe Giáp Bát',
+            pickupAddress: '789 Giải Phóng',
+          },
+        }),
+      ).toBe('Giao chành: Chành Nam Định · Bến xe Giáp Bát · 789 Giải Phóng');
+      expect(
+        vars(
+          { deliveryMode: 'direct' },
+          { address: '12 Lê Lợi', wardName: 'Phường Bến Thành', locationName: 'TP HCM' },
+        ),
+      ).toBe('Giao trực tiếp: 12 Lê Lợi, Phường Bến Thành, TP HCM');
+      expect(vars({ deliveryMode: null })).toBe('');
+      expect(vars(undefined)).toBe('');
+    });
+
+    it('biến chành xe: đủ thông tin khi giao chành; giao trực tiếp → rỗng (Dong_Chanh_Xe không để nhãn trống)', () => {
+      const all = (doc: unknown) =>
+        (createService() as any).deliveryVars(null, null, doc);
+      const carrier = all({
+        deliveryMode: 'carrier',
+        deliveryCarrier: {
+          code: 'CXHN0001',
+          name: 'Xe Minh Quân',
+          yard: 'Bến Giáp Bát',
+          pickupAddress: '789 Giải Phóng',
+          phone: '0912 345 678',
+          destinationArea: 'Ninh Bình',
+          cutoff: '16h',
+        },
+      });
+      expect(carrier).toMatchObject({
+        Ma_Chanh_Xe: 'CXHN0001',
+        Ten_Chanh_Xe: 'Xe Minh Quân',
+        Ben_Bai_Chanh_Xe: 'Bến Giáp Bát',
+        Dia_Chi_Chanh_Xe: '789 Giải Phóng',
+        SDT_Chanh_Xe: '0912 345 678',
+        Noi_Den_Chanh_Xe: 'Ninh Bình',
+        Gio_Chot_Chanh_Xe: '16h',
+      });
+      expect(carrier.Dong_Chanh_Xe).toEqual(
+        trustedHtml(
+          '<br><strong>Chành xe:</strong> Xe Minh Quân · Bến Giáp Bát · 789 Giải Phóng · SĐT 0912 345 678',
+        ),
+      );
+      const direct = all({ deliveryMode: 'direct' });
+      expect(direct.Ten_Chanh_Xe).toBe('');
+      expect(direct.Dong_Chanh_Xe).toBe('');
+    });
+  });
 });

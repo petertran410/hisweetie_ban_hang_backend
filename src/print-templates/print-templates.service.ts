@@ -25,6 +25,14 @@ import {
   mapManufacturerStock,
 } from './manufacturer-stock-print';
 import { escapeHtml, TrustedHtml, trustedHtml } from './print-html.util';
+import { CARRIER_BRIEF_SELECT } from '../carriers/delivery-choice';
+
+/** Chành xe của chứng từ cho biến mẫu in (thêm SĐT, giờ chốt) */
+const CARRIER_PRINT_SELECT = {
+  ...CARRIER_BRIEF_SELECT,
+  phone: true,
+  cutoff: true,
+} as const;
 
 /**
  * Loại mẫu in có biến + mẫu mặc định dựng sẵn trong code (không cần seed): biến
@@ -47,6 +55,52 @@ const BUILTIN_PRINT_TYPES: Record<string, {
     defaultTemplate: { name: 'Phiếu nguyên liệu NSX mặc định', code: 'GNL_DEFAULT', content: MANUFACTURER_STOCK_DEFAULT_TEMPLATE },
   },
 };
+
+/**
+ * Biến chành xe của chứng từ giao chành (rỗng khi giao trực tiếp / chứng từ cũ). Dong_Chanh_Xe = cả dòng
+ * "Chành xe: tên · bến · địa chỉ nhận · SĐT" (kèm <br> đầu) để chèn sau địa chỉ mà không để nhãn trống.
+ */
+function carrierVars(doc: any) {
+  const c = doc?.deliveryMode === 'carrier' ? doc.deliveryCarrier : null;
+  const line = c
+    ? [c.name, c.yard, c.pickupAddress, c.phone && `SĐT ${c.phone}`]
+        .filter((p) => p?.trim())
+        .join(' · ')
+    : '';
+  return {
+    Ma_Chanh_Xe: c?.code || '',
+    Ten_Chanh_Xe: c?.name || '',
+    Ben_Bai_Chanh_Xe: c?.yard || '',
+    Dia_Chi_Chanh_Xe: c?.pickupAddress || '',
+    SDT_Chanh_Xe: c?.phone || '',
+    Noi_Den_Chanh_Xe: c?.destinationArea || '',
+    Gio_Chot_Chanh_Xe: c?.cutoff || '',
+    Dong_Chanh_Xe: line
+      ? trustedHtml(`<br><strong>Chành xe:</strong> ${escapeHtml(line)}`)
+      : '',
+  };
+}
+
+/** Hình thức giao trên phiếu in: giao chành (tên · bến · địa chỉ nhận) / giao trực tiếp (địa chỉ khách) */
+function deliveryModeText(doc: any, delivery: any): string {
+  const join = (...parts: (string | null | undefined)[]) =>
+    parts.filter((p) => p?.trim()).join(' · ');
+  if (doc?.deliveryMode === 'carrier') {
+    const c = doc.deliveryCarrier;
+    return c
+      ? `Giao chành: ${join(c.name, c.yard, c.pickupAddress)}`
+      : 'Giao chành';
+  }
+  if (doc?.deliveryMode === 'direct') {
+    const address = [
+      delivery?.address,
+      delivery?.wardName,
+      delivery?.locationName,
+    ].filter((p) => p?.trim());
+    return `Giao trực tiếp: ${address.join(', ')}`;
+  }
+  return '';
+}
 
 @Injectable()
 export class PrintTemplatesService {
@@ -467,6 +521,7 @@ export class PrintTemplatesService {
     const entity = await this.prisma.invoice.findUnique({
       where: { id },
       include: {
+        deliveryCarrier: { select: CARRIER_PRINT_SELECT },
         customer: {
           include: {
             // Toàn bộ địa chỉ: dò đúng địa chỉ giao hàng (địa chỉ cũ) — default vẫn đứng đầu.
@@ -541,6 +596,7 @@ export class PrintTemplatesService {
     const entity = await this.prisma.order.findUnique({
       where: { id },
       include: {
+        deliveryCarrier: { select: CARRIER_PRINT_SELECT },
         customer: {
           include: {
             // Toàn bộ địa chỉ: dò đúng địa chỉ giao hàng (địa chỉ cũ) — default vẫn đứng đầu.
@@ -576,6 +632,7 @@ export class PrintTemplatesService {
     const entity = await this.prisma.consignment.findUnique({
       where: { id },
       include: {
+        deliveryCarrier: { select: CARRIER_PRINT_SELECT },
         customer: {
           include: {
             // Toàn bộ địa chỉ: dò đúng địa chỉ giao hàng (địa chỉ cũ) — default vẫn đứng đầu.
@@ -806,7 +863,11 @@ export class PrintTemplatesService {
     );
   }
 
-  private deliveryVars(delivery: any, customer?: any) {
+  /**
+   * `doc` = đơn / hoá đơn có lựa chọn giao (deliveryMode + deliveryCarrier) → biến Hinh_Thuc_Giao_Hang
+   * ("Giao chành: tên · bến · địa chỉ" / "Giao trực tiếp: địa chỉ khách"; chứng từ cũ = rỗng)
+   */
+  private deliveryVars(delivery: any, customer?: any, doc?: any) {
     const weight = delivery?.weight ? Number(delivery.weight) : 0;
     const unit = delivery?.weightUnit || 'g';
     const formatted = weight
@@ -847,6 +908,8 @@ export class PrintTemplatesService {
         ? trustedHtml(`<br>(Địa chỉ cũ: ${escapeHtml(oldAddress)})`)
         : '',
       Ghi_Chu_Giao_Hang: delivery?.noteForDriver || '',
+      Hinh_Thuc_Giao_Hang: deliveryModeText(doc, delivery),
+      ...carrierVars(doc),
       Trang_Thai_Giao_Hang: delivery?.statusValue || '',
       Khoi_Luong: formatted,
     };
@@ -960,7 +1023,7 @@ export class PrintTemplatesService {
       ...this.dateVars(inv.purchaseDate),
       ...this.customerVars(inv.customer, inv.delivery),
       ...this.staffVars(inv.soldBy, inv.creator),
-      ...this.deliveryVars(inv.delivery, inv.customer),
+      ...this.deliveryVars(inv.delivery, inv.customer, inv),
       ...this.shippingFeeVars(inv.shippingFee),
       ...this.qrVars(
         inv.soldBy,
@@ -1045,7 +1108,7 @@ export class PrintTemplatesService {
       ...this.dateVars(o.orderDate),
       ...this.customerVars(o.customer, o.delivery),
       ...this.staffVars(o.soldBy, o.creator),
-      ...this.deliveryVars(o.delivery, o.customer),
+      ...this.deliveryVars(o.delivery, o.customer, o),
       ...this.shippingFeeVars(o.shippingFee),
       ...this.qrVars(
         o.soldBy,
@@ -1073,7 +1136,7 @@ export class PrintTemplatesService {
       ...this.dateVars(c.consignDate),
       ...this.customerVars(c.customer, c.delivery),
       ...this.staffVars(c.soldBy, c.creator),
-      ...this.deliveryVars(c.delivery, c.customer),
+      ...this.deliveryVars(c.delivery, c.customer, c),
       ...this.shippingFeeVars(c.shippingFee),
       ...this.qrVars(c.soldBy, c.grandTotal, c.code),
       ...(await this.documentQrVars('consignment', c.code)),

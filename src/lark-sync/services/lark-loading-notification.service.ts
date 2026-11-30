@@ -123,6 +123,16 @@ export class LarkLoadingNotificationService {
                 },
               },
             },
+            // Phiếu loading gồm cả phiếu ký gửi → liệt kê chung trong card
+            consignment: {
+              select: {
+                id: true,
+                code: true,
+                customer: {
+                  select: { name: true, contactNumber: true },
+                },
+              },
+            },
           },
           orderBy: { id: 'asc' },
         },
@@ -238,7 +248,7 @@ export class LarkLoadingNotificationService {
 
     const invoices = loading.invoices || [];
     for (const link of invoices) {
-      const inv = link.invoice || {};
+      const inv = link.invoice || link.consignment || {};
       const invCode = inv.code || '';
       const customer = inv.customer;
       const customerName = customer?.name || '';
@@ -247,8 +257,13 @@ export class LarkLoadingNotificationService {
       itemRows.push(buildRow(invCode, customerLine));
     }
 
+    const consignmentCount = (invoices as { consignment?: unknown }[]).filter(
+      (l) => l.consignment,
+    ).length;
     const footerLines: string[] = [
-      `**Tổng số hóa đơn:** ${invoices.length}`,
+      consignmentCount
+        ? `**Tổng số hóa đơn:** ${invoices.length - consignmentCount} · **Phiếu ký gửi:** ${consignmentCount}`
+        : `**Tổng số hóa đơn:** ${invoices.length}`,
       '',
       '**🚚 ĐÃ XẾP HÀNG LÊN XE — SẴN SÀNG GIAO! 🚚**',
     ];

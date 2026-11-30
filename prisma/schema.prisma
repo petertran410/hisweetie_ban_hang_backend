@@ -340,6 +340,9 @@ model Branch {
   /// Bỏ trống → dùng mặc định hệ thống trong PlanningNetworkConfig.
   transferLeadtimeColdMin   Int?                     @map("transfer_leadtime_cold_min") @db.SmallInt
   transferLeadtimeNormalMax Int?                     @map("transfer_leadtime_normal_max") @db.SmallInt
+  /// Toạ độ kho (vĩ độ, kinh độ) nhập tay ở Cài đặt → Chi nhánh; dùng cho giám sát hành trình xe
+  latitude                         Float?
+  longitude                        Float?
   transferLeadtimeNormalMin Int?                     @map("transfer_leadtime_normal_min") @db.SmallInt
   auditLogs                 AuditLog[]               @relation("AuditLogBranch")
   location                  Location?                @relation(fields: [locationId], references: [id])
@@ -365,6 +368,7 @@ model Branch {
   productionsDestination    Production[]             @relation("ProductionDestination")
   productionsSource         Production[]             @relation("ProductionSource")
   manufacturerStockSlips    ManufacturerStockSlip[]
+  carriers                         Carrier[]
   promotionBranches         PromotionBranch[]
   purchaseOrders            PurchaseOrder[]
   returnOrders              ReturnOrder[]
@@ -509,6 +513,8 @@ model Customer {
   larkSyncRetries        Int                             @default(0)
   larkSyncStatus         String                          @default("PENDING")
   larkSyncedAt           DateTime?
+  /// Chành xe khách gắn (nhiều chành, 1 chành mặc định ★) — gợi ý điểm giao khi lập đơn / hoá đơn
+  carrierLinks           CustomerCarrier[]
   consignmentReturns     ConsignmentReturn[]             @relation("ConsignmentReturnCustomer")
   consignments           Consignment[]
   contracts              Contract[]
@@ -2022,6 +2028,10 @@ model Order {
   promotionLogs   InvoicePromotionLog[]
   invoices        Invoice[]
   delivery        OrderDelivery?
+  /// Giao hàng: direct = tận nơi | carrier = tới chành (deliveryCarrierId); null = chứng từ trước khi có tính năng
+  deliveryMode      String?               @map("delivery_mode") @db.VarChar(16)
+  deliveryCarrierId Int?                  @map("delivery_carrier_id")
+  deliveryCarrier   Carrier?              @relation("OrderDeliveryCarrier", fields: [deliveryCarrierId], references: [id])
   items           OrderItem[]
   paymentNotes    OrderPaymentNote[]
   payments        OrderPayment[]
@@ -2224,6 +2234,10 @@ model Invoice {
   consignmentId          Int?
   deliveredAt            DateTime?               @map("delivered_at")
   delivery               InvoiceDelivery?
+  /// Giao hàng: direct = tận nơi | carrier = tới chành (deliveryCarrierId); null = chứng từ trước khi có tính năng
+  deliveryMode                  String?                       @map("delivery_mode") @db.VarChar(16)
+  deliveryCarrierId             Int?                          @map("delivery_carrier_id")
+  deliveryCarrier               Carrier?                      @relation("InvoiceDeliveryCarrier", fields: [deliveryCarrierId], references: [id])
   details                InvoiceDetail[]
   paymentNotes           InvoicePaymentNote[]
   payments               InvoicePayment[]
@@ -3000,6 +3014,11 @@ model Vehicle {
   /// Cột DB vẫn tên "fuelNormMax" (tên cũ khi định mức còn là mức tối đa).
   fuelNorm            Decimal? @map("fuelNormMax") @db.Decimal(6, 2)
   oilChangeIntervalKm Int?
+  /// IMEI thiết bị GPS VN Track gắn trên xe (module Tracking); null = chưa gắn
+  gpsImei             String?  @unique @db.VarChar(32)
+  gpsDeviceName       String?  @db.VarChar(128)
+  /// Màu xe trên bản đồ Tracking (#rrggbb); null = màu mặc định theo id xe
+  mapColor            String?  @db.VarChar(16)
   isActive            Boolean  @default(true)
   note                String?
   createdBy           Int
@@ -3010,6 +3029,7 @@ model Vehicle {
   driver  User?                  @relation("VehicleDriver", fields: [driverId], references: [id])
   creator User                   @relation("VehicleCreator", fields: [createdBy], references: [id])
   entries InternalFinanceEntry[]
+  packingLoadings PackingLoading[]
 
   @@unique([branchId, label])
   @@index([branchId, isActive])
@@ -3532,6 +3552,10 @@ model Consignment {
   createdAt       DateTime                @default(now())
   updatedAt       DateTime                @updatedAt
   delivery        ConsignmentDelivery?
+  /// Giao hàng: direct = tận nơi | carrier = tới chành (deliveryCarrierId); null = phiếu trước khi có tính năng
+  deliveryMode      String?   @map("delivery_mode") @db.VarChar(16)
+  deliveryCarrierId Int?      @map("delivery_carrier_id")
+  deliveryCarrier   Carrier?  @relation("ConsignmentDeliveryCarrier", fields: [deliveryCarrierId], references: [id])
   items           ConsignmentItem[]
   returns         ConsignmentReturn[]
   branch          Branch?                 @relation(fields: [branchId], references: [id])
@@ -3765,6 +3789,62 @@ model VehicleShipment {
   @@map("vehicle_shipments")
 }
 
+/// Chành xe (nhà xe / chành vận chuyển hàng đi tỉnh) — POS /khach-hang/chanh-xe. Dòng nhập từ sheet cũ có thể
+/// thiếu loại / địa chỉ / SĐT (bổ sung khi sửa: màn hình bắt buộc các trường này)
+model Carrier {
+  id                 Int               @id @default(autoincrement())
+  code               String            @unique
+  /// Chi nhánh POS (Kho Sài Gòn / Kho Hà Nội…); mã tự sinh CXSG / CXHN theo vùng chi nhánh
+  branchId           Int               @map("branch_id")
+  /// xe_tai | xe_khach | xe_dong | xe_mat
+  type               String?           @db.VarChar(20)
+  destinationArea    String            @map("destination_area")
+  name               String
+  /// Bến bãi giao hàng cho chành (vd "Cảng HN - Cua C", "Bến xe Miền Đông cũ")
+  yard               String?
+  pickupAddress      String?           @map("pickup_address")
+  /// Toạ độ tự sinh từ địa chỉ nhận hàng (TrackAsia)
+  latitude           Float?
+  longitude          Float?
+  geocodedAt         DateTime?         @map("geocoded_at")
+  destinationAddress String?           @map("destination_address")
+  phone              String?
+  cutoff             String?           @db.VarChar(100)
+  /// Phí bến bãi theo loại xe giao hàng (VNĐ)
+  feeBanTai          Int?              @map("fee_ban_tai")
+  feeTaiNho          Int?              @map("fee_tai_nho")
+  feeTaiLon          Int?              @map("fee_tai_lon")
+  feeXeMay           Int?              @map("fee_xe_may")
+  note               String?
+  createdBy          Int?              @map("created_by")
+  updatedBy          Int?              @map("updated_by")
+  createdAt          DateTime          @default(now()) @map("created_at")
+  updatedAt          DateTime          @updatedAt @map("updated_at")
+  branch             Branch            @relation(fields: [branchId], references: [id])
+  customerLinks      CustomerCarrier[]
+  orders             Order[]           @relation("OrderDeliveryCarrier")
+  invoices           Invoice[]         @relation("InvoiceDeliveryCarrier")
+  consignments       Consignment[]     @relation("ConsignmentDeliveryCarrier")
+
+  @@index([branchId])
+  @@map("carriers")
+}
+
+/// Chành xe gắn với khách (nhiều – nhiều); mỗi khách tối đa 1 chành mặc định (isDefault)
+model CustomerCarrier {
+  id         Int      @id @default(autoincrement())
+  customerId Int      @map("customer_id")
+  carrierId  Int      @map("carrier_id")
+  isDefault  Boolean  @default(false) @map("is_default")
+  createdAt  DateTime @default(now()) @map("created_at")
+  customer   Customer @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  carrier    Carrier  @relation(fields: [carrierId], references: [id], onDelete: Cascade)
+
+  @@unique([customerId, carrierId])
+  @@index([carrierId])
+  @@map("customer_carriers")
+}
+
 model BorderGate {
   id               Int               @id @default(autoincrement())
   name             String
@@ -3974,9 +4054,13 @@ model PackingLoading {
   cancelledBy      User?                   @relation("PackingLoadingCancelledBy", fields: [cancelledById], references: [id])
   creator          User                    @relation("PackingLoadingCreator", fields: [createdBy], references: [id])
   loadingBy        User                    @relation("PackingLoadingUser", fields: [loadingById], references: [id])
+  /// Xe chở hàng (bắt buộc khi tạo phiếu từ 29/11/2026; phiếu cũ để trống). Xe phải cùng chi nhánh phiếu
+  vehicleId        Int?
+  vehicle          Vehicle?                @relation(fields: [vehicleId], references: [id])
 
   @@index([branchId, createdAt(sort: Desc)])
   @@index([createdBy, createdAt(sort: Desc)])
+  @@index([vehicleId])
   @@index([createdAt(sort: Desc)])
   @@map("packing_loadings")
 }
@@ -7016,4 +7100,168 @@ model SmaxIntelAlert {
   @@index([pagePid, tid, createdAt])
   @@index([createdAt])
   @@map("smax_intel_alerts")
+}
+
+/// Module Tracking: điều khiển + trạng thái nguồn GPS VN Track (1 dòng id=1)
+model VehicleTrackingRuntime {
+  id                  Int       @id @default(1)
+  paused              Boolean   @default(false)
+  /// Instance đang giữ quyền poll (HOSTNAME:pid) và hạn lease
+  leader              String?   @db.VarChar(128)
+  leaseUntil          DateTime? @map("lease_until") @db.Timestamptz(6)
+  /// Token phiên VN Track (mã hoá encryptSecret); manual = dán tay, login = tự đăng nhập
+  tokenEnc            String?   @map("token_enc")
+  tokenSource         String?   @map("token_source") @db.VarChar(16)
+  tokenAt             DateTime? @map("token_at") @db.Timestamptz(6)
+  /// Cây tài khoản VN Track (gốc + con) lấy từ treecustomer; làm mới mỗi giờ
+  customerTree        Json?     @map("customer_tree")
+  customerTreeAt      DateTime? @map("customer_tree_at") @db.Timestamptz(6)
+  lastPollAt          DateTime? @map("last_poll_at") @db.Timestamptz(6)
+  lastOkAt            DateTime? @map("last_ok_at") @db.Timestamptz(6)
+  consecutiveFailures Int       @default(0) @map("consecutive_failures")
+  lastError           String?   @map("last_error")
+  lastLoginAt         DateTime? @map("last_login_at") @db.Timestamptz(6)
+  /// Ngày (giờ VN, YYYY-MM-DD) của logins_today
+  loginsDay           String?   @map("logins_day") @db.VarChar(10)
+  loginsToday         Int       @default(0) @map("logins_today")
+  /// Hệ số giờ cao điểm đã hiệu chỉnh từ GPS (null = dùng mặc định trong code)
+  peakFactors         Json?     @map("peak_factors")
+  updatedBy           Int?      @map("updated_by")
+  updatedAt           DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  @@map("vehicle_tracking_runtime")
+}
+
+/// Module Tracking: vị trí mới nhất của từng thiết bị GPS đã gán xe (upsert mỗi lần poll)
+model VehicleGpsState {
+  imei              String    @id @db.VarChar(32)
+  vehicleId         Int?      @map("vehicle_id")
+  vntrackCustomerId Int?      @map("vntrack_customer_id")
+  deviceName        String?   @map("device_name") @db.VarChar(128)
+  lat               Float
+  lng               Float
+  speed             Float     @default(0)
+  course            Int       @default(0)
+  /// 0 = tắt máy, 1 = nổ máy
+  accStatus         Int?      @map("acc_status")
+  gpsTime           DateTime  @map("gps_time") @db.Timestamptz(6)
+  heartTime         DateTime? @map("heart_time") @db.Timestamptz(6)
+  odometer          Float?
+  raw               Json?
+  updatedAt         DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  @@index([vehicleId])
+  @@map("vehicle_gps_states")
+}
+
+/// Module Tracking: điểm GPS thô (chỉ ghi khi gpstime đổi) — xem lại chuyến, replay, hiệu chỉnh hệ số giờ
+model VehicleGpsTick {
+  id        BigInt   @id @default(autoincrement())
+  imei      String   @db.VarChar(32)
+  gpsTime   DateTime @map("gps_time") @db.Timestamptz(6)
+  lat       Float
+  lng       Float
+  speed     Float    @default(0)
+  course    Int      @default(0)
+  accStatus Int?     @map("acc_status")
+
+  @@unique([imei, gpsTime])
+  @@index([gpsTime])
+  @@map("vehicle_gps_ticks")
+}
+
+/// Module Tracking: chuyến giao hàng = 1 phiếu loading có xe
+model DeliveryTrip {
+  id               Int                 @id @default(autoincrement())
+  packingLoadingId Int                 @unique @map("packing_loading_id")
+  branchId         Int                 @map("branch_id")
+  vehicleId        Int                 @map("vehicle_id")
+  driverId         Int?                @map("driver_id")
+  /// planned | running | done | cancelled
+  status           String              @default("planned") @db.VarChar(16)
+  plannedDepartAt  DateTime            @map("planned_depart_at") @db.Timestamptz(6)
+  actualDepartAt   DateTime?           @map("actual_depart_at") @db.Timestamptz(6)
+  actualReturnAt   DateTime?           @map("actual_return_at") @db.Timestamptz(6)
+  /// pending | ok | partial | failed
+  planStatus       String              @default("pending") @map("plan_status") @db.VarChar(16)
+  planError        String?             @map("plan_error")
+  plannedAt        DateTime?           @map("planned_at") @db.Timestamptz(6)
+  /// car | moto | truck (profile TrackAsia theo loại xe)
+  routingProfile   String?             @map("routing_profile") @db.VarChar(8)
+  /// Polyline (Google encoded) từ TrackAsia Directions theo thứ tự đã chọn
+  routeGeometry    String?             @map("route_geometry")
+  plannedDistanceM Int?                @map("planned_distance_m")
+  plannedDurationS Int?                @map("planned_duration_s")
+  savingM          Int?                @map("saving_m")
+  savingS          Int?                @map("saving_s")
+  etaUpdatedAt     DateTime?           @map("eta_updated_at") @db.Timestamptz(6)
+  createdAt        DateTime            @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt        DateTime            @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+  stops            DeliveryTripStop[]
+  events           DeliveryTripEvent[]
+
+  @@index([branchId, status])
+  @@index([vehicleId, status])
+  @@index([plannedDepartAt])
+  @@map("delivery_trips")
+}
+
+/// Module Tracking: điểm dừng của chuyến theo thứ tự đã tối ưu
+model DeliveryTripStop {
+  id                Int          @id @default(autoincrement())
+  tripId            Int          @map("trip_id")
+  /// Thứ tự sau tối ưu (depot_out = 0); điểm có flag xếp sau depot_in và không nằm trong tuyến
+  seq               Int
+  /// Thứ tự gốc theo hoá đơn trong phiếu
+  seqSource         Int          @map("seq_source")
+  /// depot_out | customer | carrier | depot_in
+  kind              String       @db.VarChar(16)
+  customerId        Int?         @map("customer_id")
+  customerAddressId Int?         @map("customer_address_id")
+  carrierId         Int?         @map("carrier_id")
+  branchId          Int?         @map("branch_id")
+  invoiceIds        Int[]        @default([]) @map("invoice_ids")
+  consignmentIds    Int[]        @default([]) @map("consignment_ids")
+  name              String
+  address           String?
+  lat               Float?
+  lng               Float?
+  radiusM           Int          @default(200) @map("radius_m")
+  dwellMin          Int          @default(10) @map("dwell_min")
+  /// ok | approx | missing | manual
+  geocodeStatus     String?      @map("geocode_status") @db.VarChar(16)
+  /// null | no_carrier | no_coords
+  flag              String?      @db.VarChar(16)
+  /// Chặng từ điểm trước tới điểm này
+  legDistanceM      Int?         @map("leg_distance_m")
+  legDurationS      Int?         @map("leg_duration_s")
+  plannedArriveAt   DateTime?    @map("planned_arrive_at") @db.Timestamptz(6)
+  plannedDepartAt   DateTime?    @map("planned_depart_at") @db.Timestamptz(6)
+  actualArriveAt    DateTime?    @map("actual_arrive_at") @db.Timestamptz(6)
+  actualDepartAt    DateTime?    @map("actual_depart_at") @db.Timestamptz(6)
+  deliveredAt       DateTime?    @map("delivered_at") @db.Timestamptz(6)
+  /// pending | arrived | departed | skipped
+  status            String       @default("pending") @db.VarChar(16)
+  trip              DeliveryTrip @relation(fields: [tripId], references: [id], onDelete: Cascade)
+
+  @@index([tripId, seq])
+  @@map("delivery_trip_stops")
+}
+
+/// Module Tracking: sự kiện nghiệp vụ của chuyến (chỉ hiển thị trên dashboard)
+model DeliveryTripEvent {
+  id        Int          @id @default(autoincrement())
+  tripId    Int          @map("trip_id")
+  stopId    Int?         @map("stop_id")
+  /// DEPARTED_DEPOT | ARRIVED | DEPARTED | DELIVERED | DELAY_10 | DELAY_20 | DELAY_30 | EARLY | OFF_ROUTE | DWELL_TOO_LONG | ACC_OFF | OFFLINE | TRIP_DONE | STALE_PLAN
+  type      String       @db.VarChar(32)
+  at        DateTime     @db.Timestamptz(6)
+  detail    Json?
+  /// Khoá chống trùng cho event 1-lần (vd "12:34:DELAY_10"); null = cho phép lặp
+  dedupeKey String?      @unique @map("dedupe_key") @db.VarChar(96)
+  createdAt DateTime     @default(now()) @map("created_at") @db.Timestamptz(6)
+  trip      DeliveryTrip @relation(fields: [tripId], references: [id], onDelete: Cascade)
+
+  @@index([tripId, at])
+  @@map("delivery_trip_events")
 }

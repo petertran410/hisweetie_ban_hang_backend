@@ -9,6 +9,7 @@ import {
   Query,
   UseGuards,
   Req,
+  ParseIntPipe,
 } from '@nestjs/common';
 import { PackingLoadingsService } from './packing-loadings.service';
 import {
@@ -18,7 +19,10 @@ import {
 } from './dto';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { ApiBearerAuth, ApiTags, ApiOperation } from '@nestjs/swagger';
-import { RequirePermissions } from 'src/auth/decorators/permissions.decorator';
+import {
+  RequireAnyPermission,
+  RequirePermissions,
+} from 'src/auth/decorators/permissions.decorator';
 
 @ApiTags('Packing Loadings')
 @ApiBearerAuth()
@@ -31,6 +35,13 @@ export class PackingLoadingsController {
   @RequirePermissions('packing_loadings:view')
   findAll(@Query() query: PackingLoadingQueryDto) {
     return this.packingLoadingsService.findAll(query);
+  }
+
+  /** Xe chọn được khi tạo / sửa phiếu loading (không cần quyền module Xe cộ) */
+  @Get('vehicle-options')
+  @RequireAnyPermission('packing_loadings:create', 'packing_loadings:update')
+  vehicleOptions(@Query('branchId', ParseIntPipe) branchId: number) {
+    return this.packingLoadingsService.vehicleOptions(branchId);
   }
 
   @Get(':id')

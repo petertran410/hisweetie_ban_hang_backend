@@ -16,6 +16,8 @@ import {
   RealtimeGateway,
   sessionRoom,
   userRoom,
+  VEHICLES_ALL_ROOM,
+  vehiclesBranchRoom,
 } from './realtime.gateway';
 
 export interface OrderChangedPayload {
@@ -40,6 +42,24 @@ export class RealtimeService implements OnModuleInit, OnModuleDestroy {
    */
   emitOrderChanged(payload: OrderChangedPayload) {
     void this.emitOrderChangedAsync(payload);
+  }
+
+  /**
+   * Module Tracking: gửi sự kiện (vị trí xe, chuyến giao thay đổi) tới user có quyền
+   * vehicle_tracking:view ở chi nhánh đó và Super Admin. Không bao giờ ném lỗi.
+   */
+  emitVehicleTracking(branchId: number, event: string, payload: unknown) {
+    try {
+      const server = this.gateway.server;
+      if (!server) return;
+      server
+        .to([vehiclesBranchRoom(branchId), VEHICLES_ALL_ROOM])
+        .emit(event, payload);
+    } catch (error) {
+      this.logger.warn(
+        `emitVehicleTracking lỗi: ${(error as Error).message ?? error}`,
+      );
+    }
   }
 
   private readonly onSessionRevoked = (event: SessionRevokedEvent) =>

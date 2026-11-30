@@ -95,6 +95,10 @@ import {
   LATEST_PAYMENT_NOTE,
   latestPaymentNote,
 } from '../common/payment-note.util';
+import {
+  CARRIER_BRIEF_SELECT,
+  resolveDeliveryChoice,
+} from '../carriers/delivery-choice';
 
 const POS_PAYMENT_EPSILON = 1;
 
@@ -1486,6 +1490,7 @@ export class InvoicesService {
           },
         },
         branch: true,
+        deliveryCarrier: { select: CARRIER_BRIEF_SELECT },
         soldBy: { select: USER_PUBLIC_SELECT },
         creator: { select: USER_PUBLIC_SELECT },
         details: {
@@ -2144,8 +2149,13 @@ export class InvoicesService {
           dto.delivery,
         );
 
+        const deliveryChoice = await resolveDeliveryChoice(tx, dto, {
+          customerId: dto.customerId ?? null,
+          branchId: dto.branchId ?? null,
+        });
         const invoice = await tx.invoice.create({
           data: {
+            ...deliveryChoice,
             code,
             customerId: dto.customerId,
             parentCustomerId,
@@ -2845,8 +2855,16 @@ export class InvoicesService {
                 : INVOICE_STATUS.PROCESSING;
 
       const code = await this.generateSafeInvoiceCode(tx);
+      // Các hoá đơn gộp cùng 1 lựa chọn giao hàng → giữ; khác nhau → để trống
+      const sameDelivery = invoices.every(
+        (inv) =>
+          inv.deliveryMode === invoices[0].deliveryMode &&
+          inv.deliveryCarrierId === invoices[0].deliveryCarrierId,
+      );
       const target = await tx.invoice.create({
         data: {
+          deliveryMode: sameDelivery ? invoices[0].deliveryMode : null,
+          deliveryCarrierId: sameDelivery ? invoices[0].deliveryCarrierId : null,
           code,
           orderId: null,
           customerId,
@@ -3168,6 +3186,20 @@ export class InvoicesService {
 
       this.assertFinalizedEditAuthorized(currentInvoice.status, dto, options);
 
+      // Lựa chọn giao hàng: không gửi → giữ nguyên (cả bản sửa .xx kế thừa)
+      const deliveryChoice = (await resolveDeliveryChoice(
+        tx,
+        dto,
+        {
+          customerId: dto.customerId ?? currentInvoice.customerId,
+          branchId: dto.branchId ?? currentInvoice.branchId,
+        },
+        currentInvoice,
+      )) ?? {
+        deliveryMode: currentInvoice.deliveryMode,
+        deliveryCarrierId: currentInvoice.deliveryCarrierId,
+      };
+
       if (dto.items && this.hasVersionableChanges(currentInvoice, dto)) {
         const newCode = await this.generateInvoiceCodeWithSuffix(
           currentInvoice.code,
@@ -3373,6 +3405,7 @@ export class InvoicesService {
 
         const newInvoice = await tx.invoice.create({
           data: {
+            ...deliveryChoice,
             code: newCode,
             orderId: currentInvoice.orderId,
             consignmentId: currentInvoice.consignmentId,
@@ -3691,7 +3724,7 @@ export class InvoicesService {
         });
       }
 
-      const updateData: any = {};
+      const updateData: any = { ...deliveryChoice };
 
       if (dto.customerId !== undefined) updateData.customerId = dto.customerId;
       if (dto.branchId !== undefined) updateData.branchId = dto.branchId;
@@ -4739,8 +4772,19 @@ export class InvoicesService {
 
       const parentCustomerId = orderCustomer ? orderCustomer.id : null;
 
+      // Giao hàng: kế thừa đơn; POS gửi lựa chọn (đã sửa trên màn tạo hoá đơn) thì kiểm tra rồi dùng
+      const deliveryChoice = (await resolveDeliveryChoice(
+        tx,
+        dto,
+        { customerId: order.customerId, branchId: order.branchId },
+        order,
+      )) ?? {
+        deliveryMode: order.deliveryMode,
+        deliveryCarrierId: order.deliveryCarrierId,
+      };
       const invoice = await tx.invoice.create({
         data: {
+          ...deliveryChoice,
           code,
           orderId: order.id,
           customerId: order.customerId,
@@ -5420,6 +5464,9 @@ export class InvoicesService {
 
       const invoice = await tx.invoice.create({
         data: {
+          // Kế thừa lựa chọn giao hàng của phiếu ký gửi
+          deliveryMode: consignment.deliveryMode,
+          deliveryCarrierId: consignment.deliveryCarrierId,
           code,
           consignmentId: consignment.id,
           customerId: consignment.customerId,
@@ -6127,6 +6174,9 @@ export class InvoicesService {
         grandTotal: true,
         purchaseDate: true,
         customer: { select: { id: true, name: true } },
+        // Giao tới chành → hiện chành khi chọn chứng từ báo đơn / loading
+        deliveryMode: true,
+        deliveryCarrier: { select: CARRIER_BRIEF_SELECT },
         paymentNotes: LATEST_PAYMENT_NOTE,
         details: {
           where: { product: { cargoType: 'COLD' } },

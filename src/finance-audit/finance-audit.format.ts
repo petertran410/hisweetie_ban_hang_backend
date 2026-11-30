@@ -336,6 +336,9 @@ export function branchLabel(branchId?: number | string | null): string {
 const VEHICLE_TYPE_LABELS: Record<string, string> = {
   CAR: 'Ô tô',
   MOTORBIKE: 'Xe máy',
+  PICKUP: 'Bán tải',
+  TRUCK_SMALL: 'Tải nhỏ',
+  TRUCK_LARGE: 'Tải lớn',
 };
 const FUEL_TYPE_LABELS: Record<string, string> = {
   GASOLINE: 'Xăng',

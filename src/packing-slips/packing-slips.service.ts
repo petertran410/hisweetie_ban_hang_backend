@@ -45,6 +45,7 @@ import {
 import { USER_PUBLIC_SELECT } from '../common/user-select.util';
 import { PushService } from '../push/push.service';
 import { buildDeliveryPushes } from '../push/delivery-push.util';
+import { TripTrackerService } from '../vehicle-tracking/tracker/trip-tracker.service';
 
 @Injectable()
 export class PackingSlipsService {
@@ -55,6 +56,7 @@ export class PackingSlipsService {
     private larkProductSync: LarkProductSyncService,
     private internalFinanceService: InternalFinanceService,
     private pushService: PushService,
+    private tripTracker: TripTrackerService,
   ) {}
 
   async findAll(query: PackingSlipQueryDto) {
@@ -400,6 +402,17 @@ export class PackingSlipsService {
 
       return created;
     });
+
+    // Tracking: đánh dấu điểm dừng của chuyến đã giao (không chờ, không ném lỗi)
+    void this.tripTracker.onDelivered(
+      packingSlip.invoices
+        .map((i) => i.invoiceId)
+        .filter((id): id is number => id != null),
+      packingSlip.invoices
+        .map((i) => i.consignmentId)
+        .filter((id): id is number => id != null),
+      packingSlip.createdAt,
+    );
 
     for (const productId of touchedProductIds) {
       this.larkProductSync.enqueueSync(productId);
