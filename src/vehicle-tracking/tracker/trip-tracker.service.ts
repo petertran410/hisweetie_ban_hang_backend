@@ -76,6 +76,7 @@ export class TripTrackerService {
         include: TRIP_INCLUDE,
       });
 
+      const depots = await this.depotCoords(trips);
       const groups = new Map<number, TripRow[]>();
       for (const t of trips) {
         groups.set(t.vehicleId, [...(groups.get(t.vehicleId) ?? []), t]);
@@ -84,7 +85,7 @@ export class TripTrackerService {
         const pos = byVehicle.get(vehicleId) ?? null;
         const { full, timeOnly } = pickTrackedTrips(group, now);
         for (const row of [...full, ...timeOnly]) {
-          const trip = this.toTrackTrip(row);
+          const trip = this.toTrackTrip(row, depots.get(row.branchId));
           const r = trackTick(
             trip,
             full.includes(row) ? pos : null,
@@ -179,7 +180,38 @@ export class TripTrackerService {
     }
   }
 
-  private toTrackTrip(row: TripRow): TrackTrip {
+  /**
+   * Toạ độ kho hiện tại của chi nhánh, cho chuyến có điểm kho chưa có toạ độ (lập kế hoạch lúc kho chưa nhập
+   * toạ độ → plan failed) — thiếu thì không bao giờ bắt được rời kho / về kho
+   */
+  private async depotCoords(rows: TripRow[]): Promise<Map<number, LatLng>> {
+    const branchIds = [
+      ...new Set(
+        rows
+          .filter((r) =>
+            r.stops.some(
+              (s) =>
+                (s.kind === 'depot_out' || s.kind === 'depot_in') &&
+                (s.lat == null || s.lng == null),
+            ),
+          )
+          .map((r) => r.branchId),
+      ),
+    ];
+    if (!branchIds.length) return new Map();
+    const branches = await this.prisma.branch.findMany({
+      where: { id: { in: branchIds } },
+      select: { id: true, latitude: true, longitude: true },
+    });
+    const map = new Map<number, LatLng>();
+    for (const b of branches) {
+      if (b.latitude != null && b.longitude != null)
+        map.set(b.id, { lat: b.latitude, lng: b.longitude });
+    }
+    return map;
+  }
+
+  private toTrackTrip(row: TripRow, depot?: LatLng): TrackTrip {
     return {
       id: row.id,
       status: row.status as TripStatus,
@@ -190,24 +222,30 @@ export class TripTrackerService {
       emittedKeys: row.events
         .map((e) => e.dedupeKey)
         .filter((k): k is string => !!k),
-      stops: row.stops.map((s) => ({
-        id: s.id,
-        seq: s.seq,
-        kind: s.kind as StopKind,
-        lat: s.lat,
-        lng: s.lng,
-        radiusM: s.radiusM,
-        dwellMin: s.dwellMin,
-        flag: s.flag,
-        status: s.status as StopStatus,
-        plannedArriveAt: s.plannedArriveAt,
-        plannedDepartAt: s.plannedDepartAt,
-        actualArriveAt: s.actualArriveAt,
-        actualDepartAt: s.actualDepartAt,
-        deliveredAt: s.deliveredAt,
-        invoiceIds: s.invoiceIds,
-        consignmentIds: s.consignmentIds,
-      })),
+      stops: row.stops.map((s) => {
+        const fallback =
+          depot &&
+          (s.kind === 'depot_out' || s.kind === 'depot_in') &&
+          (s.lat == null || s.lng == null);
+        return {
+          id: s.id,
+          seq: s.seq,
+          kind: s.kind as StopKind,
+          lat: fallback ? depot.lat : s.lat,
+          lng: fallback ? depot.lng : s.lng,
+          radiusM: s.radiusM,
+          dwellMin: s.dwellMin,
+          flag: s.flag,
+          status: s.status as StopStatus,
+          plannedArriveAt: s.plannedArriveAt,
+          plannedDepartAt: s.plannedDepartAt,
+          actualArriveAt: s.actualArriveAt,
+          actualDepartAt: s.actualDepartAt,
+          deliveredAt: s.deliveredAt,
+          invoiceIds: s.invoiceIds,
+          consignmentIds: s.consignmentIds,
+        };
+      }),
     };
   }
 

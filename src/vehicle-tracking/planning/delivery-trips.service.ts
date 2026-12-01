@@ -255,14 +255,25 @@ export class DeliveryTripsService {
     const refs = await this.refs([trip]);
     const invoiceIds = trip.stops.flatMap((s) => s.invoiceIds);
     const consignmentIds = trip.stops.flatMap((s) => s.consignmentIds);
-    const [invoices, consignments, slipLinks] = await Promise.all([
+    const customerSelect = { select: { id: true, code: true, name: true } };
+    const [invoices, consignments, carriers, slipLinks] = await Promise.all([
       this.prisma.invoice.findMany({
         where: { id: { in: invoiceIds } },
-        select: { id: true, code: true },
+        select: { id: true, code: true, customer: customerSelect },
       }),
       this.prisma.consignment.findMany({
         where: { id: { in: consignmentIds } },
-        select: { id: true, code: true },
+        select: { id: true, code: true, customer: customerSelect },
+      }),
+      this.prisma.carrier.findMany({
+        where: {
+          id: {
+            in: trip.stops
+              .map((s) => s.carrierId)
+              .filter((x): x is number => x != null),
+          },
+        },
+        select: { id: true, code: true, name: true },
       }),
       // Báo đơn giao hàng (chưa huỷ) của các hoá đơn / ký gửi trong chuyến
       this.prisma.packingSlipInvoice.findMany({
@@ -299,6 +310,26 @@ export class DeliveryTripsService {
       refs.carrier,
     );
     const consignmentCode = new Map(consignments.map((c) => [c.id, c.code]));
+    const invoiceCustomer = new Map(invoices.map((i) => [i.id, i.customer]));
+    const consignmentCustomer = new Map(
+      consignments.map((c) => [c.id, c.customer]),
+    );
+    const carrierRef = new Map(carriers.map((c) => [c.id, c]));
+    /** Khách của điểm theo hoá đơn / ký gửi (1 điểm có thể gộp nhiều khách cùng địa chỉ / cùng chành) */
+    const stopCustomers = (s: DeliveryTripStop) => {
+      const seen = new Map<
+        number,
+        { id: number; code: string; name: string }
+      >();
+      for (const c of [
+        ...s.invoiceIds.map((i) => invoiceCustomer.get(i)),
+        ...s.consignmentIds.map((i) => consignmentCustomer.get(i)),
+      ]) {
+        if (c && !seen.has(c.id))
+          seen.set(c.id, { id: c.id, code: c.code ?? '', name: c.name });
+      }
+      return [...seen.values()];
+    };
     return {
       ...this.listItem(
         trip,
@@ -325,6 +356,8 @@ export class DeliveryTripsService {
         flag: s.flag,
         customerId: s.customerId,
         carrierId: s.carrierId,
+        customers: stopCustomers(s),
+        carrier: s.carrierId ? (carrierRef.get(s.carrierId) ?? null) : null,
         invoices: s.invoiceIds.map((i) => ({
           id: i,
           code: invoiceCode.get(i) ?? `#${i}`,

@@ -77,6 +77,7 @@ function setup() {
     deliveryTripStop: { updateMany: jest.fn((a: unknown) => a) },
     deliveryTripEvent: { createMany: jest.fn((a: unknown) => a) },
     packingSlipInvoice: { findMany: jest.fn().mockResolvedValue([]) },
+    branch: { findMany: jest.fn().mockResolvedValue([]) },
     $transaction: jest.fn<Promise<unknown[]>, [Op[]]>().mockResolvedValue([]),
   };
   const planner = {
@@ -141,6 +142,44 @@ describe('TripTrackerService', () => {
         branchId: 3,
       },
     );
+  });
+
+  it('onPositions: điểm kho chưa có toạ độ (lập kế hoạch lúc kho chưa nhập) → dùng toạ độ chi nhánh hiện tại', async () => {
+    const { prisma, service } = setup();
+    const row = tripRow();
+    // stops: [depot_out, customer, depot_in]
+    row.stops = row.stops.map((s, i) =>
+      i === 1 ? s : { ...s, lat: null, lng: null },
+    );
+    prisma.deliveryTrip.findMany.mockResolvedValue([row]);
+    prisma.branch.findMany.mockResolvedValue([
+      { id: 3, latitude: 10.8, longitude: 106.7 },
+    ]);
+    await service.onPositions(
+      [
+        {
+          imei: 'x',
+          vehicleId: 9,
+          lat: 10.81,
+          lng: 106.7,
+          speed: 30,
+          course: 0,
+          accStatus: 1,
+          gpsTime: at(20),
+          heartTime: at(20),
+        },
+      ],
+      at(20),
+    );
+    expect(prisma.branch.findMany).toHaveBeenCalledWith({
+      where: { id: { in: [3] } },
+      select: { id: true, latitude: true, longitude: true },
+    });
+    const ops = prisma.$transaction.mock.calls[0][0];
+    expect(ops[1]).toEqual({
+      where: { id: 7, status: 'planned' },
+      data: { status: 'running', actualDepartAt: at(20) },
+    });
   });
 
   it('onPositions: lỗi DB không ném ra ngoài', async () => {
