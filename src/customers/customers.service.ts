@@ -316,7 +316,12 @@ export class CustomersService {
       { header: 'Nợ cần thu', key: 'totalDebt', width: 16 },
       { header: 'Tổng bán', key: 'totalPurchased', width: 16 },
       { header: 'Tổng bán trừ trả hàng', key: 'totalRevenue', width: 22 },
-      { header: 'Ngày giao dịch cuối', key: 'lastTransactionDate', width: 20 },
+      {
+        header: 'Ngày giao dịch cuối',
+        key: 'lastTransactionDate',
+        width: 22,
+        style: { numFmt: 'hh:mm:ss d/m/yyyy' },
+      },
       { header: 'Số ngày nợ', key: 'debtDays', width: 14 },
       { header: 'Ngày tạo', key: 'createdAt', width: 14 },
       { header: 'Người tạo', key: 'createdByName', width: 20 },
@@ -400,8 +405,10 @@ export class CustomersService {
           totalPurchased: Number(c.totalPurchased),
           totalRevenue: Number(c.totalRevenue),
           lastTransactionDate: lastTxDate
-            ? new Date(lastTxDate).toLocaleDateString('vi-VN')
-            : '',
+            ? new Date(
+                Math.floor(lastTxDate.getTime() / 1000) * 1000 + 7 * 3600000,
+              )
+            : null,
           debtDays,
           createdAt: new Date(c.createdAt).toLocaleDateString('vi-VN'),
           createdByName: c.creator?.name ?? '',
