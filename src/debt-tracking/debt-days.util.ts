@@ -64,3 +64,51 @@ export function resolveDebtDays(
   if (!oldestDebtDate) return null;
   return Math.max(0, diffDays(oldestDebtDate, now));
 }
+
+/**
+ * Xếp khách ĐANG NỢ: nợ lâu nhất trước, khách không có mốc ('-') sau cùng, tức
+ * nằm sát nhóm khách không nợ.
+ */
+export function sortDebtorIds(
+  ids: number[],
+  oldestDebtDates: Map<number, Date>,
+): number[] {
+  const time = (id: number) => oldestDebtDates.get(id)?.getTime() ?? Infinity;
+  return [...ids].sort((a, b) => {
+    const ta = time(a);
+    const tb = time(b);
+    return ta === tb ? a - b : ta - tb;
+  });
+}
+
+/**
+ * Danh sách sắp theo số ngày nợ = nhóm đang nợ (đã xếp) + nhóm không nợ (0 ngày),
+ * 'asc' thì đảo lại. Trả về phần của MỘT TRANG rơi vào từng nhóm.
+ */
+export function splitDebtDaysPage(
+  debtorIds: number[],
+  nonDebtorCount: number,
+  direction: 'asc' | 'desc',
+  skip: number,
+  take: number,
+): { debtorIds: number[]; nonDebtors: { skip: number; take: number } } {
+  if (direction === 'desc') {
+    const page = debtorIds.slice(skip, skip + take);
+    return {
+      debtorIds: page,
+      nonDebtors: {
+        skip: Math.max(0, skip - debtorIds.length),
+        take: take - page.length,
+      },
+    };
+  }
+
+  const nonDebtorTake = Math.min(take, Math.max(0, nonDebtorCount - skip));
+  const start = Math.max(0, skip - nonDebtorCount);
+  return {
+    debtorIds: [...debtorIds]
+      .reverse()
+      .slice(start, start + take - nonDebtorTake),
+    nonDebtors: { skip, take: nonDebtorTake },
+  };
+}

@@ -4,6 +4,7 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { TiktokEventsOutboxService } from '../tiktok-events/tiktok-events-outbox.service';
 import {
@@ -32,7 +33,10 @@ import { INVOICE_STATUS } from '../invoices/dto';
 import {
   getOldestDebtDates,
   resolveDebtDays,
+  sortDebtorIds,
+  splitDebtDaysPage,
 } from '../debt-tracking/debt-days.util';
+import { MONEY_EPSILON } from '../debt-tracking/debt-tracking.constants';
 import {
   CARRIER_BRIEF_SELECT,
   type CarrierLinkInput,
@@ -293,6 +297,7 @@ export class CustomersService {
       { header: 'Mã khách hàng', key: 'code', width: 18 },
       { header: 'Tên khách hàng', key: 'name', width: 28 },
       { header: 'Điện thoại', key: 'contactNumber', width: 16 },
+      { header: 'Email', key: 'email', width: 24 },
       { header: 'Loại khách hàng', key: 'customerType', width: 16 },
       { header: 'Trạng thái', key: 'isActive', width: 18 },
       { header: 'Số CMND/CCCD', key: 'invoiceCccdCmnd', width: 18 },
@@ -373,6 +378,7 @@ export class CustomersService {
           code: c.code ?? '',
           name: c.name,
           contactNumber: c.contactNumber ?? '',
+          email: c.email ?? '',
           customerType: c.type === 0 ? 'Cá nhân' : 'Công ty',
           isActive: c.isActive ? 'Đang hoạt động' : 'Ngừng hoạt động',
           invoiceCccdCmnd: c.invoiceCccdCmnd ?? '',
@@ -416,7 +422,9 @@ export class CustomersService {
    * Async vì có raw SQL query phục vụ tìm kiếm `name` (unaccent + multi-token).
    * Mọi filter thay đổi đều áp lên cả 2 endpoint.
    */
-  private async buildCustomerListWhere(query: CustomerQueryDto) {
+  private async buildCustomerListWhere(
+    query: CustomerQueryDto,
+  ): Promise<Prisma.CustomerWhereInput> {
     const {
       code,
       name,
@@ -635,11 +643,30 @@ export class CustomersService {
 
     const where = await this.buildCustomerListWhere(query);
 
+    // Hai cột này tính từ hóa đơn, không phải cột trong DB nên không orderBy được.
+    const pageParams = [where, orderDirection, currentItem, pageSize] as const;
+    const sortedPage =
+      orderBy === 'debtDays'
+        ? await this.findDebtDaysPage(...pageParams)
+        : orderBy === 'lastTransactionDate'
+          ? await this.findLastTransactionPage(...pageParams)
+          : null;
+
+    const pageArgs: Pick<
+      Prisma.CustomerFindManyArgs,
+      'where' | 'skip' | 'take' | 'orderBy'
+    > = sortedPage
+      ? { where: { id: { in: sortedPage.ids } } }
+      : {
+          where,
+          skip: currentItem,
+          take: pageSize,
+          orderBy: { [orderBy]: orderDirection },
+        };
+
     const [data, total] = await Promise.all([
       this.prisma.customer.findMany({
-        where,
-        skip: currentItem,
-        take: pageSize,
+        ...pageArgs,
         include: {
           customerType: true,
           branch: true,
@@ -657,15 +684,20 @@ export class CustomersService {
               }
             : {}),
         },
-        orderBy: { [orderBy]: orderDirection },
       }),
-      this.prisma.customer.count({ where }),
+      sortedPage ? sortedPage.total : this.prisma.customer.count({ where }),
     ]);
 
-    const oldestDebtDates = await getOldestDebtDates(
-      this.prisma,
-      data.map((c) => c.id),
-    );
+    if (sortedPage) {
+      const position = new Map(sortedPage.ids.map((id, i) => [id, i]));
+      data.sort((a, b) => position.get(a.id)! - position.get(b.id)!);
+    }
+
+    const ids = data.map((c) => c.id);
+    const [oldestDebtDates, lastTransactionDates] = await Promise.all([
+      getOldestDebtDates(this.prisma, ids),
+      this.getLastTransactionDates(ids),
+    ]);
 
     return {
       data: data.map((c) => ({
@@ -674,11 +706,135 @@ export class CustomersService {
           Number(c.totalDebt),
           oldestDebtDates.get(c.id),
         ),
+        lastTransactionDate: lastTransactionDates.get(c.id) ?? null,
       })),
       total,
       pageSize,
       currentItem,
     };
+  }
+
+  /**
+   * Id khách của một trang khi sắp theo "Số ngày nợ", trên TOÀN BỘ khách khớp bộ lọc. Chỉ khách đang nợ mới phải tính mốc; khách không nợ đều là 0 ngày nên
+   * để DB phân trang, mới tạo trước.
+   */
+  private async findDebtDaysPage(
+    where: Prisma.CustomerWhereInput,
+    direction: 'asc' | 'desc',
+    skip: number,
+    take: number,
+  ): Promise<{ ids: number[]; total: number }> {
+    // Dùng AND vì `where` có thể đã lọc theo totalDebt.
+    const nonDebtorWhere = {
+      AND: [where, { totalDebt: { lte: MONEY_EPSILON } }],
+    };
+    const [debtors, nonDebtorCount] = await Promise.all([
+      this.prisma.customer.findMany({
+        where: { AND: [where, { totalDebt: { gt: MONEY_EPSILON } }] },
+        select: { id: true },
+      }),
+      this.prisma.customer.count({ where: nonDebtorWhere }),
+    ]);
+
+    const debtorIds = debtors.map((c) => c.id);
+    const page = splitDebtDaysPage(
+      sortDebtorIds(
+        debtorIds,
+        await getOldestDebtDates(this.prisma, debtorIds),
+      ),
+      nonDebtorCount,
+      direction,
+      skip,
+      take,
+    );
+
+    const nonDebtors =
+      page.nonDebtors.take > 0
+        ? await this.prisma.customer.findMany({
+            where: nonDebtorWhere,
+            ...page.nonDebtors,
+            orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+            select: { id: true },
+          })
+        : [];
+    const nonDebtorIds = nonDebtors.map((c) => c.id);
+
+    return {
+      ids:
+        direction === 'desc'
+          ? [...page.debtorIds, ...nonDebtorIds]
+          : [...nonDebtorIds, ...page.debtorIds],
+      total: debtors.length + nonDebtorCount,
+    };
+  }
+
+  /**
+   * customerId → ngày hóa đơn gần nhất chưa hủy, cùng cách tính với cột "Ngày
+   * giao dịch cuối" trong file Excel. Khách chưa có hóa đơn thì không có trong Map.
+   */
+  private async getLastTransactionDates(
+    customerIds: number[],
+  ): Promise<Map<number | null, Date | null>> {
+    const rows = await this.prisma.invoice.groupBy({
+      by: ['customerId'],
+      where: {
+        customerId: { in: customerIds },
+        status: { not: INVOICE_STATUS.CANCELLED },
+      },
+      _max: { purchaseDate: true },
+    });
+    return new Map(rows.map((r) => [r.customerId, r._max.purchaseDate]));
+  }
+
+  /**
+   * Id khách của một trang khi sắp theo ngày giao dịch gần nhất, trên toàn bộ
+   * khách khớp bộ lọc. Khách chưa có hóa đơn luôn ở cuối, mới tạo trước.
+   */
+  private async findLastTransactionPage(
+    where: Prisma.CustomerWhereInput,
+    direction: 'asc' | 'desc',
+    skip: number,
+    take: number,
+  ): Promise<{ ids: number[]; total: number }> {
+    const activeInvoice: Prisma.InvoiceWhereInput = {
+      status: { not: INVOICE_STATUS.CANCELLED },
+    };
+    const [rows, withInvoiceCount, total] = await Promise.all([
+      this.prisma.invoice.groupBy({
+        by: ['customerId'],
+        // Loại hóa đơn khách vãng lai: `customer: {}` (không lọc gì) vẫn giữ
+        // chúng thành một nhóm null, chiếm mất một chỗ trong trang.
+        where: { ...activeInvoice, customerId: { not: null }, customer: where },
+        _max: { purchaseDate: true },
+        orderBy: [
+          { _max: { purchaseDate: direction } },
+          { customerId: direction },
+        ],
+        skip,
+        take,
+      }),
+      this.prisma.customer.count({
+        where: { AND: [where, { invoices: { some: activeInvoice } }] },
+      }),
+      this.prisma.customer.count({ where }),
+    ]);
+
+    const ids = rows
+      .map((r) => r.customerId)
+      .filter((id): id is number => id !== null);
+
+    if (ids.length < take) {
+      const rest = await this.prisma.customer.findMany({
+        where: { AND: [where, { invoices: { none: activeInvoice } }] },
+        skip: Math.max(0, skip - withInvoiceCount),
+        take: take - ids.length,
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+        select: { id: true },
+      });
+      ids.push(...rest.map((c) => c.id));
+    }
+
+    return { ids, total };
   }
 
   /** Chành xe khách gắn: mặc định ★ trước, rồi theo thứ tự gắn */
@@ -716,7 +872,10 @@ export class CustomersService {
         },
         carrierLinks: {
           orderBy: [{ isDefault: 'desc' }, { id: 'asc' }],
-          select: { isDefault: true, carrier: { select: CARRIER_BRIEF_SELECT } },
+          select: {
+            isDefault: true,
+            carrier: { select: CARRIER_BRIEF_SELECT },
+          },
         },
         customerGroupDetails: {
           include: {

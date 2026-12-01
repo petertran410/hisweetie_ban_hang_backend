@@ -92,7 +92,11 @@ export class CashFlowsController {
   @Get('export')
   @RequirePermissions('cash_flows:view')
   @ApiOperation({ summary: 'Xuất Excel sổ quỹ tổng quan' })
-  async exportOverview(@Query() query: CashFlowQueryDto, @Res() res: Response) {
+  async exportOverview(
+    @Query() query: CashFlowQueryDto,
+    @CurrentUser() user: any,
+    @Res() res: Response,
+  ) {
     const ts = Date.now();
     res.setHeader(
       'Content-Type',
@@ -102,7 +106,7 @@ export class CashFlowsController {
       'Content-Disposition',
       `attachment; filename=SoQuy_TongQuan_${ts}.xlsx`,
     );
-    await this.cashFlowsService.exportOverview(query, res);
+    await this.cashFlowsService.exportOverview(query, res, user);
   }
 
   @Get(':id')

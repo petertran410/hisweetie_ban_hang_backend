@@ -21,6 +21,8 @@ describe('SepayMatchService order candidates', () => {
         findMany: jest.fn().mockResolvedValue([]),
       },
       $transaction: jest.fn(),
+      // Tìm khách hàng theo từ khóa (searchCustomerIds)
+      $queryRaw: jest.fn().mockResolvedValue([{ id: 5 }]),
     };
     const service = new SepayMatchService(
       prisma as any,
@@ -69,8 +71,7 @@ describe('SepayMatchService order candidates', () => {
       customer: { is: { debtPolicy: { is: { debtRuleType: 'NONE' } } } },
       OR: [
         { code: { contains: 'DH', mode: 'insensitive' } },
-        { customer: { code: { contains: 'DH', mode: 'insensitive' } } },
-        { customer: { name: { contains: 'DH', mode: 'insensitive' } } },
+        { customerId: { in: [5] } },
       ],
     });
     expect(prisma.order.count).toHaveBeenCalledWith({ where });

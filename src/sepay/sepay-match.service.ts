@@ -6,6 +6,7 @@ import {
   ConflictException,
 } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
+import { searchCustomerIds } from '../common/customer-search.util';
 import { CashFlowsService } from '../cashflows/cashflows.service';
 import { OrderPaymentsService } from '../orders/order-payments.service';
 import {
@@ -405,10 +406,10 @@ export class SepayMatchService {
     };
 
     if (search) {
+      const customerIds = await searchCustomerIds(this.prisma, search);
       where.OR = [
         { code: { contains: search, mode: 'insensitive' } },
-        { customer: { code: { contains: search, mode: 'insensitive' } } },
-        { customer: { name: { contains: search, mode: 'insensitive' } } },
+        { customerId: { in: customerIds } },
       ];
     }
 

@@ -160,10 +160,7 @@ describe('InvoicesService warning filter', () => {
       },
       returnOrder: { groupBy: jest.fn().mockResolvedValue([]) },
       $queryRaw: jest.fn().mockResolvedValue(invoices),
-      $queryRawUnsafe: jest
-        .fn()
-        .mockResolvedValueOnce([{ count: BigInt(invoices.length) }])
-        .mockResolvedValue(invoices),
+      $queryRawUnsafe: jest.fn().mockResolvedValue(invoices),
     };
     const service = new InvoicesService(
       prisma as any,
@@ -365,15 +362,37 @@ describe('InvoicesService warning filter', () => {
     'cashRefundAmount',
     'debtOffsetAmount',
   ])(
-    'keeps warning IDs in raw count and sorted ID SQL for %s',
+    'sorts by %s only the invoices matched by the shared list filter',
     async (orderBy) => {
       const { prisma, service } = setup();
-      await service.findAll({ ...filters, orderBy, page: 2, limit: 1 });
-      for (const [sql, ids] of prisma.$queryRawUnsafe.mock.calls) {
-        expect(sql).toContain('i.id = ANY($1)');
-        expect(ids).toEqual([2, 3, 4]);
-      }
-      expect(prisma.$queryRawUnsafe.mock.calls[1].slice(-2)).toEqual([1, 1]);
+      // Mọi bộ lọc (kể cả bộ lọc SQL không biết, vd tìm kiếm ghi chú) phải nằm
+      // trong `where` dùng để lấy id, rồi SQL chỉ sắp xếp đúng các id đó.
+      const result = await service.findAll({
+        ...filters,
+        descriptionSearch: 'giao gấp',
+        orderBy,
+        page: 2,
+        limit: 1,
+      });
+      // Lần 3: lấy toàn bộ id khớp bộ lọc (không skip/take)
+      expect(prisma.invoice.findMany).toHaveBeenNthCalledWith(3, {
+        where: expect.objectContaining({
+          id: { in: [2, 3, 4] },
+          description: { contains: 'giao gấp', mode: 'insensitive' },
+        }) as unknown,
+        select: { id: true },
+      });
+      expect(prisma.$queryRawUnsafe.mock.calls).toEqual([
+        [
+          expect.stringMatching(
+            /i\.id = ANY\(\$1\)[\s\S]+ DESC, i\.id DESC/,
+          ),
+          [2, 3, 4],
+          1,
+          1,
+        ],
+      ]);
+      expect(result.total).toBe(3);
     },
   );
 });

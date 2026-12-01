@@ -192,6 +192,7 @@ export class InvoicesController {
   @ApiOperation({ summary: 'Xuất Excel hóa đơn VAT tổng quan' })
   async exportVatOverview(
     @Query() query: InvoiceQueryDto,
+    @CurrentUser() user: any,
     @Res() res: Response,
   ) {
     const ts = Date.now();
@@ -203,7 +204,7 @@ export class InvoicesController {
       'Content-Disposition',
       `attachment; filename=HoaDonVAT_TongQuan_${ts}.xlsx`,
     );
-    await this.invoicesService.exportVatOverview(query, res);
+    await this.invoicesService.exportVatOverview(query, res, user);
   }
 
   @Get('vat/export-detail')
@@ -212,6 +213,7 @@ export class InvoicesController {
   async exportVatDetail(
     @Query() query: InvoiceQueryDto,
     @Query('columns') columnsParam: string,
+    @CurrentUser() user: any,
     @Res() res: Response,
   ) {
     const selectedColumns = columnsParam
@@ -229,13 +231,22 @@ export class InvoicesController {
       'Content-Disposition',
       `attachment; filename=HoaDonVAT_ChiTiet_${ts}.xlsx`,
     );
-    await this.invoicesService.exportVatDetail(query, selectedColumns, res);
+    await this.invoicesService.exportVatDetail(
+      query,
+      selectedColumns,
+      res,
+      user,
+    );
   }
 
   @Get('export')
   @RequirePermissions('invoices:export')
   @ApiOperation({ summary: 'Xuất Excel hóa đơn tổng quan' })
-  async exportOverview(@Query() query: InvoiceQueryDto, @Res() res: Response) {
+  async exportOverview(
+    @Query() query: InvoiceQueryDto,
+    @CurrentUser() user: any,
+    @Res() res: Response,
+  ) {
     const ts = Date.now();
     res.setHeader(
       'Content-Type',
@@ -245,7 +256,7 @@ export class InvoicesController {
       'Content-Disposition',
       `attachment; filename=HoaDon_TongQuan_${ts}.xlsx`,
     );
-    await this.invoicesService.exportOverview(query, res);
+    await this.invoicesService.exportOverview(query, res, user);
   }
 
   @Get('export-detail')
@@ -254,6 +265,7 @@ export class InvoicesController {
   async exportDetail(
     @Query() query: InvoiceQueryDto,
     @Query('columns') columnsParam: string,
+    @CurrentUser() user: any,
     @Res() res: Response,
   ) {
     const selectedColumns = columnsParam
@@ -271,7 +283,7 @@ export class InvoicesController {
       'Content-Disposition',
       `attachment; filename=HoaDon_ChiTiet_${ts}.xlsx`,
     );
-    await this.invoicesService.exportDetail(query, selectedColumns, res);
+    await this.invoicesService.exportDetail(query, selectedColumns, res, user);
   }
 
   @Get(':id')

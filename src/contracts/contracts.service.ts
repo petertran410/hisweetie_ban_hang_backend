@@ -6,6 +6,7 @@ import {
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { PrismaService } from '../prisma/prisma.service';
+import { searchCustomerIds } from '../common/customer-search.util';
 import { DocumensoClient } from './documenso.client';
 import { PdfBurnService, BurnTextItem } from './pdf-burn.service';
 import { LarkMailService } from './lark-mail.service';
@@ -185,10 +186,11 @@ export class ContractsService {
     if (query.customerId) where.customerId = query.customerId;
     if (query.status) where.status = query.status;
     if (query.search) {
+      const customerIds = await searchCustomerIds(this.prisma, query.search);
       where.OR = [
         { title: { contains: query.search, mode: 'insensitive' } },
         { recipientEmail: { contains: query.search, mode: 'insensitive' } },
-        { customer: { name: { contains: query.search, mode: 'insensitive' } } },
+        { customerId: { in: customerIds } },
       ];
     }
 
