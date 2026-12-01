@@ -189,6 +189,7 @@ export class DebtTrackingQueryDto {
     'requiredPaymentAmount',
     'daysOverdue',
     'overLimit',
+    'lastPaymentDate',
     'name',
   ])
   orderBy?: string;

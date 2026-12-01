@@ -941,124 +941,52 @@ export class InvoicesService {
     let statusCounts: Record<string, number> | undefined;
 
     if (isComputedSort) {
-      // Sort theo computed field: build WHERE conditions trực tiếp trong raw SQL
-      // để tránh fetch all ids vào memory
-      let aggregateExpr: string;
-      if (sortField === 'returnOrderAmount') {
-        aggregateExpr = `COALESCE(SUM(CASE WHEN ro.status >= 2 AND ro.status <> 5 AND ro.code LIKE 'TH%' THEN ro."refundAmount" ELSE 0 END), 0)`;
-      } else if (sortField === 'cashRefundAmount') {
-        aggregateExpr = `COALESCE(SUM(CASE WHEN ro.status = 4 AND ro."refundType" = 'cash_refund' AND ro.code LIKE 'TH%' THEN ro."refundedAmount" ELSE 0 END), 0)`;
-      } else if (sortField === 'debtOffsetAmount') {
-        aggregateExpr = `COALESCE(SUM(CASE WHEN ro.status = 4 AND ro."refundType" = 'debt_offset' AND ro.code LIKE 'TH%' THEN ro."refundAmount" ELSE 0 END), 0)`;
-      } else {
-        // remainingAmount ≈ grand_total - paid_amount - returnOrderAmount
-        aggregateExpr = `(i."grandTotal" - i."paidAmount" - COALESCE(SUM(CASE WHEN ro.status >= 2 AND ro.status <> 5 AND ro.code LIKE 'TH%' THEN ro."refundAmount" ELSE 0 END), 0))`;
-      }
+      // Sort theo computed field: lọc bằng đúng `where` của danh sách (cùng nguồn
+      // với nhánh sort thường), raw SQL chỉ lo sắp xếp. Không dựng lại điều kiện
+      // lọc trong SQL vì sẽ thiếu bộ lọc.
+      // Công thức phải khớp calculateReturnSummary (số hiển thị trên bảng).
+      const sumReturns = (condition: string, column: string) =>
+        `COALESCE(SUM(CASE WHEN ro.code LIKE 'TH%' AND ${condition} THEN ro."${column}" ELSE 0 END), 0)`;
+      const returned = sumReturns(
+        'ro.status >= 2 AND ro.status <> 5',
+        'refundAmount',
+      );
+      const cashRefund = sumReturns(
+        `ro.status = 4 AND ro."refundType" = 'cash_refund'`,
+        'refundedAmount',
+      );
+      const debtOffset = sumReturns(
+        `ro.status = 4 AND ro."refundType" = 'debt_offset'`,
+        'refundAmount',
+      );
+      const owed = `(i."grandTotal" - i."paidAmount")`;
+      const effectiveDebtOffset = `LEAST(${debtOffset}, GREATEST(0, ${returned} - ${owed}))`;
+      const aggregateExprs: Record<string, string> = {
+        returnOrderAmount: returned,
+        cashRefundAmount: cashRefund,
+        debtOffsetAmount: effectiveDebtOffset,
+        remainingAmount: `(${owed} - ${returned} + ${cashRefund} + ${effectiveDebtOffset})`,
+      };
+      const aggregateExpr = aggregateExprs[sortField];
 
       const sortDirSql = sortDir === 'asc' ? 'ASC' : 'DESC';
 
-      // Build WHERE conditions cho raw SQL từ where object
-      const sqlConditions: string[] = [];
-      const sqlParams: any[] = [];
+      const matchedIds = (
+        await this.prisma.invoice.findMany({ where, select: { id: true } })
+      ).map((invoice) => invoice.id);
+      total = matchedIds.length;
 
-      if (where.id?.in) {
-        sqlParams.push(where.id.in);
-        sqlConditions.push(`i.id = ANY($${sqlParams.length})`);
-      }
-      if (where.createdBy !== undefined) {
-        if (where.createdBy?.in) {
-          sqlParams.push(where.createdBy.in);
-          sqlConditions.push(`i."createdBy" = ANY($${sqlParams.length})`);
-        } else {
-          sqlParams.push(where.createdBy);
-          sqlConditions.push(`i."createdBy" = $${sqlParams.length}`);
-        }
-      }
-      if (where.customerId?.in) {
-        sqlParams.push(where.customerId.in);
-        sqlConditions.push(`i."customerId" = ANY($${sqlParams.length})`);
-      }
-      if (where.parentCustomerId !== undefined) {
-        sqlParams.push(where.parentCustomerId);
-        sqlConditions.push(`i."parentCustomerId" = $${sqlParams.length}`);
-      }
-      if (where.branchId?.in) {
-        sqlParams.push(where.branchId.in);
-        sqlConditions.push(`i."branchId" = ANY($${sqlParams.length})`);
-      } else if (typeof where.branchId === 'number') {
-        sqlParams.push(where.branchId);
-        sqlConditions.push(`i."branchId" = $${sqlParams.length}`);
-      }
-      if (where.status?.in) {
-        sqlParams.push(where.status.in);
-        sqlConditions.push(`i.status = ANY($${sqlParams.length})`);
-      }
-      if (where.purchaseDate?.gte) {
-        sqlParams.push(where.purchaseDate.gte);
-        sqlConditions.push(`i."purchaseDate" >= $${sqlParams.length}`);
-      }
-      if (where.purchaseDate?.lte) {
-        sqlParams.push(where.purchaseDate.lte);
-        sqlConditions.push(`i."purchaseDate" <= $${sqlParams.length}`);
-      }
-      if (where.details?.some?.product?.cargoType === 'COLD') {
-        sqlConditions.push(`
-          EXISTS (
-            SELECT 1
-            FROM invoice_details cold_detail
-            JOIN products cold_product
-              ON cold_product.id = cold_detail."productId"
-            WHERE cold_detail."invoiceId" = i.id
-              AND cold_product."cargo_type" = 'COLD'
-          )
-        `);
-      }
-      if (where.createdAt?.gte) {
-        sqlParams.push(where.createdAt.gte);
-        sqlConditions.push(`i."createdAt" >= $${sqlParams.length}`);
-      }
-      if (where.createdAt?.lte) {
-        sqlParams.push(where.createdAt.lte);
-        sqlConditions.push(`i."createdAt" <= $${sqlParams.length}`);
-      }
-      if (where.soldById !== undefined) {
-        if (where.soldById?.in) {
-          sqlParams.push(where.soldById.in);
-          sqlConditions.push(`i."soldById" = ANY($${sqlParams.length})`);
-        } else {
-          sqlParams.push(where.soldById);
-          sqlConditions.push(`i."soldById" = $${sqlParams.length}`);
-        }
-      }
-      if (where.saleChannelId !== undefined) {
-        sqlParams.push(where.saleChannelId);
-        sqlConditions.push(`i."saleChannelId" = $${sqlParams.length}`);
-      }
-
-      const whereClause =
-        sqlConditions.length > 0 ? `WHERE ${sqlConditions.join(' AND ')}` : '';
-
-      // Count query
-      const countResult = await this.prisma.$queryRawUnsafe<
-        { count: bigint }[]
-      >(
-        `SELECT COUNT(DISTINCT i.id) as count FROM invoices i ${whereClause}`,
-        ...sqlParams,
-      );
-      total = Number(countResult[0]?.count ?? 0);
-
-      // Sorted ids query
-      sqlParams.push(effectiveLimit);
-      sqlParams.push(effectiveSkip);
       const sortedIdsRaw = await this.prisma.$queryRawUnsafe<{ id: number }[]>(
         `SELECT i.id
          FROM invoices i
          LEFT JOIN return_orders ro ON ro."invoiceId" = i.id
-         ${whereClause}
+         WHERE i.id = ANY($1)
          GROUP BY i.id, i."grandTotal", i."paidAmount"
-         ORDER BY ${aggregateExpr} ${sortDirSql}
-         LIMIT $${sqlParams.length - 1} OFFSET $${sqlParams.length}`,
-        ...sqlParams,
+         ORDER BY ${aggregateExpr} ${sortDirSql}, i.id ${sortDirSql}
+         LIMIT $2 OFFSET $3`,
+        matchedIds,
+        effectiveLimit,
+        effectiveSkip,
       );
 
       const sortedIds = sortedIdsRaw.map((r) => Number(r.id));
@@ -1074,8 +1002,12 @@ export class InvoicesService {
         data = sortedIds.map((id) => dataMap.get(id)).filter(Boolean);
       }
     } else {
-      // Sort theo DB field thông thường — dùng Prisma orderBy
-      const prismaOrderBy = { [sortField]: sortDir };
+      // Sort theo DB field thông thường — dùng Prisma orderBy.
+      // Thêm id để các hóa đơn trùng giá trị sort không bị lặp/sót khi sang trang.
+      const prismaOrderBy: Prisma.InvoiceOrderByWithRelationInput[] = [
+        { [sortField]: sortDir },
+        { id: sortDir },
+      ];
 
       [data, total, statusCounts] = await Promise.all([
         this.prisma.invoice.findMany({
@@ -1298,7 +1230,14 @@ export class InvoicesService {
    * VAT chỉ tính trên các dòng có `product.misa_code` để khớp với voucher thật.
    */
   async findAllVat(query: InvoiceQueryDto, currentUser?: any) {
-    const { page = 1, limit = 15, pageSize, currentItem } = query;
+    const {
+      page = 1,
+      limit = 15,
+      pageSize,
+      currentItem,
+      orderBy: rawOrderBy,
+      orderDirection,
+    } = query;
 
     const effectiveLimit = pageSize || limit;
     const effectiveSkip =
@@ -1306,12 +1245,26 @@ export class InvoicesService {
 
     const where = await this.buildInvoiceListWhere(query, currentUser);
 
+    // Các field sort của trang hóa đơn VAT; giá trị khác → mặc định createdAt.
+    const VAT_SORT_FIELDS = [
+      'purchaseDate',
+      'createdAt',
+      'updatedAt',
+      'grandTotal',
+    ];
+    const sortField =
+      rawOrderBy && VAT_SORT_FIELDS.includes(rawOrderBy)
+        ? rawOrderBy
+        : 'createdAt';
+    const sortDir = orderDirection === 'asc' ? 'asc' : 'desc';
+
     const [data, total] = await this.prisma.$transaction([
       this.prisma.invoice.findMany({
         where,
         skip: effectiveSkip,
         take: effectiveLimit,
-        orderBy: { createdAt: 'desc' },
+        // Thêm id để các hóa đơn trùng giá trị sort không bị lặp/sót khi sang trang.
+        orderBy: [{ [sortField]: sortDir }, { id: sortDir }],
         include: {
           customer: {
             select: {
@@ -6791,7 +6744,10 @@ export class InvoicesService {
     });
   }
 
-  private async buildInvoiceExportWhere(query: InvoiceQueryDto): Promise<any> {
+  private async buildInvoiceExportWhere(
+    query: InvoiceQueryDto,
+    currentUser: any,
+  ): Promise<any> {
     const {
       search,
       customerIds,
@@ -6818,6 +6774,10 @@ export class InvoicesService {
     } = query;
 
     const where: any = {};
+
+    if (currentUser && !currentUser.canViewOtherStaffData) {
+      where.createdBy = currentUser.id;
+    }
 
     if (search) {
       const matchedIds = await searchCustomerIds(this.prisma, search);
@@ -6952,7 +6912,7 @@ export class InvoicesService {
         where.misaSyncedAt.lte = new Date(query.toMisaSyncedDate);
     }
 
-    if (query.createdByIds?.length) {
+    if (query.createdByIds?.length && !where.createdBy) {
       where.createdBy = { in: query.createdByIds };
     }
 
@@ -7019,9 +6979,9 @@ export class InvoicesService {
     return [
       { key: 'branchName', header: 'Chi nhánh', width: 18 },
       { key: 'invoiceCode', header: 'Mã hóa đơn', width: 16 },
-      { key: 'purchaseDate', header: 'Thời gian', width: 18 },
+      { key: 'purchaseDate', header: 'Thời gian mua hàng', width: 18 },
       { key: 'createdAt', header: 'Thời gian tạo', width: 18 },
-      { key: 'updatedAt', header: 'Ngày cập nhật', width: 18 },
+      { key: 'updatedAt', header: 'Thời gian cập nhật', width: 18 },
       { key: 'orderCode', header: 'Mã đặt hàng', width: 16 },
       { key: 'customerCode', header: 'Mã khách hàng', width: 14 },
       { key: 'customerName', header: 'Tên khách hàng', width: 22 },
@@ -7068,8 +7028,12 @@ export class InvoicesService {
   }
 
   // ─── EXPORT 1: Tổng quan (1 dòng/hóa đơn) ──────────────────────────────────
-  async exportOverview(query: InvoiceQueryDto, res: Response): Promise<void> {
-    const where = await this.buildInvoiceExportWhere(query);
+  async exportOverview(
+    query: InvoiceQueryDto,
+    res: Response,
+    currentUser: any,
+  ): Promise<void> {
+    const where = await this.buildInvoiceExportWhere(query, currentUser);
     const BATCH_SIZE = 500;
 
     const workbook = new ExcelJS.stream.xlsx.WorkbookWriter({
@@ -7082,7 +7046,7 @@ export class InvoicesService {
       { header: 'STT', key: 'stt', width: 6 },
       { header: 'Chi nhánh', key: 'branchName', width: 18 },
       { header: 'Mã hóa đơn', key: 'invoiceCode', width: 16 },
-      { header: 'Thời gian', key: 'purchaseDate', width: 18 },
+      { header: 'Thời gian mua hàng', key: 'purchaseDate', width: 18 },
       { header: 'Thời gian tạo', key: 'createdAt', width: 18 },
       { header: 'Mã đặt hàng', key: 'orderCode', width: 16 },
       { header: 'Mã khách hàng', key: 'customerCode', width: 14 },
@@ -7123,7 +7087,8 @@ export class InvoicesService {
         where,
         skip: cursor,
         take: BATCH_SIZE,
-        orderBy: { purchaseDate: 'desc' },
+        // id: trùng ngày vẫn có thứ tự cố định, file không lặp/sót dòng giữa các lô.
+        orderBy: [{ purchaseDate: 'desc' }, { id: 'desc' }],
         select: {
           id: true,
           code: true,
@@ -7216,8 +7181,9 @@ export class InvoicesService {
     query: InvoiceQueryDto,
     selectedColumns: string[],
     res: Response,
+    currentUser: any,
   ): Promise<void> {
-    const where = await this.buildInvoiceExportWhere(query);
+    const where = await this.buildInvoiceExportWhere(query, currentUser);
     const BATCH_SIZE = 500;
     const catalog = this.getDetailColumns();
 
@@ -7259,7 +7225,8 @@ export class InvoicesService {
         where,
         skip: cursor,
         take: BATCH_SIZE,
-        orderBy: { purchaseDate: 'desc' },
+        // id: trùng ngày vẫn có thứ tự cố định, file không lặp/sót dòng giữa các lô.
+        orderBy: [{ purchaseDate: 'desc' }, { id: 'desc' }],
         select: {
           id: true,
           code: true,
@@ -7462,7 +7429,7 @@ export class InvoicesService {
       { key: 'invoiceCode', header: 'Mã hóa đơn', width: 16 },
       { key: 'purchaseDate', header: 'Thời gian', width: 18 },
       { key: 'createdAt', header: 'Thời gian tạo', width: 18 },
-      { key: 'updatedAt', header: 'Ngày cập nhật', width: 18 },
+      { key: 'updatedAt', header: 'Thời gian cập nhật', width: 18 },
       { key: 'orderCode', header: 'Mã đặt hàng', width: 16 },
       { key: 'customerCode', header: 'Mã khách hàng', width: 14 },
       { key: 'customerName', header: 'Tên khách hàng', width: 22 },
@@ -7519,8 +7486,9 @@ export class InvoicesService {
   async exportVatOverview(
     query: InvoiceQueryDto,
     res: Response,
+    currentUser: any,
   ): Promise<void> {
-    const where = await this.buildInvoiceExportWhere(query);
+    const where = await this.buildInvoiceExportWhere(query, currentUser);
     const BATCH_SIZE = 500;
 
     const workbook = new ExcelJS.stream.xlsx.WorkbookWriter({
@@ -7566,7 +7534,8 @@ export class InvoicesService {
         where,
         skip: cursor,
         take: BATCH_SIZE,
-        orderBy: { purchaseDate: 'desc' },
+        // id: trùng ngày vẫn có thứ tự cố định, file không lặp/sót dòng giữa các lô.
+        orderBy: [{ purchaseDate: 'desc' }, { id: 'desc' }],
         select: {
           id: true,
           code: true,
@@ -7656,8 +7625,9 @@ export class InvoicesService {
     query: InvoiceQueryDto,
     selectedColumns: string[],
     res: Response,
+    currentUser: any,
   ): Promise<void> {
-    const where = await this.buildInvoiceExportWhere(query);
+    const where = await this.buildInvoiceExportWhere(query, currentUser);
     const BATCH_SIZE = 500;
     const catalog = this.getVatDetailColumns();
 
@@ -7699,7 +7669,8 @@ export class InvoicesService {
         where,
         skip: cursor,
         take: BATCH_SIZE,
-        orderBy: { purchaseDate: 'desc' },
+        // id: trùng ngày vẫn có thứ tự cố định, file không lặp/sót dòng giữa các lô.
+        orderBy: [{ purchaseDate: 'desc' }, { id: 'desc' }],
         select: {
           id: true,
           code: true,

@@ -10,6 +10,7 @@ import { Response } from 'express';
 import * as ExcelJS from 'exceljs';
 import * as https from 'https';
 import { PrismaService } from '../prisma/prisma.service';
+import { searchCustomersAndSavedNames } from '../common/customer-search.util';
 import { ConfigService } from '@nestjs/config';
 import { NotificationsService } from '../notifications/notifications.service';
 import { AuditLogsService } from '../audit-logs/audit-logs.service';
@@ -113,10 +114,10 @@ export class ProductQualityService {
   /**
    * Dựng mệnh đề WHERE theo bộ lọc và phạm vi chi nhánh
    */
- private buildWhere(
+ private async buildWhere(
    query: ProductQualityQueryDto,
    user: any,
- ): Prisma.ProductQualityTicketWhereInput {
+ ): Promise<Prisma.ProductQualityTicketWhereInput> {
    const where: Prisma.ProductQualityTicketWhereInput = {};
    const andConditions: Prisma.ProductQualityTicketWhereInput[] = [];
 
@@ -149,11 +150,17 @@ export class ProductQualityService {
    // Tìm kiếm text
    if (query.search) {
      const s = query.search.trim();
+     const { customerIds, names } = await searchCustomersAndSavedNames(
+       this.prisma,
+       s,
+       { table: 'product_quality_tickets', column: 'customer_name' },
+     );
      andConditions.push({
        OR: [
          { code: { contains: s, mode: 'insensitive' } },
          { legacyCode: { contains: s, mode: 'insensitive' } },
-         { customerName: { contains: s, mode: 'insensitive' } },
+         { customerId: { in: customerIds } },
+         { customerName: { in: names } },
          { customerCode: { contains: s, mode: 'insensitive' } },
          { productName: { contains: s, mode: 'insensitive' } },
          { productCode: { contains: s, mode: 'insensitive' } },
@@ -247,7 +254,7 @@ export class ProductQualityService {
     const limit = Math.min(200, Math.max(1, query.limit || 20));
     const skip = (page - 1) * limit;
 
-    const where = this.buildWhere(query, user);
+    const where = await this.buildWhere(query, user);
 
     const orderByField = query.orderBy || 'createdAt';
     const orderDirection = query.orderDirection || 'desc';
@@ -273,7 +280,7 @@ export class ProductQualityService {
   }
 
   async getSummary(query: ProductQualityQueryDto, user: any) {
-    const baseWhere = this.buildWhere({ ...query, status: undefined, statuses: undefined, tab: undefined, isOverdue: undefined }, user);
+    const baseWhere = await this.buildWhere({ ...query, status: undefined, statuses: undefined, tab: undefined, isOverdue: undefined }, user);
 
     const now = new Date();
 
@@ -1186,7 +1193,7 @@ export class ProductQualityService {
   // ─────────────────────────────────────────────────────────────
 
   async exportTickets(query: ProductQualityQueryDto, user: any, res: Response): Promise<void> {
-    const where = this.buildWhere(query, user);
+    const where = await this.buildWhere(query, user);
     const workbook = new ExcelJS.stream.xlsx.WorkbookWriter({
       stream: res,
       useStyles: true,
@@ -1266,7 +1273,7 @@ export class ProductQualityService {
   }
 
   async exportTicketsDetail(query: ProductQualityQueryDto, user: any, res: Response): Promise<void> {
-    const where = this.buildWhere(query, user);
+    const where = await this.buildWhere(query, user);
     const workbook = new ExcelJS.stream.xlsx.WorkbookWriter({
       stream: res,
       useStyles: true,

@@ -9,6 +9,7 @@ import {
 import { NewProductPriceTicket, Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { AuditLogsService } from '../audit-logs/audit-logs.service';
+import { searchCustomerIds } from '../common/customer-search.util';
 import { loadUnitNameMap, resolveUnitFromMap } from '../common/unit.util';
 import {
   CODE_PREFIX,
@@ -303,14 +304,7 @@ export class NewProductPriceService {
     return this.prisma.customer.findMany({
       where: {
         isActive: true,
-        ...(q
-          ? {
-              OR: [
-                { name: { contains: q, mode: 'insensitive' } },
-                { code: { contains: q, mode: 'insensitive' } },
-              ],
-            }
-          : {}),
+        ...(q ? { id: { in: await searchCustomerIds(this.prisma, q) } } : {}),
       },
       select: { id: true, code: true, name: true },
       orderBy: { name: 'asc' },

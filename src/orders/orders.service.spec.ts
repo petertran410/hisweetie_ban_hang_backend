@@ -120,6 +120,94 @@ describe('OrdersService findAll', () => {
   });
 });
 
+describe('OrdersService bộ lọc danh sách', () => {
+  type ListWhere = Prisma.OrderWhereInput;
+  const buildWhere = (query: Record<string, unknown>): Promise<ListWhere> => {
+    const service = Object.create(OrdersService.prototype) as {
+      buildOrderListWhere: (q: unknown) => Promise<ListWhere>;
+    };
+    return service.buildOrderListWhere(query);
+  };
+  const like = (value: string) => ({ contains: value, mode: 'insensitive' });
+
+  // Đơn hủy bị đưa debtAmount về 0: chưa thu đồng nào thì vẫn là "chưa thanh toán".
+  const matches = (
+    where: ListWhere,
+    order: Record<'paidAmount' | 'grandTotal' | 'debtAmount', number>,
+  ): boolean => {
+    const check = (cond: Record<string, unknown>): boolean =>
+      Object.entries(cond).every(([key, rule]) => {
+        if (key === 'OR') {
+          return (rule as Record<string, unknown>[]).some(check);
+        }
+        const value = order[key as keyof typeof order];
+        const { gt, lte } = rule as { gt?: number; lte?: number };
+        return (
+          (gt === undefined || value > gt) &&
+          (lte === undefined || value <= lte)
+        );
+      });
+    return (where.AND as Record<string, unknown>[]).every(check);
+  };
+
+  it.each([
+    ['chưa thu', { paidAmount: 0, grandTotal: 100, debtAmount: 100 }, 'unpaid'],
+    [
+      'thu một phần',
+      { paidAmount: 40, grandTotal: 100, debtAmount: 60 },
+      'partial',
+    ],
+    ['thu đủ', { paidAmount: 100, grandTotal: 100, debtAmount: 0 }, 'paid'],
+    ['thu dư', { paidAmount: 120, grandTotal: 100, debtAmount: -20 }, 'paid'],
+    ['đơn 0 đồng', { paidAmount: 0, grandTotal: 0, debtAmount: 0 }, 'paid'],
+    [
+      'hủy, chưa thu',
+      { paidAmount: 0, grandTotal: 100, debtAmount: 0 },
+      'unpaid',
+    ],
+  ])('trạng thái thanh toán: %s', async (_name, order, expected) => {
+    const matched: string[] = [];
+    for (const paymentStatus of ['unpaid', 'partial', 'paid']) {
+      if (matches(await buildWhere({ paymentStatus }), order)) {
+        matched.push(paymentStatus);
+      }
+    }
+    expect(matched).toEqual([expected]);
+  });
+
+  it('tìm kiếm nâng cao + nhóm khách hàng', async () => {
+    await expect(
+      buildWhere({
+        orderCodeSearch: 'DH1',
+        productSearch: 'trà',
+        productNoteSearch: 'ít đá',
+        invoiceCodeSearch: 'HD1',
+        deliveryCodeSearch: 'VD1',
+        descriptionSearch: 'giao',
+        customerGroupIds: [3, 7],
+      }),
+    ).resolves.toEqual({
+      code: like('DH1'),
+      description: like('giao'),
+      items: {
+        some: {
+          OR: [{ productCode: like('trà') }, { productName: like('trà') }],
+          note: like('ít đá'),
+        },
+      },
+      invoices: {
+        some: {
+          code: like('HD1'),
+          delivery: { deliveryCode: like('VD1') },
+        },
+      },
+      customer: {
+        customerGroupDetails: { some: { customerGroupId: { in: [3, 7] } } },
+      },
+    });
+  });
+});
+
 describe('OrdersService bộ lọc Cảnh báo đơn hàng', () => {
   const make = () => {
     const prisma = {

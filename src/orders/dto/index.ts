@@ -421,6 +421,32 @@ export class OrderQueryDto {
   @IsString()
   search?: string;
 
+  // ── Tìm kiếm nâng cao ──
+  @IsOptional()
+  @IsString()
+  orderCodeSearch?: string;
+
+  @IsOptional()
+  @IsString()
+  productSearch?: string;
+
+  // Mã vận đơn / mã hóa đơn của hóa đơn xử lý từ đơn (đơn không có mã vận đơn riêng)
+  @IsOptional()
+  @IsString()
+  deliveryCodeSearch?: string;
+
+  @IsOptional()
+  @IsString()
+  invoiceCodeSearch?: string;
+
+  @IsOptional()
+  @IsString()
+  descriptionSearch?: string;
+
+  @IsOptional()
+  @IsString()
+  productNoteSearch?: string;
+
   @IsOptional()
   @IsString()
   status?: string;
@@ -438,6 +464,20 @@ export class OrderQueryDto {
   @Type(() => Number)
   @IsInt()
   customerId?: number;
+
+  @IsOptional()
+  @Transform(({ value }) =>
+    Array.isArray(value)
+      ? value.map(Number)
+      : typeof value === 'string'
+        ? value.split(',').map(Number).filter(Boolean)
+        : value !== undefined
+          ? [Number(value)]
+          : undefined,
+  )
+  @IsArray()
+  @IsInt({ each: true })
+  customerGroupIds?: number[];
 
   @IsOptional()
   @Type(() => Number)
@@ -506,6 +546,11 @@ export class OrderQueryDto {
   @Type(() => Number)
   @IsInt()
   saleChannelId?: number;
+
+  // Theo tiền đã thu so với khách cần trả (không dùng cột Order.paymentStatus)
+  @IsOptional()
+  @IsIn(['unpaid', 'partial', 'paid'])
+  paymentStatus?: 'unpaid' | 'partial' | 'paid';
 
   @IsOptional()
   @IsString()

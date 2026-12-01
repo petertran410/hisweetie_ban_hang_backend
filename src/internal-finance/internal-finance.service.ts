@@ -12,6 +12,7 @@ import { Prisma } from '@prisma/client';
 import * as ExcelJS from 'exceljs';
 import { Response } from 'express';
 import { PrismaService } from '../prisma/prisma.service';
+import { searchCustomerIds } from '../common/customer-search.util';
 import { CashFlowsService } from '../cashflows/cashflows.service';
 import { ApprovalLifecycleService } from '../approval-lifecycle/approval-lifecycle.service';
 import {
@@ -285,7 +286,7 @@ export class InternalFinanceService {
   async findAll(query: InternalFinanceQueryDto) {
     const limit = Math.min(query.limit || 50, 100);
     const page = query.page || 1;
-    const where = this.buildEntryWhere(query);
+    const where = await this.buildEntryWhere(query);
     const direction = query.orderDirection === 'asc' ? 'asc' : 'desc';
     // Sắp xếp theo cột (Thời gian / Số tiền); cùng giá trị thì phiếu mới trước.
     const orderBy: Prisma.InternalFinanceEntryOrderByWithRelationInput[] =
@@ -342,7 +343,7 @@ export class InternalFinanceService {
   }
 
   async getSummary(query: InternalFinanceQueryDto) {
-    const where: any = this.buildEntryWhere(query);
+    const where: any = await this.buildEntryWhere(query);
     // Phiếu đã hủy / bị từ chối không tính vào tổng.
     const conditions = [
       ...(Array.isArray(where.AND) ? where.AND : []),
@@ -554,12 +555,12 @@ export class InternalFinanceService {
     }
     if (query.search?.trim()) {
       const search = query.search.trim();
+      const customerIds = await searchCustomerIds(this.prisma, search);
       conditions.push({
         OR: [
           { code: { contains: search, mode: 'insensitive' } },
           { description: { contains: search, mode: 'insensitive' } },
-          { customer: { name: { contains: search, mode: 'insensitive' } } },
-          { customer: { code: { contains: search, mode: 'insensitive' } } },
+          { customerId: { in: customerIds } },
           { packingSlip: { code: { contains: search, mode: 'insensitive' } } },
           {
             invoiceLinks: {
@@ -2977,7 +2978,7 @@ export class InternalFinanceService {
     });
   }
 
-  private buildEntryWhere(query: InternalFinanceQueryDto): any {
+  private async buildEntryWhere(query: InternalFinanceQueryDto): Promise<any> {
     const conditions: any[] = [];
 
     if (query.branchIds?.length) {
@@ -3066,10 +3067,12 @@ export class InternalFinanceService {
     }
     if (query.search?.trim()) {
       const search = query.search.trim();
+      const customerIds = await searchCustomerIds(this.prisma, search);
       conditions.push({
         OR: [
           { code: { contains: search, mode: 'insensitive' } },
           { description: { contains: search, mode: 'insensitive' } },
+          { customerId: { in: customerIds } },
         ],
       });
     }
