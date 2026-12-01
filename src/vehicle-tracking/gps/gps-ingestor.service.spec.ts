@@ -278,6 +278,45 @@ describe('GpsIngestorService.runOnce', () => {
     expect(t.rt.lastError).toContain('phút nữa');
   });
 
+  it('làm mới định kỳ: token lấy trước mốc 06:00 → đăng nhập lại dù token còn sống, poll bằng token mới', async () => {
+    const t = setup();
+    t.login.configured = true;
+    t.login.login.mockResolvedValue('new-token');
+    // 19:00 giờ VN hôm trước; NOW = 12:00 giờ VN → mốc gần nhất 06:00 hôm nay
+    t.rt.tokenAt = new Date('2026-11-28T12:00:00Z');
+    t.source.fetchPositions.mockResolvedValue([]);
+    expect(await t.svc.runOnce(cfg, NOW)).toBe('ok');
+    expect(t.login.login).toHaveBeenCalledTimes(1);
+    expect(t.runtime.saveToken).toHaveBeenCalledWith('new-token', 'login');
+    expect(t.source.fetchPositions.mock.calls[0][0]).toBe('new-token');
+  });
+
+  it('làm mới định kỳ lỗi → poll tiếp bằng token cũ, giữ lỗi trong last_error, không thử lại trong cùng mốc', async () => {
+    const t = setup();
+    t.login.configured = true;
+    t.login.login.mockRejectedValue(
+      new Error('VN Track từ chối đăng nhập (mã 20001)'),
+    );
+    t.rt.tokenAt = new Date('2026-11-28T12:00:00Z');
+    t.source.fetchPositions.mockResolvedValue([]);
+    expect(await t.svc.runOnce(cfg, NOW)).toBe('ok');
+    expect(t.source.fetchPositions.mock.calls[0][0]).toBe('tok');
+    expect(t.rt.lastError).toContain('Đăng nhập VN Track lỗi');
+    // 15 phút sau (qua cooldown 10') vẫn cùng mốc 06:00 → không đăng nhập lại
+    expect(
+      await t.svc.runOnce(cfg, new Date(NOW.getTime() + 15 * 60_000)),
+    ).toBe('ok');
+    expect(t.login.login).toHaveBeenCalledTimes(1);
+  });
+
+  it('chưa cấu hình đăng nhập → không làm mới định kỳ', async () => {
+    const t = setup();
+    t.rt.tokenAt = new Date('2026-11-28T12:00:00Z');
+    t.source.fetchPositions.mockResolvedValue([]);
+    expect(await t.svc.runOnce(cfg, NOW)).toBe('ok');
+    expect(t.login.login).not.toHaveBeenCalled();
+  });
+
   it('cây cũ hơn 1 giờ → làm mới cả danh sách thiết bị từng nhánh; nhánh tải lỗi giữ danh sách cũ', async () => {
     const t = setup();
     t.rt.customerTreeAt = new Date(NOW.getTime() - 2 * 3_600_000);

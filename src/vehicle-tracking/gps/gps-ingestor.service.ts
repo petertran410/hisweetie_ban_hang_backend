@@ -17,6 +17,7 @@ import {
   customersToPoll,
   gpsConfig,
   loginDecision,
+  refreshDue,
   mergeByImei,
   pollBackoffMs,
   readStoredTree,
@@ -80,6 +81,8 @@ export class GpsIngestorService {
   private deadTokenAt: number | null = null;
   /** Lỗi làm mới cây tài khoản gần nhất (hiện trong last_error) + lúc được thử lại */
   private treeWarning: string | null = null;
+  /** Lỗi đăng nhập VN Track gần nhất (giữ trong last_error khi vẫn poll được bằng token cũ) */
+  private loginWarning: string | null = null;
   private treeRetryAt = 0;
 
   constructor(
@@ -131,6 +134,9 @@ export class GpsIngestorService {
     if (!token || this.deadTokenAt === tokenKey) {
       token = await this.tryLogin(rt, cfg, now);
       if (!token) return 'no_token';
+    } else if (this.login.configured && refreshDue(rt, now)) {
+      // Làm mới định kỳ (06:00 / 20:00 giờ VN) dù token còn sống; lỗi thì dùng tiếp token cũ
+      token = (await this.tryLogin(rt, cfg, now)) ?? token;
     }
 
     try {
@@ -313,6 +319,7 @@ export class GpsIngestorService {
 
     await this.emit([...new Set(vehicles.map((v) => v.branchId))], now);
     const warnings = [
+      this.loginWarning,
       this.treeWarning,
       errors.length
         ? `Lỗi ${errors.length} nhánh VN Track: ${errors[0].message}`
@@ -419,14 +426,13 @@ export class GpsIngestorService {
       const token = await this.login.login();
       await this.runtime.saveToken(token, 'login');
       this.deadTokenAt = null;
+      this.loginWarning = null;
       this.logger.log('Đã đăng nhập lại VN Track');
       return token;
     } catch (error) {
-      await this.setError(
-        rt,
-        `Đăng nhập VN Track lỗi: ${(error as Error)?.message ?? error}`,
-        now,
-      );
+      this.loginWarning = `Đăng nhập VN Track lỗi: ${(error as Error)?.message ?? error}`;
+      this.logger.warn(this.loginWarning);
+      await this.setError(rt, this.loginWarning, now);
       return null;
     }
   }
