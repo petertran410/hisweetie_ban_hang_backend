@@ -142,6 +142,9 @@ export class PcConfigDto {
 
   /** Nhắc việc hằng ngày (17:00). */
   @IsOptional() @IsBoolean() remindersEnabled?: boolean;
+
+  /** Người nhận tin "giá vốn đã thay đổi" sau khi áp dụng; [] = không gửi. */
+  @IsOptional() @IsArray() costNotifyUserIds?: number[];
 }
 
 export class PcCurrentValuesDto {

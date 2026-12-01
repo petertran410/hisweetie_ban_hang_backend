@@ -65,6 +65,35 @@ export function summarizeItems(items: ItemLike[]): TicketSummary {
   return out;
 }
 
+/** Một ô đã ghi lên POS khi áp dụng phiếu (giá trước / sau lúc ghi). */
+export interface AppliedChange {
+  kind: 'COST' | 'PRICE';
+  /** branchId (COST) hoặc priceBookId (PRICE, 0 = Bảng giá chung). */
+  targetId: number;
+  targetName: string;
+  before: number | null;
+  after: number;
+}
+
+export interface AppliedRow {
+  productId: number;
+  code: string;
+  name: string;
+  changes: AppliedChange[];
+}
+
+/** Chỉ giữ ô giá vốn thật sự đổi (bỏ giá bán và ô có giá mới bằng giá đang dùng). */
+export function costChangeRows(rows: AppliedRow[]): AppliedRow[] {
+  return rows
+    .map((r) => ({
+      ...r,
+      changes: r.changes.filter(
+        (c) => c.kind === 'COST' && c.before !== c.after,
+      ),
+    }))
+    .filter((r) => r.changes.length > 0);
+}
+
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 /** Số ngày tròn từ `from` tới `now` (≥ 0) — số ngày phiếu đã chờ ở bước hiện tại. */

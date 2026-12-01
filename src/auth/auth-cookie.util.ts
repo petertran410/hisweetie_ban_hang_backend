@@ -78,6 +78,17 @@ export function ensureDeviceId(req: Request, res: Response): string {
 }
 
 /**
+ * Rate-limit `/auth/refresh` đếm theo TRÌNH DUYỆT (cookie `hs_did`) thay vì IP:
+ * cả văn phòng chung 1 IP, 1 máy gọi dồn dập không được khóa refresh của mọi
+ * người. Không dùng refresh token vì nó đổi sau mỗi lần xoay (mỗi lần 1 bucket).
+ * `hs_did` do client giữ nên có thể bị đổi → bắt buộc kèm `@IpCeiling`.
+ */
+export function refreshThrottleTracker(req: Record<string, any>): string {
+  const deviceId = readDeviceId(req as Request);
+  return deviceId ? `device:${deviceId}` : `ip:${req.ip as string}`;
+}
+
+/**
  * Mã ngẫu nhiên gắn lượt đăng nhập Lark với ĐÚNG trình duyệt đã bấm "Đăng nhập
  * Lark" (chống login CSRF: kẻ xấu gửi link callback của chính họ cho nạn nhân).
  * Lax vì Lark chuyển hướng về callback từ domain khác.

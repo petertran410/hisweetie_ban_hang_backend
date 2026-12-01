@@ -851,7 +851,12 @@ export class PriceChangeService {
 
   async getConfigView() {
     const cfg = await this.pcConfig.get();
-    const ids = [...new Set(PC_GROUPS.flatMap((g) => cfg.approvers[g]))];
+    const ids = [
+      ...new Set([
+        ...PC_GROUPS.flatMap((g) => cfg.approvers[g]),
+        ...cfg.costNotifyUserIds,
+      ]),
+    ];
     const users = ids.length
       ? await this.prisma.user.findMany({
           where: { id: { in: ids } },
