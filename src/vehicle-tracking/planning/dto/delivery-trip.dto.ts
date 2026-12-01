@@ -56,3 +56,11 @@ export class SkipStopDto {
   @IsBoolean()
   skipped: boolean;
 }
+
+/** POST /delivery-trips/stops/:stopId/carrier — chuyển điểm sang giao chành */
+export class StopCarrierDto {
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  carrierId: number;
+}

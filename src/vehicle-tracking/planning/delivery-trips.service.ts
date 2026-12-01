@@ -10,6 +10,13 @@ import type {
 } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { AuditLogsService } from '../../audit-logs/audit-logs.service';
+import { branchRegion } from '../../carriers/carriers.service';
+import { CARRIER_BRIEF_SELECT } from '../../carriers/delivery-choice';
+import { outsideRegionCore } from './area';
+import {
+  CARRIER_RADIUS_M,
+  DEFAULT_DWELL_MIN,
+} from '../vehicle-tracking.constants';
 import { normalizeAddressKey } from './stop-builder';
 import { TripPlannerService } from './trip-planner.service';
 
@@ -330,6 +337,7 @@ export class DeliveryTripsService {
       }
       return [...seen.values()];
     };
+    const outside = await this.outsideStops(trip, stopCustomers);
     return {
       ...this.listItem(
         trip,
@@ -358,6 +366,11 @@ export class DeliveryTripsService {
         carrierId: s.carrierId,
         customers: stopCustomers(s),
         carrier: s.carrierId ? (carrierRef.get(s.carrierId) ?? null) : null,
+        ...(outside.get(s.id) ?? {
+          outOfArea: false,
+          province: null,
+          customerCarriers: [],
+        }),
         invoices: s.invoiceIds.map((i) => ({
           id: i,
           code: invoiceCode.get(i) ?? `#${i}`,
@@ -390,6 +403,275 @@ export class DeliveryTripsService {
         detail: (e.detail as Record<string, unknown> | null) ?? null,
       })),
     };
+  }
+
+  /**
+   * Điểm cần gắn chành: điểm giao tận nơi ngoài khu vực của kho (TP.HCM cũ / Hà Nội cũ) hoặc điểm cờ
+   * no_carrier → tỉnh (gợi ý tìm chành) + chành cùng chi nhánh khách đã gắn (gợi ý chọn nhanh).
+   */
+  private async outsideStops(
+    trip: DeliveryTrip & { stops: DeliveryTripStop[] },
+    stopCustomers: (s: DeliveryTripStop) => { id: number }[],
+  ) {
+    const out = new Map<
+      number,
+      {
+        outOfArea: boolean;
+        province: string | null;
+        customerCarriers: {
+          id: number;
+          code: string;
+          name: string;
+          destinationArea: string;
+          yard: string | null;
+          pickupAddress: string | null;
+          customerId: number;
+          isDefault: boolean;
+        }[];
+      }
+    >();
+    const candidates = trip.stops.filter(
+      (s) => s.kind === 'customer' || s.flag === 'no_carrier',
+    );
+    if (!candidates.length) return out;
+    const [branch, addresses] = await Promise.all([
+      this.prisma.branch.findUnique({
+        where: { id: trip.branchId },
+        select: { code: true, name: true },
+      }),
+      this.prisma.customerAddress.findMany({
+        where: {
+          id: {
+            in: candidates
+              .map((s) => s.customerAddressId)
+              .filter((x): x is number => x != null),
+          },
+        },
+        select: { id: true, cityName: true },
+      }),
+    ]);
+    const region = branch ? branchRegion(branch) : null;
+    const cityOf = new Map(addresses.map((a) => [a.id, a.cityName]));
+    const needing = candidates
+      .map((s) => {
+        const province = s.customerAddressId
+          ? (cityOf.get(s.customerAddressId) ?? null)
+          : null;
+        const outOfArea =
+          s.kind === 'customer' &&
+          !s.flag &&
+          outsideRegionCore(region, {
+            cityName: province,
+            lat: s.lat,
+            lng: s.lng,
+          });
+        return { s, province, outOfArea };
+      })
+      .filter((x) => x.outOfArea || x.s.flag === 'no_carrier');
+    if (!needing.length) return out;
+    const customerIds = [
+      ...new Set(needing.flatMap((x) => stopCustomers(x.s).map((c) => c.id))),
+    ];
+    const links = await this.prisma.customerCarrier.findMany({
+      where: {
+        customerId: { in: customerIds },
+        carrier: { branchId: trip.branchId },
+      },
+      select: {
+        customerId: true,
+        isDefault: true,
+        carrier: { select: CARRIER_BRIEF_SELECT },
+      },
+      orderBy: [{ isDefault: 'desc' }, { id: 'asc' }],
+    });
+    for (const { s, province, outOfArea } of needing) {
+      const ids = new Set(stopCustomers(s).map((c) => c.id));
+      const seen = new Set<number>();
+      out.set(s.id, {
+        outOfArea,
+        province,
+        customerCarriers: links
+          .filter((l) => ids.has(l.customerId) && !seen.has(l.carrier.id))
+          .map((l) => {
+            seen.add(l.carrier.id);
+            return {
+              id: l.carrier.id,
+              code: l.carrier.code,
+              name: l.carrier.name,
+              destinationArea: l.carrier.destinationArea,
+              yard: l.carrier.yard,
+              pickupAddress: l.carrier.pickupAddress,
+              customerId: l.customerId,
+              isDefault: l.isDefault,
+            };
+          }),
+      });
+    }
+    return out;
+  }
+
+  /**
+   * Gắn chành cho điểm: gắn chành cho khách của điểm (chưa có chành nào → mặc định), chuyển hoá đơn / ký gửi
+   * của điểm sang giao chành đó, rồi
+   *  - chuyến chưa xuất kho: lập lại kế hoạch (dựng lại điểm dừng, tối ưu thứ tự, tuyến);
+   *  - chuyến đang chạy (điểm chưa tới): đổi riêng điểm đó thành điểm chành (gộp vào điểm cùng chành chưa tới
+   *    nếu có), giữ các điểm khác, tính lại tuyến + ETA theo thứ tự hiện có.
+   */
+  async assignStopCarrier(stopId: number, carrierId: number, actor: Actor) {
+    const stop = await this.getStop(stopId);
+    const trip = await this.getTrip(stop.tripId);
+    this.assertEditable(trip);
+    if (trip.status === 'running' && stop.status !== 'pending')
+      throw new BadRequestException(
+        'Chuyến đang chạy: chỉ đổi sang chành được điểm chưa tới',
+      );
+    if (!isRouteStop(stop) && stop.flag !== 'no_carrier')
+      throw new BadRequestException('Chỉ gắn chành được cho điểm giao');
+    if (!stop.invoiceIds.length && !stop.consignmentIds.length)
+      throw new BadRequestException('Điểm này không có hoá đơn / ký gửi');
+    const carrier = await this.prisma.carrier.findUnique({
+      where: { id: carrierId },
+      select: {
+        id: true,
+        code: true,
+        name: true,
+        branchId: true,
+        pickupAddress: true,
+        latitude: true,
+        longitude: true,
+      },
+    });
+    if (!carrier) throw new BadRequestException('Chành xe không tồn tại');
+    if (carrier.branchId !== trip.branchId)
+      throw new BadRequestException('Chành xe phải cùng chi nhánh với chuyến');
+
+    const [invoices, consignments] = await Promise.all([
+      this.prisma.invoice.findMany({
+        where: { id: { in: stop.invoiceIds } },
+        select: { id: true, code: true, customerId: true },
+      }),
+      this.prisma.consignment.findMany({
+        where: { id: { in: stop.consignmentIds } },
+        select: { id: true, code: true, customerId: true },
+      }),
+    ]);
+    const customerIds = [
+      ...new Set(
+        [...invoices, ...consignments]
+          .map((d) => d.customerId)
+          .filter((x): x is number => x != null),
+      ),
+    ];
+    if (!customerIds.length)
+      throw new BadRequestException('Khách lẻ không giao chành được');
+
+    await this.prisma.$transaction(async (tx) => {
+      for (const customerId of customerIds) {
+        const links = await tx.customerCarrier.findMany({
+          where: { customerId },
+          select: { carrierId: true, isDefault: true },
+        });
+        if (links.some((l) => l.carrierId === carrier.id)) continue;
+        await tx.customerCarrier.create({
+          data: {
+            customerId,
+            carrierId: carrier.id,
+            isDefault: !links.some((l) => l.isDefault),
+          },
+        });
+      }
+      const choice = {
+        deliveryMode: 'carrier',
+        deliveryCarrierId: carrier.id,
+      };
+      // Chỉ chứng từ có khách (khách lẻ không giao chành)
+      await tx.invoice.updateMany({
+        where: { id: { in: stop.invoiceIds }, customerId: { not: null } },
+        data: choice,
+      });
+      await tx.consignment.updateMany({
+        where: { id: { in: stop.consignmentIds }, customerId: { not: null } },
+        data: choice,
+      });
+    });
+    if (trip.status === 'planned') await this.planner.replan(trip.id);
+    else {
+      await this.convertToCarrierStop(stop, carrier);
+      await this.planner.reroute(trip.id);
+    }
+    await this.audit(
+      'DELIVERY_TRIP_STOP_CARRIER',
+      trip,
+      actor,
+      `Điểm "${stop.name}" chuyển sang giao chành ${carrier.code} · ${carrier.name}`,
+      {
+        stopId,
+        carrierId: carrier.id,
+        customerIds,
+        invoices: invoices.map((i) => i.code),
+        consignments: consignments.map((c) => c.code),
+      },
+    );
+    return this.detail(trip.id);
+  }
+
+  /**
+   * Chuyến đang chạy: điểm khách → điểm chành (như stop-builder dựng điểm chành). Đã có điểm cùng chành chưa
+   * tới → gộp chứng từ vào điểm đó, xoá điểm cũ (1 lần dừng ở chành).
+   */
+  private async convertToCarrierStop(
+    stop: DeliveryTripStop,
+    carrier: {
+      id: number;
+      name: string;
+      pickupAddress: string | null;
+      latitude: number | null;
+      longitude: number | null;
+    },
+  ) {
+    const same = await this.prisma.deliveryTripStop.findFirst({
+      where: {
+        tripId: stop.tripId,
+        id: { not: stop.id },
+        kind: 'carrier',
+        carrierId: carrier.id,
+        status: 'pending',
+        flag: null,
+      },
+    });
+    if (same) {
+      await this.prisma.$transaction([
+        this.prisma.deliveryTripStop.update({
+          where: { id: same.id },
+          data: {
+            invoiceIds: [...new Set([...same.invoiceIds, ...stop.invoiceIds])],
+            consignmentIds: [
+              ...new Set([...same.consignmentIds, ...stop.consignmentIds]),
+            ],
+          },
+        }),
+        this.prisma.deliveryTripStop.delete({ where: { id: stop.id } }),
+      ]);
+      return;
+    }
+    const hasCoords = carrier.latitude != null && carrier.longitude != null;
+    await this.prisma.deliveryTripStop.update({
+      where: { id: stop.id },
+      data: {
+        kind: 'carrier',
+        carrierId: carrier.id,
+        customerId: null,
+        customerAddressId: null,
+        name: carrier.name,
+        address: carrier.pickupAddress,
+        lat: hasCoords ? carrier.latitude : null,
+        lng: hasCoords ? carrier.longitude : null,
+        radiusM: CARRIER_RADIUS_M,
+        dwellMin: DEFAULT_DWELL_MIN,
+        geocodeStatus: hasCoords ? 'ok' : 'missing',
+        flag: hasCoords ? null : 'no_coords',
+      },
+    });
   }
 
   async replan(id: number, actor: Actor) {

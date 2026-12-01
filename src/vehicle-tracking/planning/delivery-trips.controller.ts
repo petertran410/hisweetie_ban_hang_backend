@@ -20,6 +20,7 @@ import {
   MissingCarriersQueryDto,
   ReorderStopsDto,
   SkipStopDto,
+  StopCarrierDto,
   StopLocationDto,
 } from './dto/delivery-trip.dto';
 
@@ -106,5 +107,16 @@ export class DeliveryTripsController {
   ) {
     await this.access.assert(user, await this.trips.stopBranch(stopId), MANAGE);
     return this.trips.skipStop(stopId, dto.skipped, user);
+  }
+
+  @Post('stops/:stopId/carrier')
+  @RequirePermissions(MANAGE)
+  async assignStopCarrier(
+    @Param('stopId', ParseIntPipe) stopId: number,
+    @Body() dto: StopCarrierDto,
+    @CurrentUser() user: User,
+  ) {
+    await this.access.assert(user, await this.trips.stopBranch(stopId), MANAGE);
+    return this.trips.assignStopCarrier(stopId, dto.carrierId, user);
   }
 }
