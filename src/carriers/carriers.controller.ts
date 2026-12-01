@@ -10,43 +10,49 @@ import {
   Query,
   Req,
 } from '@nestjs/common';
-import { RequirePermissions } from '../auth/decorators/permissions.decorator';
+import {
+  RequireAnyPermission,
+  RequirePermissions,
+} from '../auth/decorators/permissions.decorator';
 import { CarriersService } from './carriers.service';
 import { CarrierDto, CarrierQueryDto } from './dto/carrier.dto';
 
 type AuthedRequest = { user?: { id?: number } };
 
-/** Chành xe (menu Khách hàng): dùng chung quyền khách hàng. */
+/**
+ * Chành xe (menu Khách hàng): quyền riêng `carriers:*`. Xem danh sách / chi tiết thì `customers:view` cũng được —
+ * ô chọn chành ở form khách, hoá đơn, đơn hàng, ký gửi, loading dùng chung API này.
+ */
 @Controller('carriers')
 export class CarriersController {
   constructor(private readonly carriers: CarriersService) {}
 
   @Get()
-  @RequirePermissions('customers:view')
+  @RequireAnyPermission('carriers:view', 'customers:view')
   findAll(@Query() q: CarrierQueryDto) {
     return this.carriers.findAll(q);
   }
 
   @Post('geocode-missing')
-  @RequirePermissions('customers:update')
+  @RequirePermissions('carriers:update')
   geocodeMissing() {
     return this.carriers.geocodeMissing();
   }
 
   @Get(':id')
-  @RequirePermissions('customers:view')
+  @RequireAnyPermission('carriers:view', 'customers:view')
   findOne(@Param('id', ParseIntPipe) id: number) {
     return this.carriers.findOne(id);
   }
 
   @Post()
-  @RequirePermissions('customers:create')
+  @RequirePermissions('carriers:create')
   create(@Body() dto: CarrierDto, @Req() req: AuthedRequest) {
     return this.carriers.create(dto, req.user?.id);
   }
 
   @Put(':id')
-  @RequirePermissions('customers:update')
+  @RequirePermissions('carriers:update')
   update(
     @Param('id', ParseIntPipe) id: number,
     @Body() dto: CarrierDto,
@@ -56,7 +62,7 @@ export class CarriersController {
   }
 
   @Delete(':id')
-  @RequirePermissions('customers:delete')
+  @RequirePermissions('carriers:delete')
   remove(@Param('id', ParseIntPipe) id: number) {
     return this.carriers.remove(id);
   }
