@@ -22,11 +22,13 @@ import {
   clearRefreshCookie,
   issueLarkNonce,
   readRefreshCookie,
+  refreshThrottleTracker,
   sessionContext,
   setRefreshCookie,
   takeLarkNonce,
 } from './auth-cookie.util';
 import { isCorsOriginAllowed } from '../common/cors-origin.util';
+import { IpCeiling } from '../common/guards/ip-ceiling.throttler';
 import { SessionService } from './session/session.service';
 import { AuthService } from './auth.service';
 import { LarkAuthService } from './lark-auth.service';
@@ -82,7 +84,10 @@ export class AuthController {
 
   /** Lấy access token mới bằng refresh token (cookie HttpOnly), xoay vòng token. */
   @Public()
-  @Throttle({ default: { limit: 60, ttl: 60000 } })
+  @IpCeiling(600)
+  @Throttle({
+    default: { limit: 60, ttl: 60000, getTracker: refreshThrottleTracker },
+  })
   @Post('refresh')
   @HttpCode(200)
   @ApiOperation({ summary: 'Refresh access token' })

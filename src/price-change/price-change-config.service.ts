@@ -10,14 +10,17 @@ export interface PcConfig {
   larkChatId: string | null;
   /** Nhắc việc hằng ngày (17:00) cho Kế toán trưởng, CEO, Phòng Dữ Liệu — mặc định bật. */
   remindersEnabled: boolean;
+  /** Người nhận tin "giá vốn đã thay đổi" sau khi Phòng Dữ Liệu áp dụng (chỉ để biết). */
+  costNotifyUserIds: number[];
   updatedAt: Date | null;
   updatedByName: string | null;
 }
 
 const CONFIG_ID = 1;
-/** chat_id nhóm & cờ nhắc việc lưu chung cột JSON `approvers` (khóa riêng) để không phải thêm cột DB. */
+/** chat_id nhóm, cờ nhắc việc, người nhận tin giá vốn lưu chung cột JSON `approvers` (khóa riêng) để không phải thêm cột DB. */
 const CHAT_KEY = 'larkChatId';
 const REMIND_KEY = 'remindersEnabled';
+const COST_NOTIFY_KEY = 'costNotifyUserIds';
 const CHAT_ID_RE = /^oc_[A-Za-z0-9]+$/;
 
 function asRecord(
@@ -60,6 +63,7 @@ export class PriceChangeConfigService {
       approvers,
       larkChatId: toChatId(raw[CHAT_KEY]),
       remindersEnabled: raw[REMIND_KEY] !== false,
+      costNotifyUserIds: toIds(raw[COST_NOTIFY_KEY]),
       updatedAt: row?.updatedAt ?? null,
       updatedByName: row?.updatedByName ?? null,
     };
@@ -73,7 +77,13 @@ export class PriceChangeConfigService {
         ? toIds(dto.approvers[g])
         : current.approvers[g];
     }
-    const allIds = new Set<number>(PC_GROUPS.flatMap((g) => approvers[g]));
+    const costNotifyUserIds = dto.costNotifyUserIds
+      ? toIds(dto.costNotifyUserIds)
+      : current.costNotifyUserIds;
+    const allIds = new Set<number>([
+      ...PC_GROUPS.flatMap((g) => approvers[g]),
+      ...costNotifyUserIds,
+    ]);
     if (allIds.size) {
       const found = await this.prisma.user.count({
         where: { id: { in: [...allIds] } },
@@ -99,6 +109,7 @@ export class PriceChangeConfigService {
         ...approvers,
         ...(larkChatId ? { [CHAT_KEY]: larkChatId } : {}),
         [REMIND_KEY]: remindersEnabled,
+        [COST_NOTIFY_KEY]: costNotifyUserIds,
       },
       updatedById: actor.id,
       updatedByName: actor.name ?? null,

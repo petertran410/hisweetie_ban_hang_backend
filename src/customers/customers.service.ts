@@ -30,6 +30,10 @@ import { LarkCustomerSyncService } from '../lark-sync/services/lark-customer-syn
 import { LarkCustomerNotificationService } from '../lark-sync/services/lark-customer-notification.service';
 import { INVOICE_STATUS } from '../invoices/dto';
 import {
+  getOldestDebtDates,
+  resolveDebtDays,
+} from '../debt-tracking/debt-days.util';
+import {
   CARRIER_BRIEF_SELECT,
   type CarrierLinkInput,
   normalizeCarrierLinks,
@@ -265,31 +269,17 @@ export class CustomersService {
     const now = new Date();
 
     // groupBy dùng relation filter → Prisma sinh subquery, không dùng IN list bind vars
-    const [lastTxRows, debtStartRows] = await Promise.all([
-      this.prisma.invoice.groupBy({
-        by: ['customerId'],
-        where: {
-          customer: where,
-          status: { not: 2 },
-        },
-        _max: { purchaseDate: true },
-      }),
-      this.prisma.invoice.groupBy({
-        by: ['customerId'],
-        where: {
-          customer: where,
-          debtAmount: { gt: 0 },
-          status: { not: 2 },
-        },
-        _min: { purchaseDate: true },
-      }),
-    ]);
+    const lastTxRows = await this.prisma.invoice.groupBy({
+      by: ['customerId'],
+      where: {
+        customer: where,
+        status: { not: 2 },
+      },
+      _max: { purchaseDate: true },
+    });
 
     const lastTxMap = new Map(
       lastTxRows.map((r) => [r.customerId, r._max.purchaseDate]),
-    );
-    const debtStartMap = new Map(
-      debtStartRows.map((r) => [r.customerId, r._min.purchaseDate]),
     );
 
     // ── Stream Excel ─────────────────────────────────────────────────────────
@@ -303,10 +293,6 @@ export class CustomersService {
       { header: 'Mã khách hàng', key: 'code', width: 18 },
       { header: 'Tên khách hàng', key: 'name', width: 28 },
       { header: 'Điện thoại', key: 'contactNumber', width: 16 },
-      { header: 'Điện thoại 2', key: 'phone', width: 16 },
-      { header: 'Email', key: 'email', width: 24 },
-      { header: 'Ngày sinh', key: 'birthDate', width: 14 },
-      { header: 'Giới tính', key: 'gender', width: 10 },
       { header: 'Loại khách hàng', key: 'customerType', width: 16 },
       { header: 'Trạng thái', key: 'isActive', width: 18 },
       { header: 'Số CMND/CCCD', key: 'invoiceCccdCmnd', width: 18 },
@@ -364,6 +350,11 @@ export class CustomersService {
 
       if (batch.length === 0) break;
 
+      const oldestDebtDates = await getOldestDebtDates(
+        this.prisma,
+        batch.map((c) => c.id),
+      );
+
       for (const c of batch) {
         const addr = c.addresses?.[0];
         const groups =
@@ -371,23 +362,17 @@ export class CustomersService {
           '';
 
         const lastTxDate = lastTxMap.get(c.id) ?? null;
-        const debtStartDate = debtStartMap.get(c.id) ?? null;
-        const debtDays = debtStartDate
-          ? Math.floor(
-              (now.getTime() - new Date(debtStartDate).getTime()) / 86_400_000,
-            )
-          : 0;
+        const debtDays =
+          resolveDebtDays(
+            Number(c.totalDebt),
+            oldestDebtDates.get(c.id),
+            now,
+          ) ?? '';
 
         const row = sheet.addRow({
           code: c.code ?? '',
           name: c.name,
           contactNumber: c.contactNumber ?? '',
-          phone: c.phone ?? '',
-          email: c.email ?? '',
-          birthDate: c.birthDate
-            ? new Date(c.birthDate).toLocaleDateString('vi-VN')
-            : '',
-          gender: c.gender === true ? 'Nam' : c.gender === false ? 'Nữ' : '',
           customerType: c.type === 0 ? 'Cá nhân' : 'Công ty',
           isActive: c.isActive ? 'Đang hoạt động' : 'Ngừng hoạt động',
           invoiceCccdCmnd: c.invoiceCccdCmnd ?? '',
@@ -677,7 +662,23 @@ export class CustomersService {
       this.prisma.customer.count({ where }),
     ]);
 
-    return { data, total, pageSize, currentItem };
+    const oldestDebtDates = await getOldestDebtDates(
+      this.prisma,
+      data.map((c) => c.id),
+    );
+
+    return {
+      data: data.map((c) => ({
+        ...c,
+        debtDays: resolveDebtDays(
+          Number(c.totalDebt),
+          oldestDebtDates.get(c.id),
+        ),
+      })),
+      total,
+      pageSize,
+      currentItem,
+    };
   }
 
   /** Chành xe khách gắn: mặc định ★ trước, rồi theo thứ tự gắn */

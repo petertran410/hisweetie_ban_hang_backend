@@ -1,4 +1,9 @@
-import { cellDiff, summarizeItems, daysSince } from './price-change.calc';
+import {
+  cellDiff,
+  costChangeRows,
+  daysSince,
+  summarizeItems,
+} from './price-change.calc';
 
 describe('price-change calc', () => {
   it('chênh lệch và tỷ lệ = (mới − cũ) / cũ', () => {
@@ -10,6 +15,30 @@ describe('price-change calc', () => {
     expect(cellDiff(100, null)).toEqual({ diff: null, ratio: null });
     expect(cellDiff(null, 100)).toEqual({ diff: null, ratio: null });
     expect(cellDiff(0, 100)).toEqual({ diff: 100, ratio: null });
+  });
+
+  it('chỉ lấy ô giá vốn thật sự đổi khi áp dụng', () => {
+    const change = (
+      kind: 'COST' | 'PRICE',
+      before: number | null,
+      after: number,
+    ) => ({ kind, targetId: 1, targetName: 'Kho Hà Nội', before, after });
+    const row = (productId: number, changes: ReturnType<typeof change>[]) => ({
+      productId,
+      code: `SP${productId}`,
+      name: `Hàng ${productId}`,
+      changes,
+    });
+    const rows = costChangeRows([
+      row(1, [change('COST', 100, 110), change('PRICE', 200, 250)]),
+      row(2, [change('PRICE', 200, 250)]),
+      row(3, [change('COST', 100, 100)]),
+      row(4, [change('COST', null, 50)]),
+    ]);
+    expect(rows.map((r) => [r.code, r.changes.length])).toEqual([
+      ['SP1', 1],
+      ['SP4', 1],
+    ]);
   });
 
   it('tóm tắt số ô đổi và tăng / giảm', () => {
