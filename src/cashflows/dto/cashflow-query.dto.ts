@@ -5,6 +5,8 @@ import {
   IsDateString,
   IsBoolean,
   IsArray,
+  IsNumber,
+  Min,
 } from 'class-validator';
 import { Type, Transform } from 'class-transformer';
 
@@ -110,6 +112,20 @@ export class CashFlowQueryDto {
   @IsOptional()
   @IsDateString()
   endDate?: string;
+
+  /** Số tiền (VND, cột `amount`) từ — tính cả mốc. */
+  @IsOptional()
+  @Type(() => Number)
+  @IsNumber()
+  @Min(0)
+  minAmount?: number;
+
+  /** Số tiền (VND, cột `amount`) đến — tính cả mốc. */
+  @IsOptional()
+  @Type(() => Number)
+  @IsNumber()
+  @Min(0)
+  maxAmount?: number;
 
   @IsOptional()
   @IsInt()

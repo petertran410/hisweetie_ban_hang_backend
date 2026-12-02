@@ -1085,10 +1085,10 @@ export class CashFlowsService {
   }
 
   /**
-   * Mã chứng từ liên quan của từng phiếu trong 1 trang danh sách — cùng nguồn
-   * và cùng luật ghép với tab "Mã phiếu liên quan" (`getRelatedInvoicePayments`):
-   * dòng thanh toán khớp qua FK `cashFlowId` hoặc mã bắt đầu bằng mã phiếu.
-   * Gộp truy vấn cho cả trang để tránh N+1.
+   * Mã chứng từ liên quan của từng phiếu (1 trang danh sách / 1 lô xuất file) —
+   * cùng nguồn và cùng luật ghép với tab "Mã phiếu liên quan"
+   * (`getRelatedInvoicePayments`): dòng thanh toán khớp qua FK `cashFlowId`
+   * hoặc mã bắt đầu bằng mã phiếu. Gộp truy vấn cho cả lô để tránh N+1.
    */
   private async getRelatedCodesByCashFlow(
     cashFlows: Array<{ id: number; code: string | null }>,
@@ -1098,15 +1098,41 @@ export class CashFlowsService {
     if (ids.length === 0) return result;
 
     const idSet = new Set(ids);
-    // Mã rỗng sẽ khớp mọi dòng với startsWith → loại ra.
-    const coded = cashFlows.filter(
-      (cf): cf is { id: number; code: string } => !!cf.code,
-    );
-    const codePrefixOr = coded.map((cf) => ({
-      code: { startsWith: cf.code },
-    }));
-    // Bảng có FK `cashFlowId`: khớp theo FK hoặc theo tiền tố mã.
-    const linkedOr = [...codePrefixOr, { cashFlowId: { in: ids } }];
+    // Mã phiếu → id, và danh sách mã theo độ dài. Mã rỗng khớp mọi dòng → bỏ.
+    const idsByCode = new Map<string, number[]>();
+    for (const cf of cashFlows) {
+      if (!cf.code) continue;
+      const list = idsByCode.get(cf.code) ?? [];
+      list.push(cf.id);
+      idsByCode.set(cf.code, list);
+    }
+    const codesByLength = new Map<number, string[]>();
+    for (const code of idsByCode.keys()) {
+      const list = codesByLength.get(code.length) ?? [];
+      list.push(code);
+      codesByLength.set(code.length, list);
+    }
+
+    // "Mã dòng bắt đầu bằng mã phiếu" viết thành `left(code, L) IN (...)` theo
+    // từng độ dài L: Postgres băm danh sách mã nên chỉ quét bảng 1 lượt cho cả
+    // lô. Dùng N mẫu `LIKE 'x%'` thì mỗi dòng phải so N lần (DB collation en_US
+    // nên LIKE tiền tố cũng không dùng được index) — chậm ~10 lần ở lô 500 phiếu.
+    const prefixMatch = codesByLength.size
+      ? Prisma.join(
+          [...codesByLength].map(
+            ([len, codes]) =>
+              Prisma.sql`left(p.code, ${len}::int) IN (SELECT unnest(${codes}::text[]))`,
+          ),
+          ' OR ',
+        )
+      : Prisma.sql`FALSE`;
+    const fkMatch = Prisma.sql`p."cashFlowId" IN (SELECT unnest(${ids}::int[]))`;
+
+    type LinkedPayment = {
+      code: string;
+      cashFlowId: number | null;
+      docCode: string | null;
+    };
 
     const [
       invoicePayments,
@@ -1116,45 +1142,35 @@ export class CashFlowsService {
       orderSupplierPayments,
       payableAllocations,
     ] = await Promise.all([
-      this.prisma.invoicePayment.findMany({
-        where: { OR: linkedOr },
-        select: {
-          code: true,
-          cashFlowId: true,
-          invoice: { select: { code: true } },
-        },
-        orderBy: { paymentDate: 'desc' },
-      }),
-      codePrefixOr.length
-        ? this.prisma.orderPayment.findMany({
-            where: { OR: codePrefixOr },
-            select: { code: true, order: { select: { code: true } } },
-            orderBy: { paymentDate: 'desc' },
-          })
-        : Promise.resolve([]),
+      this.prisma.$queryRaw<LinkedPayment[]>`
+        SELECT p.code, p."cashFlowId", d.code AS "docCode"
+        FROM invoice_payments p
+        JOIN invoices d ON d.id = p."invoiceId"
+        WHERE ${fkMatch} OR ${prefixMatch}
+        ORDER BY p."paymentDate" DESC`,
+      this.prisma.$queryRaw<LinkedPayment[]>`
+        SELECT p.code, NULL::int AS "cashFlowId", d.code AS "docCode"
+        FROM order_payments p
+        JOIN orders d ON d.id = p."orderId"
+        WHERE ${prefixMatch}
+        ORDER BY p."paymentDate" DESC`,
       this.prisma.returnOrder.findMany({
         where: { cashFlowId: { in: ids }, refundType: 'manual_offset' },
         select: { cashFlowId: true, invoice: { select: { code: true } } },
         orderBy: { refundConfirmedAt: 'desc' },
       }),
-      this.prisma.purchaseOrderPayment.findMany({
-        where: { OR: linkedOr },
-        select: {
-          code: true,
-          cashFlowId: true,
-          purchaseOrder: { select: { code: true } },
-        },
-        orderBy: { paymentDate: 'desc' },
-      }),
-      this.prisma.orderSupplierPayment.findMany({
-        where: { OR: linkedOr },
-        select: {
-          code: true,
-          cashFlowId: true,
-          orderSupplier: { select: { code: true } },
-        },
-        orderBy: { paymentDate: 'desc' },
-      }),
+      this.prisma.$queryRaw<LinkedPayment[]>`
+        SELECT p.code, p."cashFlowId", d.code AS "docCode"
+        FROM purchase_order_payments p
+        JOIN purchase_orders d ON d.id = p."purchaseOrderId"
+        WHERE ${fkMatch} OR ${prefixMatch}
+        ORDER BY p."paymentDate" DESC`,
+      this.prisma.$queryRaw<LinkedPayment[]>`
+        SELECT p.code, p."cashFlowId", d.code AS "docCode"
+        FROM order_supplier_payments p
+        JOIN order_suppliers d ON d.id = p."orderSupplierId"
+        WHERE ${fkMatch} OR ${prefixMatch}
+        ORDER BY p."paymentDate" DESC`,
       this.prisma.payableAllocation.findMany({
         where: { batch: { cashFlowId: { in: ids } }, targetType: 'production' },
         select: { targetCode: true, batch: { select: { cashFlowId: true } } },
@@ -1163,12 +1179,15 @@ export class CashFlowsService {
 
     // Phiếu sở hữu 1 dòng thanh toán: FK trỏ tới phiếu, hoặc mã dòng bắt đầu
     // bằng mã phiếu (giữ đúng luật của tab chi tiết).
-    const ownersOf = (paymentCode?: string | null, fkId?: number | null) => {
+    const lengths = [...codesByLength.keys()];
+    const ownersOf = (p: LinkedPayment) => {
       const owners = new Set<number>();
-      if (fkId != null && idSet.has(fkId)) owners.add(fkId);
-      if (paymentCode) {
-        for (const cf of coded) {
-          if (paymentCode.startsWith(cf.code)) owners.add(cf.id);
+      if (p.cashFlowId != null && idSet.has(p.cashFlowId)) {
+        owners.add(p.cashFlowId);
+      }
+      for (const len of lengths) {
+        for (const id of idsByCode.get(p.code.slice(0, len)) ?? []) {
+          owners.add(id);
         }
       }
       return owners;
@@ -1187,33 +1206,27 @@ export class CashFlowsService {
         result.set(cashFlowId, list);
       }
     };
+    const addPayments = (
+      rows: LinkedPayment[],
+      entity: CashFlowRelatedEntity,
+    ) => {
+      for (const p of rows) {
+        for (const id of ownersOf(p)) add(id, entity, p.docCode);
+      }
+    };
 
     // Thứ tự hiển thị giống tab chi tiết: HĐ → đơn hàng → phiếu SX → PN → PDN.
-    for (const p of invoicePayments) {
-      for (const id of ownersOf(p.code, p.cashFlowId)) {
-        add(id, 'invoice', p.invoice?.code);
-      }
-    }
+    addPayments(invoicePayments, 'invoice');
     for (const o of debtOffsets) {
       if (o.cashFlowId != null) add(o.cashFlowId, 'invoice', o.invoice?.code);
     }
-    for (const p of orderPayments) {
-      for (const id of ownersOf(p.code)) add(id, 'order', p.order?.code);
-    }
+    addPayments(orderPayments, 'order');
     for (const a of payableAllocations) {
       const id = a.batch?.cashFlowId;
       if (id != null) add(id, 'production', a.targetCode);
     }
-    for (const p of purchaseOrderPayments) {
-      for (const id of ownersOf(p.code, p.cashFlowId)) {
-        add(id, 'purchase-order', p.purchaseOrder?.code);
-      }
-    }
-    for (const p of orderSupplierPayments) {
-      for (const id of ownersOf(p.code, p.cashFlowId)) {
-        add(id, 'order-supplier', p.orderSupplier?.code);
-      }
-    }
+    addPayments(purchaseOrderPayments, 'purchase-order');
+    addPayments(orderSupplierPayments, 'order-supplier');
 
     return result;
   }
@@ -3562,6 +3575,8 @@ export class CashFlowsService {
       startDate,
       endDate,
       status,
+      minAmount,
+      maxAmount,
     } = query;
 
     const where: any = {};
@@ -3626,6 +3641,13 @@ export class CashFlowsService {
       if (endDate) where.transDate.lte = new Date(endDate);
     }
 
+    // Khoảng số tiền (VND, luôn dương; phiếu chi cũng lưu số dương).
+    if (minAmount != null || maxAmount != null) {
+      where.amount = {};
+      if (minAmount != null) where.amount.gte = minAmount;
+      if (maxAmount != null) where.amount.lte = maxAmount;
+    }
+
     if (status !== undefined) where.status = status;
 
     return where;
@@ -3650,6 +3672,7 @@ export class CashFlowsService {
       { header: 'STT', key: 'stt', width: 6 },
       { header: 'Chi nhánh', key: 'branchName', width: 18 },
       { header: 'Mã phiếu', key: 'code', width: 16 },
+      { header: 'Mã phiếu liên quan', key: 'relatedCodes', width: 20 },
       { header: 'Thời gian GD', key: 'transDate', width: 18 },
       { header: 'Thời gian tạo', key: 'createdAt', width: 18 },
       { header: 'Loại', key: 'flowType', width: 10 },
@@ -3725,7 +3748,7 @@ export class CashFlowsService {
         ),
       ];
 
-      const [customers, suppliers] = await Promise.all([
+      const [customers, suppliers, relatedCodesMap] = await Promise.all([
         customerIds.length
           ? this.prisma.customer.findMany({
               where: { id: { in: customerIds } },
@@ -3738,6 +3761,7 @@ export class CashFlowsService {
               select: { id: true, code: true },
             })
           : Promise.resolve([]),
+        this.getRelatedCodesByCashFlow(batch),
       ]);
 
       const customerCodeMap = new Map(
@@ -3755,28 +3779,35 @@ export class CashFlowsService {
             : cf.partnerType === 'S' && cf.partnerId
               ? (supplierCodeMap.get(cf.partnerId) ?? '')
               : '';
-        sheet
-          .addRow({
-            stt,
-            branchName: cf.branch?.name ?? '',
-            code: cf.code,
-            transDate: new Date(cf.transDate),
-            createdAt: new Date(cf.createdAt),
-            flowType: cf.isReceipt ? 'Thu' : 'Chi',
-            cashFlowGroupName: cf.cashFlowGroup?.name ?? '',
-            partnerName: cf.partnerName ?? '',
-            partnerCode,
-            contactNumber: cf.contactNumber ?? '',
-            amount: Number(cf.amount),
-            method: cf.method ?? '',
-            bankAccount: cf.account
-              ? `${cf.account.bankCode} - ${cf.account.accountNumber}`
-              : '',
-            description: cf.description ?? '',
-            statusValue: cf.statusValue ?? '',
-            creatorName: cf.creator?.name ?? '',
-          })
-          .commit();
+        const row = sheet.addRow({
+          stt,
+          branchName: cf.branch?.name ?? '',
+          code: cf.code,
+          // Mỗi mã một dòng trong ô (xuống dòng + wrapText).
+          relatedCodes: (relatedCodesMap.get(cf.id) ?? [])
+            .map((r) => r.code)
+            .join('\n'),
+          transDate: new Date(cf.transDate),
+          createdAt: new Date(cf.createdAt),
+          flowType: cf.isReceipt ? 'Thu' : 'Chi',
+          cashFlowGroupName: cf.cashFlowGroup?.name ?? '',
+          partnerName: cf.partnerName ?? '',
+          partnerCode,
+          contactNumber: cf.contactNumber ?? '',
+          amount: Number(cf.amount),
+          method: cf.method ?? '',
+          bankAccount: cf.account
+            ? `${cf.account.bankCode} - ${cf.account.accountNumber}`
+            : '',
+          description: cf.description ?? '',
+          statusValue: cf.statusValue ?? '',
+          creatorName: cf.creator?.name ?? '',
+        });
+        row.getCell('relatedCodes').alignment = {
+          wrapText: true,
+          vertical: 'top',
+        };
+        row.commit();
       }
 
       cursor += batch.length;
