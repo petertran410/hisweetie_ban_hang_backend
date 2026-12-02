@@ -37,7 +37,12 @@ export class TrailQueryDto {
   to?: Date;
 }
 
-export const RUNTIME_ACTIONS = ['pause', 'resume', 'set_token'] as const;
+export const RUNTIME_ACTIONS = [
+  'pause',
+  'resume',
+  'set_token',
+  'refresh_token',
+] as const;
 
 /** POST /vehicle-tracking/runtime — TrackingRuntimeAction */
 export class RuntimeActionDto {

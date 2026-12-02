@@ -11,6 +11,8 @@ export const GPS_TREE_REFRESH_MS = 60 * 60_000;
 /** Không đăng nhập lại VN Track dày hơn mức này */
 export const VNTRACK_LOGIN_COOLDOWN_MS = 10 * 60_000;
 export const VNTRACK_MAX_LOGINS_PER_DAY_DEFAULT = 12;
+/** Giờ VN làm mới token định kỳ (đăng nhập lại dù token còn sống) — tài khoản VN Track chỉ POS dùng */
+export const VNTRACK_REFRESH_HOURS = [6, 20];
 /** ACC nổ máy mà heartTime cũ hơn mức này → OFFLINE */
 export const GPS_OFFLINE_AFTER_MS = 15 * 60_000;
 /** Dưới tốc độ này coi là đứng yên (km/h) */

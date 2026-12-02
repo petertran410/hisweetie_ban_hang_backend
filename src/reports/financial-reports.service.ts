@@ -1,6 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import { utcTs, vnTime } from '../common/sql-time';
 import { FinancialReportQueryDto, FinancialViewType } from './dto';
 import * as ExcelJS from 'exceljs';
 import { Response } from 'express';
@@ -20,6 +21,10 @@ export interface FinancialChartRow {
   profit?: number;
 }
 
+// Giờ VN của cột TIMESTAMP lưu UTC — để nhóm theo ngày VN.
+const PD = vnTime(Prisma.sql`i."purchaseDate"`);
+const CF_TRANS_DATE = vnTime(Prisma.sql`cf."transDate"`);
+
 @Injectable()
 export class FinancialReportsService {
   constructor(private prisma: PrismaService) {}
@@ -28,9 +33,13 @@ export class FinancialReportsService {
   private buildCashWhereSql(query: FinancialReportQueryDto): Prisma.Sql {
     const conds: Prisma.Sql[] = [Prisma.sql`cf.status <> 2`];
     if (query.fromDate)
-      conds.push(Prisma.sql`cf."transDate" >= ${new Date(query.fromDate)}`);
+      conds.push(
+        Prisma.sql`cf."transDate" >= ${utcTs(new Date(query.fromDate))}`,
+      );
     if (query.toDate)
-      conds.push(Prisma.sql`cf."transDate" <= ${new Date(query.toDate)}`);
+      conds.push(
+        Prisma.sql`cf."transDate" <= ${utcTs(new Date(query.toDate))}`,
+      );
     if (query.branchId)
       conds.push(Prisma.sql`cf."branchId" = ${query.branchId}`);
     if (query.cashFlowGroupId)
@@ -96,7 +105,7 @@ export class FinancialReportsService {
     const where = this.buildCashWhereSql(query);
     const rows = await this.prisma.$queryRaw<any[]>`
       SELECT
-        date_trunc('day', cf."transDate") AS bucket,
+        date_trunc('day', ${CF_TRANS_DATE}) AS bucket,
         SUM(CASE WHEN cf."isReceipt" THEN cf.amount ELSE 0 END)::float8 AS receipt,
         SUM(CASE WHEN NOT cf."isReceipt" THEN cf.amount ELSE 0 END)::float8 AS payment
       FROM cash_flows cf
@@ -130,7 +139,7 @@ export class FinancialReportsService {
     const openingConds: Prisma.Sql[] = [Prisma.sql`cf.status <> 2`];
     if (query.fromDate)
       openingConds.push(
-        Prisma.sql`cf."transDate" < ${new Date(query.fromDate)}`,
+        Prisma.sql`cf."transDate" < ${utcTs(new Date(query.fromDate))}`,
       );
     if (query.branchId)
       openingConds.push(Prisma.sql`cf."branchId" = ${query.branchId}`);
@@ -202,16 +211,20 @@ export class FinancialReportsService {
   ): Promise<FinancialChartRow[]> {
     const conds: Prisma.Sql[] = [Prisma.sql`i.status NOT IN (2, 8)`];
     if (query.fromDate)
-      conds.push(Prisma.sql`i."purchaseDate" >= ${new Date(query.fromDate)}`);
+      conds.push(
+        Prisma.sql`i."purchaseDate" >= ${utcTs(new Date(query.fromDate))}`,
+      );
     if (query.toDate)
-      conds.push(Prisma.sql`i."purchaseDate" <= ${new Date(query.toDate)}`);
+      conds.push(
+        Prisma.sql`i."purchaseDate" <= ${utcTs(new Date(query.toDate))}`,
+      );
     if (query.branchId)
       conds.push(Prisma.sql`i."branchId" = ${query.branchId}`);
     const where = Prisma.join(conds, ' AND ');
 
     const rows = await this.prisma.$queryRaw<any[]>`
       SELECT
-        date_trunc('day', i."purchaseDate") AS bucket,
+        date_trunc('day', ${PD}) AS bucket,
         SUM(i."grandTotal")::float8 AS revenue,
         COALESCE(SUM(li.cogs), 0)::float8 AS cogs
       FROM invoices i

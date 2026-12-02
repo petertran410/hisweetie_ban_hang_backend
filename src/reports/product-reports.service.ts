@@ -1,6 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import { utcTs } from '../common/sql-time';
 import { ProductReportQueryDto, ProductViewType } from './dto';
 import * as ExcelJS from 'exceljs';
 import { Response } from 'express';
@@ -62,9 +63,13 @@ export class ProductReportsService {
   private buildDetailWhereSql(query: ProductReportQueryDto): Prisma.Sql {
     const conds: Prisma.Sql[] = [Prisma.sql`i.status NOT IN (2, 8)`];
     if (query.fromDate)
-      conds.push(Prisma.sql`i."purchaseDate" >= ${new Date(query.fromDate)}`);
+      conds.push(
+        Prisma.sql`i."purchaseDate" >= ${utcTs(new Date(query.fromDate))}`,
+      );
     if (query.toDate)
-      conds.push(Prisma.sql`i."purchaseDate" <= ${new Date(query.toDate)}`);
+      conds.push(
+        Prisma.sql`i."purchaseDate" <= ${utcTs(new Date(query.toDate))}`,
+      );
     if (query.branchId)
       conds.push(Prisma.sql`i."branchId" = ${query.branchId}`);
     if (query.soldById)
@@ -340,10 +345,10 @@ export class ProductReportsService {
     }
     conds.push(...this.productConds(query));
     const fromCond = query.fromDate
-      ? Prisma.sql`AND l."transactionDate" >= ${new Date(query.fromDate)}`
+      ? Prisma.sql`AND l."transactionDate" >= ${utcTs(new Date(query.fromDate))}`
       : Prisma.empty;
     const toCond = query.toDate
-      ? Prisma.sql`AND l."transactionDate" <= ${new Date(query.toDate)}`
+      ? Prisma.sql`AND l."transactionDate" <= ${utcTs(new Date(query.toDate))}`
       : Prisma.empty;
     const extra = conds.length
       ? Prisma.sql`AND ${Prisma.join(conds, ' AND ')}`
@@ -353,8 +358,8 @@ export class ProductReportsService {
       SELECT
         l."productCode" AS code,
         l."productName" AS name,
-        COALESCE(SUM(CASE WHEN l."transactionDate" < ${query.fromDate ? new Date(query.fromDate) : new Date(0)} THEN l.quantity ELSE 0 END), 0)::float8 AS opening,
-        COALESCE(SUM(CASE WHEN l."transactionDate" < ${query.fromDate ? new Date(query.fromDate) : new Date(0)} THEN l.quantity * l."costPrice" ELSE 0 END), 0)::float8 AS opening_value,
+        COALESCE(SUM(CASE WHEN l."transactionDate" < ${utcTs(query.fromDate ? new Date(query.fromDate) : new Date(0))} THEN l.quantity ELSE 0 END), 0)::float8 AS opening,
+        COALESCE(SUM(CASE WHEN l."transactionDate" < ${utcTs(query.fromDate ? new Date(query.fromDate) : new Date(0))} THEN l.quantity * l."costPrice" ELSE 0 END), 0)::float8 AS opening_value,
         COALESCE(SUM(CASE WHEN l.quantity > 0 ${fromCond} ${toCond} THEN l.quantity ELSE 0 END), 0)::float8 AS stock_in,
         COALESCE(SUM(CASE WHEN l.quantity > 0 ${fromCond} ${toCond} THEN l.quantity * l."costPrice" ELSE 0 END), 0)::float8 AS stock_in_value,
         COALESCE(SUM(CASE WHEN l.quantity < 0 ${fromCond} ${toCond} THEN -l.quantity ELSE 0 END), 0)::float8 AS stock_out,
@@ -405,11 +410,11 @@ export class ProductReportsService {
     const conds: Prisma.Sql[] = [Prisma.sql`de.status = 2`];
     if (query.fromDate)
       conds.push(
-        Prisma.sql`COALESCE(de."destructionDate", de."createdAt") >= ${new Date(query.fromDate)}`,
+        Prisma.sql`COALESCE(de."destructionDate", de."createdAt") >= ${utcTs(new Date(query.fromDate))}`,
       );
     if (query.toDate)
       conds.push(
-        Prisma.sql`COALESCE(de."destructionDate", de."createdAt") <= ${new Date(query.toDate)}`,
+        Prisma.sql`COALESCE(de."destructionDate", de."createdAt") <= ${utcTs(new Date(query.toDate))}`,
       );
     if (query.branchId)
       conds.push(Prisma.sql`de."branchId" = ${query.branchId}`);

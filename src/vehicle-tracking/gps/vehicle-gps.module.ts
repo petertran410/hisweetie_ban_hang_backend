@@ -8,7 +8,7 @@ import { GpsPositionsService } from './gps-positions.service';
 import { GpsRuntimeService } from './gps-runtime.service';
 import { VehicleTrackingController } from './vehicle-tracking.controller';
 import {
-  UnconfiguredVntrackLoginClient,
+  HttpVntrackLoginClient,
   VNTRACK_LOGIN_CLIENT,
 } from './vntrack-login.client';
 import { VntrackSessionSource } from './vntrack-session.source';
@@ -21,8 +21,11 @@ import { VEHICLE_POSITION_SOURCE } from './vntrack.types';
   providers: [
     VntrackSessionSource,
     { provide: VEHICLE_POSITION_SOURCE, useExisting: VntrackSessionSource },
-    // Luồng đăng nhập VN Track chưa bắt (P0) → luôn "chưa cấu hình"
-    { provide: VNTRACK_LOGIN_CLIENT, useClass: UnconfiguredVntrackLoginClient },
+    // Đăng nhập VN Track bằng HTTP; thiếu VNTRACK_ACCOUNT / VNTRACK_PASSWORD → "chưa cấu hình" (dán token tay)
+    {
+      provide: VNTRACK_LOGIN_CLIENT,
+      useFactory: () => new HttpVntrackLoginClient(),
+    },
     GpsRuntimeService,
     GpsPositionsService,
     GpsIngestorService,

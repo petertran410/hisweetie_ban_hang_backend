@@ -1,6 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import { utcTs, vnTime } from '../common/sql-time';
 import { SaleReportQueryDto, SaleViewType } from './dto';
 import { RETURN_ORDER_STATUS } from '../return-orders/dto';
 import * as ExcelJS from 'exceljs';
@@ -21,6 +22,10 @@ export interface SaleChartRow {
   profit?: number;
 }
 
+// Giờ VN của cột TIMESTAMP lưu UTC — để nhóm theo ngày VN.
+const PD = vnTime(Prisma.sql`i."purchaseDate"`);
+const RO_CREATED_AT = vnTime(Prisma.sql`ro."createdAt"`);
+
 @Injectable()
 export class SaleReportsService {
   constructor(private prisma: PrismaService) {}
@@ -33,10 +38,14 @@ export class SaleReportsService {
     const conds: Prisma.Sql[] = [Prisma.sql`i.status NOT IN (2, 8)`];
 
     if (query.fromDate) {
-      conds.push(Prisma.sql`i."purchaseDate" >= ${new Date(query.fromDate)}`);
+      conds.push(
+        Prisma.sql`i."purchaseDate" >= ${utcTs(new Date(query.fromDate))}`,
+      );
     }
     if (query.toDate) {
-      conds.push(Prisma.sql`i."purchaseDate" <= ${new Date(query.toDate)}`);
+      conds.push(
+        Prisma.sql`i."purchaseDate" <= ${utcTs(new Date(query.toDate))}`,
+      );
     }
     if (query.branchId) {
       conds.push(Prisma.sql`i."branchId" = ${query.branchId}`);
@@ -93,7 +102,7 @@ export class SaleReportsService {
     const where = this.buildInvoiceWhereSql(query);
     const rows = await this.prisma.$queryRaw<any[]>`
       SELECT
-        date_trunc('day', i."purchaseDate") AS bucket,
+        date_trunc('day', ${PD}) AS bucket,
         b.name AS branch_name,
         SUM(i."grandTotal")::float8 AS revenue
       FROM invoices i
@@ -125,7 +134,7 @@ export class SaleReportsService {
     const where = this.buildInvoiceWhereSql(query);
     const rows = await this.prisma.$queryRaw<any[]>`
       SELECT
-        date_trunc('day', i."purchaseDate") AS bucket,
+        date_trunc('day', ${PD}) AS bucket,
         SUM(i."grandTotal")::float8 AS revenue,
         COALESCE(SUM(li.cogs), 0)::float8 AS cogs
       FROM invoices i
@@ -216,16 +225,20 @@ export class SaleReportsService {
       Prisma.sql`ro.status IN (${RETURN_ORDER_STATUS.STOCK_RECEIVED}, ${RETURN_ORDER_STATUS.COMPLETED})`,
     ];
     if (query.fromDate)
-      conds.push(Prisma.sql`ro."createdAt" >= ${new Date(query.fromDate)}`);
+      conds.push(
+        Prisma.sql`ro."createdAt" >= ${utcTs(new Date(query.fromDate))}`,
+      );
     if (query.toDate)
-      conds.push(Prisma.sql`ro."createdAt" <= ${new Date(query.toDate)}`);
+      conds.push(
+        Prisma.sql`ro."createdAt" <= ${utcTs(new Date(query.toDate))}`,
+      );
     if (query.branchId)
       conds.push(Prisma.sql`ro."branchId" = ${query.branchId}`);
     const where = Prisma.join(conds, ' AND ');
 
     const rows = await this.prisma.$queryRaw<any[]>`
       SELECT
-        date_trunc('day', ro."createdAt") AS bucket,
+        date_trunc('day', ${RO_CREATED_AT}) AS bucket,
         SUM(ro."totalReturnAmount")::float8 AS amount
       FROM return_orders ro
       WHERE ${where}
@@ -251,7 +264,7 @@ export class SaleReportsService {
     // Aggregate hóa đơn bán theo ngày
     const saleRows = await this.prisma.$queryRaw<any[]>`
       SELECT
-        date_trunc('day', i."purchaseDate") AS bucket,
+        date_trunc('day', ${PD}) AS bucket,
         COUNT(*)::int AS order_count,
         SUM(i."totalAmount")::float8 AS total_amount,
         SUM(i.discount)::float8 AS discount,
@@ -268,17 +281,19 @@ export class SaleReportsService {
     ];
     if (query.fromDate)
       refundConds.push(
-        Prisma.sql`ro."createdAt" >= ${new Date(query.fromDate)}`,
+        Prisma.sql`ro."createdAt" >= ${utcTs(new Date(query.fromDate))}`,
       );
     if (query.toDate)
-      refundConds.push(Prisma.sql`ro."createdAt" <= ${new Date(query.toDate)}`);
+      refundConds.push(
+        Prisma.sql`ro."createdAt" <= ${utcTs(new Date(query.toDate))}`,
+      );
     if (query.branchId)
       refundConds.push(Prisma.sql`ro."branchId" = ${query.branchId}`);
     const refundWhere = Prisma.join(refundConds, ' AND ');
 
     const refundRows = await this.prisma.$queryRaw<any[]>`
       SELECT
-        date_trunc('day', ro."createdAt") AS bucket,
+        date_trunc('day', ${RO_CREATED_AT}) AS bucket,
         COUNT(*)::int AS return_count,
         SUM(ro."totalReturnAmount")::float8 AS return_amount
       FROM return_orders ro

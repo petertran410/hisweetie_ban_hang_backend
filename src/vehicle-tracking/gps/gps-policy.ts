@@ -5,6 +5,7 @@ import {
   GPS_STOPPED_SPEED_KMH,
   VNTRACK_LOGIN_COOLDOWN_MS,
   VNTRACK_MAX_LOGINS_PER_DAY_DEFAULT,
+  VNTRACK_REFRESH_HOURS,
 } from '../vehicle-tracking.constants';
 import type { VehicleMotion } from '../vehicle-tracking.types';
 import { text } from './vntrack-parse';
@@ -86,6 +87,47 @@ export function countLogin(c: LoginCounters, now: Date): LoginCounters {
     loginsDay: vnDay(now),
     loginsToday: loginsTodayOf(c, now) + 1,
   };
+}
+
+const VN_OFFSET_MS = 7 * 3_600_000;
+const DAY_MS = 86_400_000;
+
+/** Các mốc làm mới (giờ VN) của hôm qua / hôm nay / ngày mai, tăng dần */
+function refreshSlots(now: Date, hours = VNTRACK_REFRESH_HOURS): number[] {
+  const dayStart =
+    Math.floor((now.getTime() + VN_OFFSET_MS) / DAY_MS) * DAY_MS - VN_OFFSET_MS;
+  const sorted = [...hours].sort((a, b) => a - b);
+  return [-1, 0, 1].flatMap((d) =>
+    sorted.map((h) => dayStart + d * DAY_MS + h * 3_600_000),
+  );
+}
+
+/** Mốc làm mới gần nhất đã qua (≤ now) */
+export const lastRefreshSlot = (now: Date, hours = VNTRACK_REFRESH_HOURS) =>
+  new Date(
+    refreshSlots(now, hours)
+      .filter((t) => t <= now.getTime())
+      .at(-1)!,
+  );
+
+/** Mốc làm mới kế tiếp (> now) */
+export const nextRefreshSlot = (now: Date, hours = VNTRACK_REFRESH_HOURS) =>
+  new Date(refreshSlots(now, hours).find((t) => t > now.getTime())!);
+
+/**
+ * Tới hạn làm mới token định kỳ: token lấy trước mốc gần nhất và chưa thử đăng nhập từ mốc đó
+ * (mỗi mốc thử 1 lần — lỗi thì chờ mốc sau; token chết giữa chừng vẫn đăng nhập theo luồng token chết).
+ */
+export function refreshDue(
+  c: { tokenAt: Date | null; lastLoginAt: Date | null },
+  now: Date,
+  hours = VNTRACK_REFRESH_HOURS,
+): boolean {
+  const slot = lastRefreshSlot(now, hours).getTime();
+  return (
+    (!c.tokenAt || c.tokenAt.getTime() < slot) &&
+    (!c.lastLoginAt || c.lastLoginAt.getTime() < slot)
+  );
 }
 
 /** Lỗi mạng / 5xx liên tiếp → chờ trước lượt poll sau (backoff message-intel, trần 5 phút) */

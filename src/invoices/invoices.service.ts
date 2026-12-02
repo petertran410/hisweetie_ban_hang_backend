@@ -485,7 +485,9 @@ export class InvoicesService {
       const ids: number[] = [];
       // Giới hạn số tham số SQL
       for (let offset = 0; offset < candidates.length; offset += 2000) {
-        const batch = candidates.slice(offset, offset + 2000).map((row) => row.id);
+        const batch = candidates
+          .slice(offset, offset + 2000)
+          .map((row) => row.id);
         ids.push(
           ...(await (price
             ? findInvoiceWarningIds(this.prisma, batch, quantity)
@@ -503,7 +505,9 @@ export class InvoicesService {
       const others = branches.splice(0);
       if (others.length > 0) {
         branches.push(
-          status === undefined ? { OR: others } : { AND: [{ status }, { OR: others }] },
+          status === undefined
+            ? { OR: others }
+            : { AND: [{ status }, { OR: others }] },
         );
       }
       const orphanIds = await this.findOrphanedPackingInvoiceIds();
@@ -971,22 +975,116 @@ export class InvoicesService {
 
       const sortDirSql = sortDir === 'asc' ? 'ASC' : 'DESC';
 
-      const matchedIds = (
-        await this.prisma.invoice.findMany({ where, select: { id: true } })
-      ).map((invoice) => invoice.id);
-      total = matchedIds.length;
+      // Build WHERE conditions cho raw SQL từ where object
+      const sqlConditions: string[] = [];
+      const sqlParams: any[] = [];
 
+      if (where.id?.in) {
+        sqlParams.push(where.id.in);
+        sqlConditions.push(`i.id = ANY($${sqlParams.length})`);
+      }
+      if (where.createdBy !== undefined) {
+        if (where.createdBy?.in) {
+          sqlParams.push(where.createdBy.in);
+          sqlConditions.push(`i."createdBy" = ANY($${sqlParams.length})`);
+        } else {
+          sqlParams.push(where.createdBy);
+          sqlConditions.push(`i."createdBy" = $${sqlParams.length}`);
+        }
+      }
+      if (where.customerId?.in) {
+        sqlParams.push(where.customerId.in);
+        sqlConditions.push(`i."customerId" = ANY($${sqlParams.length})`);
+      }
+      if (where.parentCustomerId !== undefined) {
+        sqlParams.push(where.parentCustomerId);
+        sqlConditions.push(`i."parentCustomerId" = $${sqlParams.length}`);
+      }
+      if (where.branchId?.in) {
+        sqlParams.push(where.branchId.in);
+        sqlConditions.push(`i."branchId" = ANY($${sqlParams.length})`);
+      } else if (typeof where.branchId === 'number') {
+        sqlParams.push(where.branchId);
+        sqlConditions.push(`i."branchId" = $${sqlParams.length}`);
+      }
+      if (where.status?.in) {
+        sqlParams.push(where.status.in);
+        sqlConditions.push(`i.status = ANY($${sqlParams.length})`);
+      }
+      if (where.purchaseDate?.gte) {
+        sqlParams.push(where.purchaseDate.gte);
+        sqlConditions.push(
+          `i."purchaseDate" >= ($${sqlParams.length}::timestamptz AT TIME ZONE 'UTC')`,
+        );
+      }
+      if (where.purchaseDate?.lte) {
+        sqlParams.push(where.purchaseDate.lte);
+        sqlConditions.push(
+          `i."purchaseDate" <= ($${sqlParams.length}::timestamptz AT TIME ZONE 'UTC')`,
+        );
+      }
+      if (where.details?.some?.product?.cargoType === 'COLD') {
+        sqlConditions.push(`
+          EXISTS (
+            SELECT 1
+            FROM invoice_details cold_detail
+            JOIN products cold_product
+              ON cold_product.id = cold_detail."productId"
+            WHERE cold_detail."invoiceId" = i.id
+              AND cold_product."cargo_type" = 'COLD'
+          )
+        `);
+      }
+      if (where.createdAt?.gte) {
+        sqlParams.push(where.createdAt.gte);
+        sqlConditions.push(
+          `i."createdAt" >= ($${sqlParams.length}::timestamptz AT TIME ZONE 'UTC')`,
+        );
+      }
+      if (where.createdAt?.lte) {
+        sqlParams.push(where.createdAt.lte);
+        sqlConditions.push(
+          `i."createdAt" <= ($${sqlParams.length}::timestamptz AT TIME ZONE 'UTC')`,
+        );
+      }
+      if (where.soldById !== undefined) {
+        if (where.soldById?.in) {
+          sqlParams.push(where.soldById.in);
+          sqlConditions.push(`i."soldById" = ANY($${sqlParams.length})`);
+        } else {
+          sqlParams.push(where.soldById);
+          sqlConditions.push(`i."soldById" = $${sqlParams.length}`);
+        }
+      }
+      if (where.saleChannelId !== undefined) {
+        sqlParams.push(where.saleChannelId);
+        sqlConditions.push(`i."saleChannelId" = $${sqlParams.length}`);
+      }
+
+      const whereClause =
+        sqlConditions.length > 0 ? `WHERE ${sqlConditions.join(' AND ')}` : '';
+
+      // Count query
+      const countResult = await this.prisma.$queryRawUnsafe<
+        { count: bigint }[]
+      >(
+        `SELECT COUNT(DISTINCT i.id) as count FROM invoices i ${whereClause}`,
+        ...sqlParams,
+      );
+      total = Number(countResult[0]?.count ?? 0);
+
+      // Sorted ids query
+      sqlParams.push(effectiveLimit);
+      sqlParams.push(effectiveSkip);
       const sortedIdsRaw = await this.prisma.$queryRawUnsafe<{ id: number }[]>(
         `SELECT i.id
          FROM invoices i
          LEFT JOIN return_orders ro ON ro."invoiceId" = i.id
-         WHERE i.id = ANY($1)
+         ${whereClause}
          GROUP BY i.id, i."grandTotal", i."paidAmount"
          ORDER BY ${aggregateExpr} ${sortDirSql}, i.id ${sortDirSql}
-         LIMIT $2 OFFSET $3`,
-        matchedIds,
-        effectiveLimit,
-        effectiveSkip,
+         LIMIT $${sqlParams.length - 1} OFFSET $${sqlParams.length}`,
+        ...sqlParams,
       );
 
       const sortedIds = sortedIdsRaw.map((r) => Number(r.id));
@@ -1133,22 +1231,27 @@ export class InvoicesService {
         ![INVOICE_STATUS.CANCELLED].includes((invoice as any).status),
     );
     const cancelled = invoices
-      .filter(
-        (invoice) => (invoice as any).status === INVOICE_STATUS.CANCELLED,
-      )
+      .filter((invoice) => (invoice as any).status === INVOICE_STATUS.CANCELLED)
       .map((invoice) => ({
         id: invoice.id,
         code: String((invoice as any).code ?? ''),
       }));
     const priceIds = active
-      .filter((invoice) => [2, 3].includes(Number((invoice as any).priceBookId)))
+      .filter((invoice) =>
+        [2, 3].includes(Number((invoice as any).priceBookId)),
+      )
       .map((invoice) => invoice.id);
     const activeIds = active.map((invoice) => invoice.id);
     const warnings = new Map<number, InvoiceListWarnings>();
     const entry = (id: number) => {
       let w = warnings.get(id);
       if (!w) {
-        w = { price: [], quantity: [], orderCode: null, previousInvoiceCodes: [] };
+        w = {
+          price: [],
+          quantity: [],
+          orderCode: null,
+          previousInvoiceCodes: [],
+        };
         warnings.set(id, w);
       }
       return w;
@@ -2817,7 +2920,9 @@ export class InvoicesService {
       const target = await tx.invoice.create({
         data: {
           deliveryMode: sameDelivery ? invoices[0].deliveryMode : null,
-          deliveryCarrierId: sameDelivery ? invoices[0].deliveryCarrierId : null,
+          deliveryCarrierId: sameDelivery
+            ? invoices[0].deliveryCarrierId
+            : null,
           code,
           orderId: null,
           customerId,
@@ -4784,7 +4889,8 @@ export class InvoicesService {
               lineType: item.lineType || 'normal',
               isGift: item.isGift || false,
               promotionId: item.promotionId ?? null,
-              lineVatRate: item.lineVatRate == null ? null : Number(item.lineVatRate),
+              lineVatRate:
+                item.lineVatRate == null ? null : Number(item.lineVatRate),
             })),
           },
           ...(order.delivery && {
@@ -5457,7 +5563,8 @@ export class InvoicesService {
               discount: item.discount,
               discountRatio: item.discountRatio,
               totalPrice: item.totalPrice,
-              lineVatRate: item.lineVatRate == null ? null : Number(item.lineVatRate),
+              lineVatRate:
+                item.lineVatRate == null ? null : Number(item.lineVatRate),
               note: item.note,
               conditionType: item.conditionType || 'normal',
               soldExpiryDate: item.soldExpiryDate

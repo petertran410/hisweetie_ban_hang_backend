@@ -3,6 +3,7 @@ import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { AllPackingQueryDto } from './dto/all-packing-query.dto';
 import { searchCustomerIds } from '../common/customer-search.util';
+import { utcTs } from '../common/sql-time';
 import {
   buildColdCargoWarning,
   summarizeColdCargoWarning,
@@ -608,10 +609,14 @@ export class AllPackingService {
       conditions.push(Prisma.sql`ps."createdBy" = ${ownerFilterId}`);
     }
     if (createdDateRange?.gte) {
-      conditions.push(Prisma.sql`ps."createdAt" >= ${createdDateRange.gte}`);
+      conditions.push(
+        Prisma.sql`ps."createdAt" >= ${utcTs(createdDateRange.gte)}`,
+      );
     }
     if (createdDateRange?.lte) {
-      conditions.push(Prisma.sql`ps."createdAt" <= ${createdDateRange.lte}`);
+      conditions.push(
+        Prisma.sql`ps."createdAt" <= ${utcTs(createdDateRange.lte)}`,
+      );
     }
     // Hằng số viết thẳng vào SQL: Prisma gửi số thực dạng nhị phân, Postgres
     // không nhận làm tham số kiểu numeric.
