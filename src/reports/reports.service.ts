@@ -656,7 +656,14 @@ export class ReportsService {
       where: customerWhere,
       select: { id: true },
     });
-    const allowedCustomerIds = activeCustomers.map((c) => c.id);
+    // Báo cáo Khách hàng truyền customerIds = khách khớp ô tìm khách (tra sẵn
+    // bằng customer-search.util) → chỉ giữ những khách đó.
+    const searchIds = (query as ReportQueryDto & { customerIds?: unknown })
+      .customerIds;
+    const searchSet = Array.isArray(searchIds) ? new Set(searchIds) : null;
+    const allowedCustomerIds = activeCustomers
+      .map((c) => c.id)
+      .filter((id) => !searchSet || searchSet.has(id));
     if (allowedCustomerIds.length === 0) return [];
 
     // Tập khách hàng được phép — dùng để lọc kết quả groupBy phía JS.

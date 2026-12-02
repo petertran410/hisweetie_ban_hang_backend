@@ -134,6 +134,13 @@ export class AnalyticsDlclQueryDto {
   @IsBoolean()
   full?: boolean;
 
+  /** Trang ĐLCL (Mứt Lermao / Boduo / Phượng Hoàng): chỉ trả hóa đơn của 1 hàng bảng theo khách
+   * (người đại diện / khách cha / tên khách); '__blank__' = hàng (Trống). */
+  @IsOptional()
+  @IsString()
+  @MaxLength(300)
+  invoicesOf?: string;
+
   /** Trang ĐLCL Lermao: các cột đại lý đang chọn ("Collums ĐLCL"); trống = tất cả. */
   @IsOptional()
   @Transform(toIntArray)

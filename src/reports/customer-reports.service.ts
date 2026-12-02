@@ -2,6 +2,7 @@ import { Injectable, BadRequestException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { utcTs } from '../common/sql-time';
+import { searchCustomerIds } from '../common/customer-search.util';
 import { ReportsService } from './reports.service';
 import { CustomerReportQueryDto, CustomerViewType } from './dto';
 import { ReportQueryDto } from './dto';
@@ -60,6 +61,9 @@ const DEBT_GROUP_SIZE = 200;
 // ═══════════════════════════════════════════════════════════════════════════
 const RETURN_COUNTED_STATUS = [2, 4]; // STOCK_RECEIVED, COMPLETED
 
+/** Query đã tra từ khóa tìm khách ra id (withCustomerSearch). */
+type SearchedQuery = CustomerReportQueryDto & { customerSearchIds?: number[] };
+
 @Injectable()
 export class CustomerReportsService {
   constructor(
@@ -68,6 +72,7 @@ export class CustomerReportsService {
   ) {}
 
   // Chuyển DTO Customer → DTO chung (ReportQueryDto) để tái dùng logic legacy.
+  // customerIds: khách khớp ô tìm khách (công nợ lọc theo danh sách này).
   private toReportQuery(query: CustomerReportQueryDto): ReportQueryDto {
     return {
       fromDate: query.fromDate,
@@ -77,7 +82,42 @@ export class CustomerReportsService {
       customerGroupId: query.customerGroupId,
       page: query.page,
       limit: query.limit,
+      customerIds: query.customerKeyword?.trim()
+        ? this.searchedIds(query)
+        : undefined,
     } as ReportQueryDto;
+  }
+
+  // ── Ô tìm khách: cùng quy tắc với Hóa đơn / Đơn hàng (customer-search.util) ──
+  // Mỗi hàm public tra từ khóa ra id 1 lần (withCustomerSearch), các hàm dựng
+  // WHERE chỉ đọc lại danh sách id đó.
+  private async withCustomerSearch<T extends CustomerReportQueryDto>(
+    query: T,
+  ): Promise<T> {
+    const keyword = query.customerKeyword?.trim();
+    if (!keyword || (query as SearchedQuery).customerSearchIds) return query;
+    return {
+      ...query,
+      customerSearchIds: await searchCustomerIds(this.prisma, keyword),
+    };
+  }
+
+  private searchedIds(query: CustomerReportQueryDto): number[] {
+    const ids = (query as SearchedQuery).customerSearchIds;
+    if (!ids) throw new Error('customerKeyword chưa qua withCustomerSearch');
+    return ids;
+  }
+
+  /** Điều kiện ô tìm khách trên cột id khách `col`; null khi không tìm. */
+  private customerSearchSql(
+    query: CustomerReportQueryDto,
+    col: Prisma.Sql,
+  ): Prisma.Sql | null {
+    if (!query.customerKeyword?.trim()) return null;
+    const ids = this.searchedIds(query);
+    return ids.length
+      ? Prisma.sql`${col} = ANY(${ids}::int[])`
+      : Prisma.sql`FALSE`;
   }
 
   // TOP N cho chart/data table: `limit` (data table) thắng `top` (chart Top 20).
@@ -88,8 +128,8 @@ export class CustomerReportsService {
 
   // ── WHERE invoice_details join invoices (cho Profit raw SQL) ──
   // Khi query có ít nhất 1 filter sản phẩm, các hàm gọi cần LEFT JOIN `products p`
-  // trước khi dùng `where` này — cột được tham chiếu là `p."type"`, `p."parentName"`,
-  // `p."middleName"`, `p."childName"`, `p."tradeMarkId"`.
+  // trước khi dùng `where` này — cột được tham chiếu là `p."type"`, `p.parent_name`,
+  // `p.middle_name`, `p.child_name`, `p."tradeMarkId"` (cột thật trong DB, không phải tên field Prisma).
   private buildDetailWhereSql(query: CustomerReportQueryDto): Prisma.Sql {
     const conds: Prisma.Sql[] = [
       Prisma.sql`i.status NOT IN (${Prisma.join(CUSTOMER_INVOICE_EXCLUDE_STATUS)})`,
@@ -115,12 +155,8 @@ export class CustomerReportsService {
             AND cgd."customerGroupId" = ${query.customerGroupId}
         )`,
       );
-    if (query.customerKeyword) {
-      const kw = `%${query.customerKeyword}%`;
-      conds.push(
-        Prisma.sql`(c.name ILIKE ${kw} OR c.code ILIKE ${kw} OR c."contactNumber" ILIKE ${kw})`,
-      );
-    }
+    const search = this.customerSearchSql(query, Prisma.sql`i."customerId"`);
+    if (search) conds.push(search);
     if (query.productKeyword) {
       const kw = `%${query.productKeyword}%`;
       conds.push(
@@ -154,17 +190,17 @@ export class CustomerReportsService {
     }
     if (parentArr.length > 0) {
       conds.push(
-        Prisma.sql`p."parentName" = ANY(${Prisma.sql`ARRAY[${Prisma.join(parentArr)}]`})`,
+        Prisma.sql`p.parent_name = ANY(${Prisma.sql`ARRAY[${Prisma.join(parentArr)}]`})`,
       );
     }
     if (middleArr.length > 0) {
       conds.push(
-        Prisma.sql`p."middleName" = ANY(${Prisma.sql`ARRAY[${Prisma.join(middleArr)}]`})`,
+        Prisma.sql`p.middle_name = ANY(${Prisma.sql`ARRAY[${Prisma.join(middleArr)}]`})`,
       );
     }
     if (childArr.length > 0) {
       conds.push(
-        Prisma.sql`p."childName" = ANY(${Prisma.sql`ARRAY[${Prisma.join(childArr)}]`})`,
+        Prisma.sql`p.child_name = ANY(${Prisma.sql`ARRAY[${Prisma.join(childArr)}]`})`,
       );
     }
     if (tmArr.length > 0) {
@@ -185,7 +221,8 @@ export class CustomerReportsService {
       query.parentNames ||
       query.middleNames ||
       query.childNames ||
-      query.tradeMarkIds,
+      query.tradeMarkIds ||
+      query.productKeyword,
     );
   }
 
@@ -219,12 +256,8 @@ export class CustomerReportsService {
             AND cgd."customerGroupId" = ${query.customerGroupId}
         )`,
       );
-    if (query.customerKeyword) {
-      const kw = `%${query.customerKeyword}%`;
-      conds.push(
-        Prisma.sql`(c.name ILIKE ${kw} OR c.code ILIKE ${kw} OR c."contactNumber" ILIKE ${kw})`,
-      );
-    }
+    const search = this.customerSearchSql(query, Prisma.sql`i."customerId"`);
+    if (search) conds.push(search);
     return Prisma.join(conds, ' AND ');
   }
 
@@ -256,15 +289,15 @@ export class CustomerReportsService {
       );
     if (parentNames.length)
       conds.push(
-        Prisma.sql`p."parentName" = ANY(${Prisma.sql`ARRAY[${Prisma.join(parentNames)}]`})`,
+        Prisma.sql`p.parent_name = ANY(${Prisma.sql`ARRAY[${Prisma.join(parentNames)}]`})`,
       );
     if (middleNames.length)
       conds.push(
-        Prisma.sql`p."middleName" = ANY(${Prisma.sql`ARRAY[${Prisma.join(middleNames)}]`})`,
+        Prisma.sql`p.middle_name = ANY(${Prisma.sql`ARRAY[${Prisma.join(middleNames)}]`})`,
       );
     if (childNames.length)
       conds.push(
-        Prisma.sql`p."childName" = ANY(${Prisma.sql`ARRAY[${Prisma.join(childNames)}]`})`,
+        Prisma.sql`p.child_name = ANY(${Prisma.sql`ARRAY[${Prisma.join(childNames)}]`})`,
       );
     if (tradeMarkIds.length)
       conds.push(
@@ -317,16 +350,8 @@ export class CustomerReportsService {
             AND cgd."customerGroupId" = ${query.customerGroupId}
         )`,
       );
-    if (query.customerKeyword) {
-      const kw = `%${query.customerKeyword}%`;
-      conds.push(
-        Prisma.sql`EXISTS (
-          SELECT 1 FROM customers c2
-          WHERE c2.id = ro."customerId"
-            AND (c2.name ILIKE ${kw} OR c2.code ILIKE ${kw} OR c2."contactNumber" ILIKE ${kw})
-        )`,
-      );
-    }
+    const search = this.customerSearchSql(query, Prisma.sql`ro."customerId"`);
+    if (search) conds.push(search);
     // Chỉ tính KH đang hoạt động — đồng bộ điều kiện isActive ở Lv1/Lv2.
     conds.push(
       Prisma.sql`EXISTS (
@@ -367,6 +392,7 @@ export class CustomerReportsService {
   // CHART (Top N)
   // ═══════════════════════════════════════════════════════════════════════════
   async getChart(query: CustomerReportQueryDto): Promise<CustomerChartRow[]> {
+    query = await this.withCustomerSearch(query);
     const viewType: CustomerViewType = query.viewType || 'CustomerBySale';
     switch (viewType) {
       case 'CustomerByProfit':
@@ -608,6 +634,7 @@ export class CustomerReportsService {
   // PREVIEW (bảng tổng hợp theo KH — Lv1)
   // ═══════════════════════════════════════════════════════════════════════════
   async getPreview(query: CustomerReportQueryDto) {
+    query = await this.withCustomerSearch(query);
     const viewType: CustomerViewType = query.viewType || 'CustomerBySale';
 
     if (viewType === 'CustomerDebt') {
@@ -723,6 +750,7 @@ export class CustomerReportsService {
   // DEBT Lv2: danh sách KH trong 1 nhóm rank (rankStart..rankEnd)
   // ═══════════════════════════════════════════════════════════════════════════
   async getDebtCustomers(query: CustomerReportQueryDto) {
+    query = await this.withCustomerSearch(query);
     const legacy = await this.reportsService.getCustomerDebtPreview({
       ...this.toReportQuery(query),
       page: 1,
@@ -757,6 +785,7 @@ export class CustomerReportsService {
   // DEBT Lv3: chi tiết phát sinh công nợ của 1 KH
   // ═══════════════════════════════════════════════════════════════════════════
   async getDebtDocuments(query: CustomerReportQueryDto) {
+    query = await this.withCustomerSearch(query);
     if (!query.customerId) {
       throw new BadRequestException('Thiếu customerId');
     }
@@ -910,6 +939,7 @@ export class CustomerReportsService {
   // PRODUCTS Lv2: sản phẩm 1 KH đã mua (CustomerByProduct drilldown)
   // ═══════════════════════════════════════════════════════════════════════════
   async getCustomerProducts(query: CustomerReportQueryDto) {
+    query = await this.withCustomerSearch(query);
     const where = this.buildDetailWhereSql(query);
     const page = query.page || 1;
     const limit = query.limit || 20;
@@ -984,6 +1014,7 @@ export class CustomerReportsService {
   // bằng con số ở Lv1: SUM(grandTotal) − hàng trả = doanh thu thuần.
   // Chi tiết sản phẩm của từng hóa đơn xem ở view "Hàng bán theo khách".
   async getCustomerSaleInvoices(query: CustomerReportQueryDto) {
+    query = await this.withCustomerSearch(query);
     const page = query.page || 1;
     const limit = query.limit || 20;
     const offset = (page - 1) * limit;
@@ -1089,6 +1120,7 @@ export class CustomerReportsService {
   // SHIPPING INVOICES Lv2: danh sách HÓA ĐƠN + phí ship của 1 KH
   // ═══════════════════════════════════════════════════════════════════════════
   async getCustomerShippingInvoices(query: CustomerReportQueryDto) {
+    query = await this.withCustomerSearch(query);
     const page = query.page || 1;
     const limit = query.limit || 20;
     const offset = (page - 1) * limit;
@@ -1164,6 +1196,7 @@ export class CustomerReportsService {
   // INVOICES Lv2: dòng hóa đơn của 1 KH (Sale / Profit / Product)
   // ═══════════════════════════════════════════════════════════════════════════
   async getCustomerInvoices(query: CustomerReportQueryDto) {
+    query = await this.withCustomerSearch(query);
     const where = this.buildDetailWhereSql(query);
     const page = query.page || 1;
     const limit = query.limit || 20;
@@ -1260,6 +1293,7 @@ export class CustomerReportsService {
   // EXPORT EXCEL — bảng tổng hợp (overview) theo ViewType
   // ═══════════════════════════════════════════════════════════════════════════
   async exportExcel(query: CustomerReportQueryDto, res: Response) {
+    query = await this.withCustomerSearch(query);
     const viewType: CustomerViewType = query.viewType || 'CustomerBySale';
     // Lấy toàn bộ theo filter (bỏ limit/top).
     const fullQuery = { ...query, limit: 1000000, top: undefined };
@@ -1417,6 +1451,7 @@ export class CustomerReportsService {
   // EXPORT EXCEL — chi tiết dòng hóa đơn (Sale/Profit/Product)
   // ═══════════════════════════════════════════════════════════════════════════
   async exportCustomerInvoices(query: CustomerReportQueryDto, res: Response) {
+    query = await this.withCustomerSearch(query);
     const result = await this.getCustomerInvoices({
       ...query,
       page: 1,
@@ -1494,6 +1529,7 @@ export class CustomerReportsService {
     query: CustomerReportQueryDto,
     res: Response,
   ) {
+    query = await this.withCustomerSearch(query);
     const result = await this.getCustomerSaleInvoices({
       ...query,
       page: 1,
@@ -1580,6 +1616,7 @@ export class CustomerReportsService {
     query: CustomerReportQueryDto,
     res: Response,
   ) {
+    query = await this.withCustomerSearch(query);
     const result = await this.getCustomerShippingInvoices({
       ...query,
       page: 1,
@@ -1648,6 +1685,7 @@ export class CustomerReportsService {
   // EXPORT EXCEL — chi tiết công nợ 1 KH (Debt Lv3)
   // ═══════════════════════════════════════════════════════════════════════════
   async exportDebtDocuments(query: CustomerReportQueryDto, res: Response) {
+    query = await this.withCustomerSearch(query);
     const result = await this.getDebtDocuments(query);
 
     const workbook = new ExcelJS.stream.xlsx.WorkbookWriter({
@@ -1708,6 +1746,7 @@ export class CustomerReportsService {
   // EXPORT EXCEL — chi tiết công nợ TOÀN BỘ KH (hierarchical, tái dùng legacy)
   // ═══════════════════════════════════════════════════════════════════════════
   async exportDebtDetail(query: CustomerReportQueryDto, res: Response) {
+    query = await this.withCustomerSearch(query);
     await this.reportsService.exportCustomerDebt(
       this.toReportQuery(query),
       res,

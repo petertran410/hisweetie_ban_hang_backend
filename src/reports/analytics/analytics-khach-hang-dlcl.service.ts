@@ -55,6 +55,8 @@ const BIEN_TM_CUSTOMER_TYPE = 'Khách buôn';
 const BIEN_TM_PRODUCT_TYPE = 'Hàng thương hiệu';
 const CUSTOMER_TYPES = ['Khách buôn', 'Khách chuỗi', 'Khách lẻ'];
 const DETAIL_LIMIT = 3000;
+/** Danh sách hóa đơn của 1 hàng (invoicesOf). */
+const ROW_INVOICE_LIMIT = 5000;
 /** Xuất Excel (full): lấy đủ dòng chi tiết, chặn trên để không vượt giới hạn 1 sheet. */
 const DETAIL_EXPORT_LIMIT = 200_000;
 /** Cột của bảng chi tiết (tableEx) — thứ tự phần tử trong mỗi dòng trả về. */
@@ -371,6 +373,13 @@ export class AnalyticsKhachHangDlclService {
     const metric = q.metric ?? 'amount';
     const grid = this.monthGrid(q.year, p);
     const opts: CteOpts = { program, reps: true };
+    if (q.invoicesOf !== undefined) {
+      const ctes = await this.ctes(q, this.base.periodCond(p), opts);
+      return {
+        ...this.periodInfo(p, q),
+        ...(await this.rowInvoices(ctes, p, 'repParent', q.invoicesOf)),
+      };
+    }
     const pf = this.productFiltered(q, opts);
     const ctes = await this.ctes(q, this.bucketSql(grid.buckets).cond, opts);
     const need = needFor(metric, { orders: true });
@@ -439,6 +448,13 @@ export class AnalyticsKhachHangDlclService {
     const metric = q.metric ?? 'amount';
     const grid = this.monthGrid(q.year, p);
     const opts: CteOpts = { program, reps: true };
+    if (q.invoicesOf !== undefined) {
+      const ctes = await this.ctes(q, this.base.periodCond(p), opts);
+      return {
+        ...this.periodInfo(p, q),
+        ...(await this.rowInvoices(ctes, p, 'repCustomer', q.invoicesOf)),
+      };
+    }
     const pf = this.productFiltered(q, opts);
     const need = needFor(metric);
     const [ctes, pieCtes] = await Promise.all([
@@ -518,6 +534,13 @@ export class AnalyticsKhachHangDlclService {
     const metric = q.metric ?? 'amount';
     const grid = this.monthGrid(q.year, p);
     const opts: CteOpts = { program, reps: true };
+    if (q.invoicesOf !== undefined) {
+      const ctes = await this.ctes(q, this.base.periodCond(p), opts);
+      return {
+        ...this.periodInfo(p, q),
+        ...(await this.rowInvoices(ctes, p, 'repParent', q.invoicesOf)),
+      };
+    }
     const pf = this.productFiltered(q, opts);
     const ctes = await this.ctes(q, this.bucketSql(grid.buckets).cond, opts);
     const need = needFor(metric);
@@ -1610,6 +1633,48 @@ export class AnalyticsKhachHangDlclService {
   }
 
   /** Bảng chi tiết (tableEx): từng dòng hàng của hoá đơn trong kỳ. */
+  /**
+   * Hóa đơn của 1 hàng bảng theo khách (bấm biểu tượng hóa đơn ở trang ĐLCL): cùng bộ lọc và kỳ
+   * của trang, tiền hàng = dòng hàng khớp bộ lọc (cộng lại bằng cột Tổng của hàng đó).
+   */
+  private async rowInvoices(
+    ctes: Prisma.Sql,
+    p: CurrentPeriod,
+    dim: DimName,
+    label: string,
+  ) {
+    const key = DIM_SQL[dim];
+    const match =
+      label === BLANK
+        ? Prisma.sql`${key} IS NULL`
+        : Prisma.sql`${key} = ${label}`;
+    const rows = await this.base.q<Record<string, unknown>[]>(Prisma.sql`
+      WITH ${ctes}
+      SELECT x.d::text AS d, x.code, x.customer_code, x.customer_name, x.rep,
+             COALESCE(SUM(x.quantity), 0)::float8 AS quantity,
+             SUM(x.sub_total) FILTER (WHERE x.ok)::float8 AS amount,
+             COUNT(*) OVER ()::int AS n
+      FROM ln x
+      WHERE ${this.base.periodCond(p)} AND ${match}
+      GROUP BY 1, 2, 3, 4, 5
+      ORDER BY 1 DESC, 2 DESC
+      LIMIT ${ROW_INVOICE_LIMIT}`);
+    const count = rows.length ? Number(rows[0].n) : 0;
+    return {
+      count,
+      truncated: count > rows.length,
+      invoices: rows.map((r) => ({
+        date: String(r.d),
+        code: String(r.code),
+        customerCode: (r.customer_code as string | null) ?? null,
+        customerName: (r.customer_name as string | null) ?? null,
+        representative: (r.rep as string | null) ?? null,
+        quantity: Number(r.quantity),
+        amount: r.amount === null ? null : Number(r.amount),
+      })),
+    };
+  }
+
   private async detail(ctes: Prisma.Sql, p: CurrentPeriod, full?: boolean) {
     const rows = await this.base.q<Record<string, unknown>[]>(Prisma.sql`
       WITH ${ctes}
