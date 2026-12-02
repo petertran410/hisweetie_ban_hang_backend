@@ -677,7 +677,8 @@ export class AnalyticsReportsService implements OnApplicationBootstrap {
   async baseCtes(
     q: AnalyticsBusinessQueryDto,
     dateCond: Prisma.Sql,
-    opts: { kpiRules?: boolean } = {},
+    /** extraCustomers: câu SELECT mã khách cần thêm vào CTE cust (vd khách chỉ có phiếu trả). */
+    opts: { kpiRules?: boolean; extraCustomers?: Prisma.Sql } = {},
   ): Promise<Prisma.Sql> {
     const lake = await this.dataLakeReady();
     const kpi = opts.kpiRules ? await this.kpiRules() : KPI_RULES_OFF;
@@ -788,7 +789,11 @@ export class AnalyticsReportsService implements OnApplicationBootstrap {
       ),
       ${this.inactiveLineCtes('inv_rng', lake)},
       inv_raw AS (${this.activeInvoiceSelect('inv_rng', lake, ['id', 'code', 'd', 'total', 'ok', 'customer_code', 'is_new', 'team_id', 'team_name', 'owner_name'])}),
-      ${this.custCte(Prisma.sql`c.code IN (SELECT customer_code FROM inv_raw WHERE customer_code IS NOT NULL)`)},
+      ${this.custCte(
+        opts.extraCustomers
+          ? Prisma.sql`(c.code IN (SELECT customer_code FROM inv_raw WHERE customer_code IS NOT NULL) OR c.code IN (${opts.extraCustomers}))`
+          : Prisma.sql`c.code IN (SELECT customer_code FROM inv_raw WHERE customer_code IS NOT NULL)`,
+      )},
       invx AS (
         SELECT x.*, cu.parent_name, cu.customer_type, cu.is_vip, cu.region
         FROM inv_raw x
