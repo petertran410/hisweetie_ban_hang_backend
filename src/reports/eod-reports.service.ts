@@ -1,6 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import { utcTs } from '../common/sql-time';
 import { EodReportQueryDto, EodViewType } from './dto';
 import { RETURN_ORDER_STATUS } from '../return-orders/dto';
 import * as ExcelJS from 'exceljs';
@@ -46,8 +47,8 @@ export class EodReportsService {
 
     const invWhere: Prisma.Sql[] = [
       Prisma.sql`i.status NOT IN (2, 8)`,
-      Prisma.sql`i."purchaseDate" >= ${start}`,
-      Prisma.sql`i."purchaseDate" <= ${end}`,
+      Prisma.sql`i."purchaseDate" >= ${utcTs(start)}`,
+      Prisma.sql`i."purchaseDate" <= ${utcTs(end)}`,
     ];
     if (branch) invWhere.push(Prisma.sql`i."branchId" = ${branch}`);
     const invW = Prisma.join(invWhere, ' AND ');
@@ -59,8 +60,8 @@ export class EodReportsService {
 
     const retWhere: Prisma.Sql[] = [
       Prisma.sql`ro.status IN (${RETURN_ORDER_STATUS.STOCK_RECEIVED}, ${RETURN_ORDER_STATUS.COMPLETED})`,
-      Prisma.sql`ro."createdAt" >= ${start}`,
-      Prisma.sql`ro."createdAt" <= ${end}`,
+      Prisma.sql`ro."createdAt" >= ${utcTs(start)}`,
+      Prisma.sql`ro."createdAt" <= ${utcTs(end)}`,
     ];
     if (branch) retWhere.push(Prisma.sql`ro."branchId" = ${branch}`);
     const retW = Prisma.join(retWhere, ' AND ');
@@ -71,8 +72,8 @@ export class EodReportsService {
 
     const cashWhere: Prisma.Sql[] = [
       Prisma.sql`cf.status <> 2`,
-      Prisma.sql`cf."transDate" >= ${start}`,
-      Prisma.sql`cf."transDate" <= ${end}`,
+      Prisma.sql`cf."transDate" >= ${utcTs(start)}`,
+      Prisma.sql`cf."transDate" <= ${utcTs(end)}`,
     ];
     if (branch) cashWhere.push(Prisma.sql`cf."branchId" = ${branch}`);
     const cashW = Prisma.join(cashWhere, ' AND ');
@@ -85,8 +86,8 @@ export class EodReportsService {
 
     const poWhere: Prisma.Sql[] = [
       Prisma.sql`po.status <> 2`,
-      Prisma.sql`po."purchaseDate" >= ${start}`,
-      Prisma.sql`po."purchaseDate" <= ${end}`,
+      Prisma.sql`po."purchaseDate" >= ${utcTs(start)}`,
+      Prisma.sql`po."purchaseDate" <= ${utcTs(end)}`,
     ];
     if (branch) poWhere.push(Prisma.sql`po."branchId" = ${branch}`);
     const poW = Prisma.join(poWhere, ' AND ');
@@ -129,8 +130,8 @@ export class EodReportsService {
     const offset = (page - 1) * limit;
     const conds: Prisma.Sql[] = [
       Prisma.sql`i.status NOT IN (2, 8)`,
-      Prisma.sql`i."purchaseDate" >= ${start}`,
-      Prisma.sql`i."purchaseDate" <= ${end}`,
+      Prisma.sql`i."purchaseDate" >= ${utcTs(start)}`,
+      Prisma.sql`i."purchaseDate" <= ${utcTs(end)}`,
     ];
     if (query.branchId)
       conds.push(Prisma.sql`i."branchId" = ${query.branchId}`);
@@ -182,8 +183,8 @@ export class EodReportsService {
     const offset = (page - 1) * limit;
     const conds: Prisma.Sql[] = [
       Prisma.sql`cf.status <> 2`,
-      Prisma.sql`cf."transDate" >= ${start}`,
-      Prisma.sql`cf."transDate" <= ${end}`,
+      Prisma.sql`cf."transDate" >= ${utcTs(start)}`,
+      Prisma.sql`cf."transDate" <= ${utcTs(end)}`,
     ];
     if (query.branchId)
       conds.push(Prisma.sql`cf."branchId" = ${query.branchId}`);
@@ -235,8 +236,8 @@ export class EodReportsService {
     const { start, end } = this.dayWindow(query.date);
     const conds: Prisma.Sql[] = [
       Prisma.sql`i.status NOT IN (2, 8)`,
-      Prisma.sql`i."purchaseDate" >= ${start}`,
-      Prisma.sql`i."purchaseDate" <= ${end}`,
+      Prisma.sql`i."purchaseDate" >= ${utcTs(start)}`,
+      Prisma.sql`i."purchaseDate" <= ${utcTs(end)}`,
     ];
     if (query.branchId)
       conds.push(Prisma.sql`i."branchId" = ${query.branchId}`);

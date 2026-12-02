@@ -989,11 +989,15 @@ export class InvoicesService {
       }
       if (where.purchaseDate?.gte) {
         sqlParams.push(where.purchaseDate.gte);
-        sqlConditions.push(`i."purchaseDate" >= $${sqlParams.length}`);
+        sqlConditions.push(
+          `i."purchaseDate" >= ($${sqlParams.length}::timestamptz AT TIME ZONE 'UTC')`,
+        );
       }
       if (where.purchaseDate?.lte) {
         sqlParams.push(where.purchaseDate.lte);
-        sqlConditions.push(`i."purchaseDate" <= $${sqlParams.length}`);
+        sqlConditions.push(
+          `i."purchaseDate" <= ($${sqlParams.length}::timestamptz AT TIME ZONE 'UTC')`,
+        );
       }
       if (where.details?.some?.product?.cargoType === 'COLD') {
         sqlConditions.push(`
@@ -1009,11 +1013,15 @@ export class InvoicesService {
       }
       if (where.createdAt?.gte) {
         sqlParams.push(where.createdAt.gte);
-        sqlConditions.push(`i."createdAt" >= $${sqlParams.length}`);
+        sqlConditions.push(
+          `i."createdAt" >= ($${sqlParams.length}::timestamptz AT TIME ZONE 'UTC')`,
+        );
       }
       if (where.createdAt?.lte) {
         sqlParams.push(where.createdAt.lte);
-        sqlConditions.push(`i."createdAt" <= $${sqlParams.length}`);
+        sqlConditions.push(
+          `i."createdAt" <= ($${sqlParams.length}::timestamptz AT TIME ZONE 'UTC')`,
+        );
       }
       if (where.soldById !== undefined) {
         if (where.soldById?.in) {

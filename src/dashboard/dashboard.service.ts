@@ -1,6 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import { utcTs } from '../common/sql-time';
 import {
   localBucketLabel,
   ratePct,
@@ -225,8 +226,8 @@ export class DashboardService {
       INNER JOIN invoices i ON id."invoiceId" = i.id
       INNER JOIN branches b ON b.id = i."branchId" AND b."isActive" = true
       LEFT JOIN inventories inv ON inv."productId" = id."productId" AND inv."branchId" = i."branchId"
-      WHERE i."purchaseDate" >= ${start}
-        AND i."purchaseDate" <= ${end}
+      WHERE i."purchaseDate" >= ${utcTs(start)}
+        AND i."purchaseDate" <= ${utcTs(end)}
         AND i.status NOT IN (2, 8)
         ${branchId ? Prisma.sql`AND i."branchId" = ${branchId}` : Prisma.empty}
     `;
@@ -439,8 +440,8 @@ export class DashboardService {
         COUNT(*)::int AS "invoiceCount"
       FROM invoices i
       INNER JOIN customers c ON c.id = i."customerId"
-      WHERE i."purchaseDate" >= ${w.start}
-        AND i."purchaseDate" <= ${w.end}
+      WHERE i."purchaseDate" >= ${utcTs(w.start)}
+        AND i."purchaseDate" <= ${utcTs(w.end)}
         AND i.status NOT IN (2, 8)
         ${branchId ? Prisma.sql`AND i."branchId" = ${branchId}` : Prisma.empty}
       GROUP BY c.id, c.code, c.name
@@ -647,8 +648,8 @@ export class DashboardService {
       INNER JOIN invoices i ON d."invoiceId" = i.id
       INNER JOIN products p ON p.id = d."productId"
       LEFT JOIN inventories inv ON inv."productId" = d."productId" AND inv."branchId" = i."branchId"
-      WHERE i."purchaseDate" >= ${w.start}
-        AND i."purchaseDate" <= ${w.end}
+      WHERE i."purchaseDate" >= ${utcTs(w.start)}
+        AND i."purchaseDate" <= ${utcTs(w.end)}
         AND i.status NOT IN (2, 8)
         ${branchFilter}
         ${catFilter}
@@ -694,7 +695,7 @@ export class DashboardService {
 
     const rows = await this.prisma.$queryRaw<any[]>`
       SELECT
-        date_trunc(${trunc}, i."purchaseDate") AS bucket,
+        date_trunc(${trunc}, ${this.vnTime(Prisma.sql`i."purchaseDate"`)}) AS bucket,
         SUM(i."grandTotal")::float8 AS revenue,
         COALESCE(SUM(li.cogs), 0)::float8 AS cogs
       FROM invoices i
@@ -705,8 +706,8 @@ export class DashboardService {
           ON inv."productId" = d."productId" AND inv."branchId" = i."branchId"
         WHERE d."invoiceId" = i.id
       ) li ON true
-      WHERE i."purchaseDate" >= ${w.start}
-        AND i."purchaseDate" <= ${w.end}
+      WHERE i."purchaseDate" >= ${utcTs(w.start)}
+        AND i."purchaseDate" <= ${utcTs(w.end)}
         AND i.status NOT IN (2, 8)
         ${branchFilter}
       GROUP BY bucket
@@ -715,16 +716,16 @@ export class DashboardService {
 
     const fmt = (d: Date): string => {
       const dt = new Date(d);
-      if (trunc === 'hour') return String(dt.getHours()).padStart(2, '0');
+      if (trunc === 'hour') return String(dt.getUTCHours()).padStart(2, '0');
       if (trunc === 'month') {
-        return `${String(dt.getMonth() + 1).padStart(2, '0')}/${dt.getFullYear()}`;
+        return `${String(dt.getUTCMonth() + 1).padStart(2, '0')}/${dt.getUTCFullYear()}`;
       }
       if (range === 'week') {
-        return ['CN', 'T2', 'T3', 'T4', 'T5', 'T6', 'T7'][dt.getDay()];
+        return ['CN', 'T2', 'T3', 'T4', 'T5', 'T6', 'T7'][dt.getUTCDay()];
       }
       // month → theo ngày: dd/MM
-      return `${String(dt.getDate()).padStart(2, '0')}/${String(
-        dt.getMonth() + 1,
+      return `${String(dt.getUTCDate()).padStart(2, '0')}/${String(
+        dt.getUTCMonth() + 1,
       ).padStart(2, '0')}`;
     };
 
@@ -761,8 +762,8 @@ export class DashboardService {
       FROM invoice_details d
       INNER JOIN invoices i ON d."invoiceId" = i.id
       INNER JOIN products p ON p.id = d."productId"
-      WHERE i."purchaseDate" >= ${w.start}
-        AND i."purchaseDate" <= ${w.end}
+      WHERE i."purchaseDate" >= ${utcTs(w.start)}
+        AND i."purchaseDate" <= ${utcTs(w.end)}
         AND i.status NOT IN (2, 8)
         ${branchFilter}
       GROUP BY COALESCE(NULLIF(${dimCol}, ''), 'Khác')
@@ -811,7 +812,7 @@ export class DashboardService {
       SELECT
         i."branchId" AS "branchId",
         b.name AS "branchName",
-        date_trunc(${trunc}, i."purchaseDate") AS bucket,
+        date_trunc(${trunc}, ${this.vnTime(Prisma.sql`i."purchaseDate"`)}) AS bucket,
         ${valueCol}::float8 AS value
       FROM invoices i
       INNER JOIN branches b ON b.id = i."branchId" AND b."isActive" = true
@@ -822,8 +823,8 @@ export class DashboardService {
           ON inv."productId" = d."productId" AND inv."branchId" = i."branchId"
         WHERE d."invoiceId" = i.id
       ) li ON true
-      WHERE i."purchaseDate" >= ${w.start}
-        AND i."purchaseDate" <= ${w.end}
+      WHERE i."purchaseDate" >= ${utcTs(w.start)}
+        AND i."purchaseDate" <= ${utcTs(w.end)}
         AND i.status NOT IN (2, 8)
       GROUP BY i."branchId", b.name, bucket
       ORDER BY bucket ASC
@@ -831,18 +832,18 @@ export class DashboardService {
 
     const fmt = (d: Date): string => {
       const dt = new Date(d);
-      if (trunc === 'hour') return String(dt.getHours()).padStart(2, '0');
+      if (trunc === 'hour') return String(dt.getUTCHours()).padStart(2, '0');
       if (trunc === 'month') {
-        return `${String(dt.getMonth() + 1).padStart(2, '0')}/${dt.getFullYear()}`;
+        return `${String(dt.getUTCMonth() + 1).padStart(2, '0')}/${dt.getUTCFullYear()}`;
       }
       // Khoảng tùy chọn có thể dài hơn 1 tuần → nhãn ngày dd/MM để không trùng thứ.
       if (trunc === 'day' && period !== 'custom') {
-        return ['CN', 'T2', 'T3', 'T4', 'T5', 'T6', 'T7'][dt.getDay()];
+        return ['CN', 'T2', 'T3', 'T4', 'T5', 'T6', 'T7'][dt.getUTCDay()];
       }
       // Bucket tuần: nhãn = ngày thứ Hai đầu tuần (dd/MM) — tránh trùng nhãn
       // khi khoảng thời gian vắt qua 2 tháng (vd 30 ngày).
-      return `${String(dt.getDate()).padStart(2, '0')}/${String(
-        dt.getMonth() + 1,
+      return `${String(dt.getUTCDate()).padStart(2, '0')}/${String(
+        dt.getUTCMonth() + 1,
       ).padStart(2, '0')}`;
     };
 
@@ -892,7 +893,7 @@ export class DashboardService {
       ? Prisma.sql`AND i."branchId" = ${branchId}`
       : Prisma.empty;
     const windowFilter = w
-      ? Prisma.sql`AND i."purchaseDate" >= ${w.start} AND i."purchaseDate" <= ${w.end}`
+      ? Prisma.sql`AND i."purchaseDate" >= ${utcTs(w.start)} AND i."purchaseDate" <= ${utcTs(w.end)}`
       : Prisma.empty;
 
     const [customerDebt, codResult, agingRows] = await Promise.all([
@@ -950,9 +951,9 @@ export class DashboardService {
             ON s.cid = c.id
         )
         SELECT
-          COALESCE(SUM(i.a) FILTER (WHERE (now()::date - i."purchaseDate"::date) <= 0), 0)::float8 AS in_term,
-          COALESCE(SUM(i.a) FILTER (WHERE (now()::date - i."purchaseDate"::date) BETWEEN 1 AND 30), 0)::float8 AS d30,
-          COALESCE(SUM(i.a) FILTER (WHERE (now()::date - i."purchaseDate"::date) > 30), 0)::float8 AS over30,
+          COALESCE(SUM(i.a) FILTER (WHERE ((now() AT TIME ZONE 'Asia/Ho_Chi_Minh')::date - ${this.vnTime(Prisma.sql`i."purchaseDate"`)}::date) <= 0), 0)::float8 AS in_term,
+          COALESCE(SUM(i.a) FILTER (WHERE ((now() AT TIME ZONE 'Asia/Ho_Chi_Minh')::date - ${this.vnTime(Prisma.sql`i."purchaseDate"`)}::date) BETWEEN 1 AND 30), 0)::float8 AS d30,
+          COALESCE(SUM(i.a) FILTER (WHERE ((now() AT TIME ZONE 'Asia/Ho_Chi_Minh')::date - ${this.vnTime(Prisma.sql`i."purchaseDate"`)}::date) > 30), 0)::float8 AS over30,
           COALESCE(SUM(i.a), 0)::float8 AS allocated,
           COUNT(*)::int AS cnt,
           (SELECT amt FROM leftover)::float8 AS leftover
@@ -1289,8 +1290,8 @@ export class DashboardService {
           COUNT(*)::int AS cnt
         FROM cash_flows cf
         WHERE cf.status <> 2
-          AND cf."transDate" >= ${w.start}
-          AND cf."transDate" <= ${w.end}
+          AND cf."transDate" >= ${utcTs(w.start)}
+          AND cf."transDate" <= ${utcTs(w.end)}
           ${branchFilter}
         GROUP BY bucket
         ORDER BY bucket ASC
@@ -1303,8 +1304,8 @@ export class DashboardService {
         LEFT JOIN cash_flow_groups g ON g.id = cf."cashFlowGroupId"
         WHERE cf.status <> 2
           AND cf."isReceipt" = false
-          AND cf."transDate" >= ${w.start}
-          AND cf."transDate" <= ${w.end}
+          AND cf."transDate" >= ${utcTs(w.start)}
+          AND cf."transDate" <= ${utcTs(w.end)}
           ${branchFilter}
         GROUP BY COALESCE(g.name, 'Khác')
         ORDER BY amount DESC
@@ -1348,8 +1349,8 @@ export class DashboardService {
         COUNT(*)::int AS cnt
       FROM invoices i
       LEFT JOIN users u ON u.id = i."soldById"
-      WHERE i."purchaseDate" >= ${w.start}
-        AND i."purchaseDate" <= ${w.end}
+      WHERE i."purchaseDate" >= ${utcTs(w.start)}
+        AND i."purchaseDate" <= ${utcTs(w.end)}
         AND i.status NOT IN (2, 8)
         ${branchId ? Prisma.sql`AND i."branchId" = ${branchId}` : Prisma.empty}
       GROUP BY u.id, u.name
@@ -1379,8 +1380,8 @@ export class DashboardService {
         COUNT(*)::int AS cnt
       FROM invoices i
       LEFT JOIN sale_channels sc ON sc.id = i."saleChannelId"
-      WHERE i."purchaseDate" >= ${w.start}
-        AND i."purchaseDate" <= ${w.end}
+      WHERE i."purchaseDate" >= ${utcTs(w.start)}
+        AND i."purchaseDate" <= ${utcTs(w.end)}
         AND i.status NOT IN (2, 8)
         ${branchId ? Prisma.sql`AND i."branchId" = ${branchId}` : Prisma.empty}
       GROUP BY sc.id, sc.name
@@ -1416,8 +1417,8 @@ export class DashboardService {
         SUM(i."grandTotal")::float8 AS revenue,
         COUNT(*)::int AS cnt
       FROM invoices i
-      WHERE i."purchaseDate" >= ${w.start}
-        AND i."purchaseDate" <= ${w.end}
+      WHERE i."purchaseDate" >= ${utcTs(w.start)}
+        AND i."purchaseDate" <= ${utcTs(w.end)}
         AND i.status NOT IN (2, 8)
         ${branchId ? Prisma.sql`AND i."branchId" = ${branchId}` : Prisma.empty}
       GROUP BY dow, hour
@@ -1446,8 +1447,8 @@ export class DashboardService {
         SELECT COUNT(*)::int AS cnt, COALESCE(SUM(ro."totalReturnAmount"), 0)::float8 AS amount
         FROM return_orders ro
         WHERE ro.status IN (${Prisma.join(done)})
-          AND ro."createdAt" >= ${w.start}
-          AND ro."createdAt" <= ${w.end}
+          AND ro."createdAt" >= ${utcTs(w.start)}
+          AND ro."createdAt" <= ${utcTs(w.end)}
           ${roBranch}
       `,
       this.prisma.$queryRaw<[{ cnt: number }]>`
@@ -1478,8 +1479,8 @@ export class DashboardService {
         FROM return_order_details d
         INNER JOIN return_orders ro ON ro.id = d."returnOrderId"
         WHERE ro.status IN (${Prisma.join(done)})
-          AND ro."createdAt" >= ${w.start}
-          AND ro."createdAt" <= ${w.end}
+          AND ro."createdAt" >= ${utcTs(w.start)}
+          AND ro."createdAt" <= ${utcTs(w.end)}
           ${roBranch}
         GROUP BY d."productId", d."productCode", d."productName"
         ORDER BY amount DESC

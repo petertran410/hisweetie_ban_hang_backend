@@ -909,7 +909,7 @@ export class AnalyticsKinhDoanhService {
           WHERE p."isActive" AND EXISTS (SELECT 1 FROM invoice_details d WHERE d."productId" = p.id)
           ORDER BY p.code, p.id`,
       this.qr<{ v: string }[]>`
-          WITH ${this.base.custCte(Prisma.sql`c."isActive" AND c.id IN (SELECT DISTINCT "customerId" FROM invoices WHERE status <> 2 AND "purchaseDate" >= now() - interval '2 year')`)}
+          WITH ${this.base.custCte(Prisma.sql`c."isActive" AND c.id IN (SELECT DISTINCT "customerId" FROM invoices WHERE status <> 2 AND "purchaseDate" >= (now() AT TIME ZONE 'UTC') - interval '2 year')`)}
           SELECT DISTINCT parent_name AS v FROM cust WHERE parent_name IS NOT NULL ORDER BY 1`,
       this.qr<{ v: string }[]>`
           SELECT name AS v FROM customer_groups

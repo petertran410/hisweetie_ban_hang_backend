@@ -1,6 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import { utcTs } from '../common/sql-time';
 import { SupplierReportQueryDto, SupplierViewType } from './dto';
 import * as ExcelJS from 'exceljs';
 import { Response } from 'express';
@@ -27,9 +28,13 @@ export class SupplierReportsService {
   private buildPoWhereSql(query: SupplierReportQueryDto): Prisma.Sql {
     const conds: Prisma.Sql[] = [Prisma.sql`po.status <> 2`];
     if (query.fromDate)
-      conds.push(Prisma.sql`po."purchaseDate" >= ${new Date(query.fromDate)}`);
+      conds.push(
+        Prisma.sql`po."purchaseDate" >= ${utcTs(new Date(query.fromDate))}`,
+      );
     if (query.toDate)
-      conds.push(Prisma.sql`po."purchaseDate" <= ${new Date(query.toDate)}`);
+      conds.push(
+        Prisma.sql`po."purchaseDate" <= ${utcTs(new Date(query.toDate))}`,
+      );
     if (query.branchId)
       conds.push(Prisma.sql`po."branchId" = ${query.branchId}`);
     if (query.supplierId)
@@ -150,9 +155,13 @@ export class SupplierReportsService {
   ): Promise<SupplierChartRow[]> {
     const conds: Prisma.Sql[] = [Prisma.sql`sr.status <> 4`];
     if (query.fromDate)
-      conds.push(Prisma.sql`sr."createdAt" >= ${new Date(query.fromDate)}`);
+      conds.push(
+        Prisma.sql`sr."createdAt" >= ${utcTs(new Date(query.fromDate))}`,
+      );
     if (query.toDate)
-      conds.push(Prisma.sql`sr."createdAt" <= ${new Date(query.toDate)}`);
+      conds.push(
+        Prisma.sql`sr."createdAt" <= ${utcTs(new Date(query.toDate))}`,
+      );
     if (query.branchId)
       conds.push(Prisma.sql`sr."branchId" = ${query.branchId}`);
     if (query.supplierId)

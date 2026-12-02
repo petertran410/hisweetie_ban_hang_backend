@@ -12,6 +12,7 @@ import { Prisma } from '@prisma/client';
 import * as ExcelJS from 'exceljs';
 import { Response } from 'express';
 import { PrismaService } from '../prisma/prisma.service';
+import { utcTs } from '../common/sql-time';
 import { CashFlowsService } from '../cashflows/cashflows.service';
 import { ApprovalLifecycleService } from '../approval-lifecycle/approval-lifecycle.service';
 import {
@@ -2553,8 +2554,8 @@ export class InternalFinanceService {
       FROM lark_approval_instances
       WHERE form_kind = 'PHIEU_CHI'
         AND status = 'APPROVED'
-        AND completed_at >= ${FUEL_ADVANCE_FROM}
-        ${to ? Prisma.sql`AND completed_at < ${to}` : Prisma.empty}
+        AND completed_at >= ${utcTs(FUEL_ADVANCE_FROM)}
+        ${to ? Prisma.sql`AND completed_at < ${utcTs(to)}` : Prisma.empty}
         AND detail_snapshot->>'form' ILIKE ${FUEL_VOUCHER_FORM_HINT}`;
     const manual = await this.prisma.fuelAdvanceEntry.findMany({
       where: {

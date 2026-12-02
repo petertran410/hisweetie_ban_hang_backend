@@ -1,6 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
+import { utcTs } from '../../common/sql-time';
 import { SmaxApiService } from '../smax-api.service';
 import {
   periodLabel,
@@ -96,14 +97,14 @@ export class SmaxReportsService {
 
   private sendWhere(f: Filters, range: DateRange | null): Prisma.Sql {
     return Prisma.sql`a.action_code = 'SMAX_CHAT_SEND'
-      ${range ? Prisma.sql`AND a.created_at >= ${range.from} AND a.created_at <= ${range.to}` : Prisma.empty}
+      ${range ? Prisma.sql`AND a.created_at >= ${utcTs(range.from)} AND a.created_at <= ${utcTs(range.to)}` : Prisma.empty}
       ${f.userId ? Prisma.sql`AND a.user_id = ${f.userId}` : Prisma.empty}
       ${f.pagePids.length ? Prisma.sql`AND a.metadata->>'pagePid' IN (${Prisma.join(f.pagePids)})` : Prisma.empty}`;
   }
 
   private linkWhere(f: Filters, range: DateRange | null): Prisma.Sql {
     return Prisma.sql`TRUE
-      ${range ? Prisma.sql`AND z."createdAt" >= ${range.from} AND z."createdAt" <= ${range.to}` : Prisma.empty}
+      ${range ? Prisma.sql`AND z."createdAt" >= ${utcTs(range.from)} AND z."createdAt" <= ${utcTs(range.to)}` : Prisma.empty}
       ${f.userId ? Prisma.sql`AND z."createdById" = ${f.userId}` : Prisma.empty}
       ${f.pagePids.length ? Prisma.sql`AND z."pagePid" IN (${Prisma.join(f.pagePids)})` : Prisma.empty}`;
   }
@@ -170,7 +171,7 @@ export class SmaxReportsService {
       WITH buyers AS (
         SELECT DISTINCT i."customerId" AS id FROM invoices i
         WHERE i."customerId" IS NOT NULL AND ${this.invoiceWhere(f, actor)}
-          ${range ? Prisma.sql`AND i."purchaseDate" >= ${range.from} AND i."purchaseDate" <= ${range.to}` : Prisma.empty}
+          ${range ? Prisma.sql`AND i."purchaseDate" >= ${utcTs(range.from)} AND i."purchaseDate" <= ${utcTs(range.to)}` : Prisma.empty}
       )
       SELECT count(*)::int AS den,
         count(*) FILTER (WHERE EXISTS (
@@ -277,7 +278,7 @@ export class SmaxReportsService {
     const [r] = await this.prisma.$queryRaw<{ n: number }[]>`
       SELECT count(*)::int AS n FROM audit_logs a
       WHERE a.action_code = 'SMAX_DELIVERY_BOOKING'
-        ${f.range ? Prisma.sql`AND a.created_at >= ${f.range.from} AND a.created_at <= ${f.range.to}` : Prisma.empty}
+        ${f.range ? Prisma.sql`AND a.created_at >= ${utcTs(f.range.from)} AND a.created_at <= ${utcTs(f.range.to)}` : Prisma.empty}
         ${f.userId ? Prisma.sql`AND a.user_id = ${f.userId}` : Prisma.empty}
         ${f.pagePids.length ? Prisma.sql`AND a.metadata->>'pagePid' IN (${Prisma.join(f.pagePids)})` : Prisma.empty}`;
     return r.n;
