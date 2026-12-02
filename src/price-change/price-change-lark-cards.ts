@@ -1,10 +1,11 @@
 // Dựng card Lark (interactive) cho từng sự kiện của phiếu thay đổi giá; nút mở phiếu trên POS.
-import { cellDiff, toNum } from './price-change.calc';
+import { AppliedRow, cellDiff, toNum } from './price-change.calc';
 import type { CostLine, PriceLine } from './price-change.constants';
 import {
   actorText,
   buildTopicReplyPost,
   type TopicMention,
+  type TopicPost,
 } from '../lark-sync/lark-topic';
 
 export type PcNotifyKind =
@@ -61,6 +62,17 @@ export function fmtMoney(value: unknown): string {
 
 function fmtDate(value: Date): string {
   return value.toLocaleDateString('vi-VN', { timeZone: TZ });
+}
+
+function fmtDateTime(value: Date): string {
+  return value.toLocaleString('vi-VN', {
+    timeZone: TZ,
+    hour: '2-digit',
+    minute: '2-digit',
+    day: '2-digit',
+    month: '2-digit',
+    year: 'numeric',
+  });
 }
 
 function text(value: string | null | undefined): string {
@@ -130,15 +142,19 @@ function card(
     header: { title: { tag: 'plain_text', content: title }, template },
     elements: [
       { tag: 'div', text: { tag: 'lark_md', content } },
-      {
-        tag: 'action',
-        actions: buttons.map((b) => ({
-          tag: 'button',
-          text: { tag: 'plain_text', content: b.label },
-          type: 'primary',
-          url: b.url,
-        })),
-      },
+      ...(buttons.length
+        ? [
+            {
+              tag: 'action',
+              actions: buttons.map((b) => ({
+                tag: 'button',
+                text: { tag: 'plain_text', content: b.label },
+                type: 'primary',
+                url: b.url,
+              })),
+            },
+          ]
+        : []),
     ],
   };
 }
@@ -163,7 +179,7 @@ export function buildTicketCard(
       ask = 'Đề nghị Kế toán trưởng kiểm tra và duyệt thay đổi giá.';
       break;
     case 'TO_CEO':
-      title = 'CEO duyệt thay đổi giá vốn';
+      title = 'CEO duyệt thay đổi giá';
       ask = 'Kế toán trưởng đã duyệt. Đề nghị CEO duyệt thay đổi giá.';
       break;
     case 'TO_DATA':
@@ -207,6 +223,102 @@ export function buildTicketCard(
     body: `${t.code} — ${typeLabel(t)}, ${t.items.length} sản phẩm. ${ask}`.trim(),
     card: card(title, template, content, [{ label: button, url: ctx.link }]),
   };
+}
+
+// ───────────── Báo giá vốn đã thay đổi (chỉ để biết: không nút, không link) ─────────────
+
+export interface CostChangedInfo {
+  code: string;
+  createdByName?: string | null;
+  createdAt: Date;
+  note?: string | null;
+  appliedByName?: string | null;
+  appliedAt?: Date | null;
+}
+
+/** Tin Lark tối đa 30KB; tin này không có nút mở phiếu nên liệt kê nhiều nhất có thể. */
+const MAX_COST_BYTES = 20_000;
+/** Phần JSON bọc quanh mỗi dòng khi gửi (card: xuống dòng; post: thẻ text, tính cả ký tự thoát). */
+const CARD_LINE_BYTES = 8;
+const POST_LINE_BYTES = 95;
+
+const costChangeText = (c: AppliedRow['changes'][number]) =>
+  `${c.targetName}: ${c.before === null ? 'chưa có ' : ''}${changeText(c.before, c.after)}`;
+
+/** Các dòng của từng sản phẩm, dừng khi đầy tin rồi ghi "… và N sản phẩm khác". */
+function costLines(
+  rows: AppliedRow[],
+  lineOverhead: number,
+  linesOf: (r: AppliedRow) => string[],
+): string[] {
+  const out: string[] = [];
+  let bytes = 0;
+  let shown = 0;
+  for (const r of rows) {
+    const lines = linesOf(r);
+    for (const l of lines) bytes += Buffer.byteLength(l) + lineOverhead;
+    if (shown && bytes > MAX_COST_BYTES) break;
+    out.push(...lines);
+    shown++;
+  }
+  const more = rows.length - shown;
+  if (more > 0) out.push(`… và ${more} sản phẩm khác`);
+  return out;
+}
+
+const COST_CHANGED_TITLE = 'Thông báo giá vốn đã thay đổi';
+
+/** `rows` = các ô giá vốn đã đổi (costChangeRows). */
+export function buildCostChangedCard(
+  t: CostChangedInfo,
+  rows: AppliedRow[],
+): BuiltCard {
+  const blocks = costLines(rows, CARD_LINE_BYTES, (r) => [
+    `• **${r.code}** <font color='green'>${text(r.name)}</font>`,
+    ...r.changes.map((c) => `    ${costChangeText(c)}`),
+  ]);
+  const title = COST_CHANGED_TITLE;
+  const head = [
+    `**Mã phiếu:** ${t.code}`,
+    `**Người đề xuất:** ${text(t.createdByName)} — ${fmtDateTime(t.createdAt)}`,
+    `**Người áp dụng:** ${text(t.appliedByName)}${t.appliedAt ? ` — ${fmtDateTime(t.appliedAt)}` : ''}`,
+    `**Ghi chú:** ${text(t.note)}`,
+  ];
+  const first = rows[0];
+  const rest = rows.length - 1;
+  return {
+    title,
+    body: `${t.code} — ${first.code} ${first.name} · ${first.changes.map(costChangeText).join('; ')}${rest > 0 ? ` … và ${rest} sản phẩm khác` : ''}`,
+    card: card(
+      title,
+      'green',
+      `${head.join('\n')}\n\n${blocks.join('\n')}\n\nGiá vốn mới đã được áp dụng trên POS (${rows.length} sản phẩm).`,
+      [],
+    ),
+  };
+}
+
+/** Tin trong chủ đề của phiếu: tag người nhận, giá vốn cũ → mới; không có link. */
+export function buildCostChangedReply(
+  t: Pick<CostChangedInfo, 'appliedByName'>,
+  rows: AppliedRow[],
+  mentions: TopicMention[],
+): TopicPost {
+  const post = buildTopicReplyPost({
+    title: COST_CHANGED_TITLE,
+    mentions,
+    lines: [
+      `${actorText(t.appliedByName, 'Phòng Dữ Liệu')} đã áp dụng giá vốn mới trên POS (${rows.length} sản phẩm).`,
+      ...costLines(rows, POST_LINE_BYTES, (r) => [
+        `**${r.code}** ${text(r.name)}`,
+        ...r.changes.map((c) => `• ${costChangeText(c)}`),
+      ]),
+    ],
+    link: { label: 'Xem phiếu', url: '' },
+  });
+  // Chỉ để biết → bỏ hàng link cuối của khuôn chung
+  post.zh_cn.content.pop();
+  return post;
 }
 
 // ───────────── Nhắc việc hằng ngày (tin riêng, 1 tin / bước) ─────────────
@@ -296,8 +408,8 @@ export function buildGroupReply(kind: PcNotifyKind, ctx: GroupReplyContext) {
       ];
       break;
     case 'TO_CEO':
-      title = 'CEO duyệt thay đổi giá vốn';
-      lines = [`${by} đã duyệt.`, 'Đề nghị CEO duyệt thay đổi giá vốn.'];
+      title = 'CEO duyệt thay đổi giá';
+      lines = [`${by} đã duyệt.`, 'Đề nghị CEO duyệt thay đổi giá.'];
       break;
     case 'TO_DATA':
       title = 'Phòng Dữ Liệu áp dụng thay đổi giá';

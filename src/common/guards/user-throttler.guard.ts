@@ -1,6 +1,6 @@
 import { ExecutionContext, Injectable, Logger } from '@nestjs/common';
 import { ThrottlerGuard, ThrottlerLimitDetail } from '@nestjs/throttler';
-import { Request } from 'express';
+import type { Request, Response } from 'express';
 import { JwtService } from '@nestjs/jwt';
 import {
   ACCESS_TOKEN_VERIFY_OPTIONS,
@@ -69,6 +69,11 @@ export class UserThrottlerGuard extends ThrottlerGuard {
     detail: ThrottlerLimitDetail,
   ): Promise<void> {
     this.logThrottled(context, detail.tracker);
+    // Throttler đặt tên riêng chỉ gửi `Retry-After-<tên>`; FE đọc header chuẩn.
+    context
+      .switchToHttp()
+      .getResponse<Response>()
+      .header('Retry-After', String(detail.timeToBlockExpire));
     return super.throwThrottlingException(context, detail);
   }
 

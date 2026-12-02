@@ -20,22 +20,30 @@ import {
   KpiConfigListQueryDto,
   KpiIncomeRuleDto,
   KpiIncomeRuleUpdateDto,
+  KpiMonthDto,
   KpiProductMapDto,
   KpiProductMapUpdateDto,
   KpiProductTargetDto,
   KpiProductTargetUpdateDto,
-  KpiRepRuleDto,
-  KpiRepRuleUpdateDto,
   KpiRevenueTargetDto,
   KpiRevenueTargetUpdateDto,
+  KpiRuleDto,
+  KpiRulePreviewQueryDto,
+  KpiRuleUpdateDto,
   KpiSaleDailyQueryDto,
   KpiSaleOrderQueryDto,
   KpiSaleQueryDto,
+  KpiUnitDto,
+  KpiTargetYearDto,
+  KpiUnitOrderDto,
+  KpiUnitTargetsDto,
+  KpiUnitUpdateDto,
 } from './analytics-kpi-sale.dto';
 import {
   AnalyticsKpiSaleService,
   KpiViewer,
 } from './analytics-kpi-sale.service';
+import { AnalyticsKpiRulesService } from './analytics-kpi-rules.service';
 import {
   AnalyticsCacheInterceptor,
   AnalyticsCachePerUser,
@@ -54,7 +62,10 @@ const CONFIG = { key: 'reports:analytics_config' };
 @ReportPermission({ key: 'reports:analytics_kpi' })
 @Controller('reports/analytics/kpi-sale')
 export class AnalyticsKpiSaleController {
-  constructor(private readonly service: AnalyticsKpiSaleService) {}
+  constructor(
+    private readonly service: AnalyticsKpiSaleService,
+    private readonly rules: AnalyticsKpiRulesService,
+  ) {}
 
   @Get('options')
   @ApiOperation({ summary: 'KPI Sale: danh sách cho bộ lọc' })
@@ -158,33 +169,6 @@ export class AnalyticsKpiSaleController {
     return this.service.deleteConfig('product-targets', id);
   }
 
-  @Get('config/rep-rules')
-  @ReportPermission(CONFIG)
-  listRepRules() {
-    return this.service.listRepRules();
-  }
-
-  @Post('config/rep-rules')
-  @ReportPermission(CONFIG)
-  createRepRule(@Body() dto: KpiRepRuleDto) {
-    return this.service.createRepRule(dto);
-  }
-
-  @Patch('config/rep-rules/:id')
-  @ReportPermission(CONFIG)
-  updateRepRule(
-    @Param('id', ParseIntPipe) id: number,
-    @Body() dto: KpiRepRuleUpdateDto,
-  ) {
-    return this.service.updateRepRule(id, dto);
-  }
-
-  @Delete('config/rep-rules/:id')
-  @ReportPermission(CONFIG)
-  deleteRepRule(@Param('id', ParseIntPipe) id: number) {
-    return this.service.deleteConfig('rep-rules', id);
-  }
-
   @Get('config/income-rules')
   @ReportPermission(CONFIG)
   listIncomeRules() {
@@ -237,5 +221,118 @@ export class AnalyticsKpiSaleController {
   @ReportPermission(CONFIG)
   deleteProductMap(@Param('id', ParseIntPipe) id: number) {
     return this.service.deleteConfig('product-maps', id);
+  }
+
+  // ── Quy tắc tính KPI (từ 01/11/2026) ─────────────────────────────────────
+  @Get('config/rule-options')
+  @ReportPermission(CONFIG)
+  ruleOptions() {
+    return this.rules.options();
+  }
+
+  @Get('config/units')
+  @ReportPermission(CONFIG)
+  listUnits() {
+    return this.rules.list();
+  }
+
+  @Post('config/units')
+  @ReportPermission(CONFIG)
+  createUnit(@Body() dto: KpiUnitDto) {
+    return this.rules.createUnit(dto);
+  }
+
+  @Patch('config/units/order')
+  @ReportPermission(CONFIG)
+  reorderUnits(@Body() dto: KpiUnitOrderDto) {
+    return this.rules.reorderUnits(dto.ids);
+  }
+
+  @Patch('config/units/:id')
+  @ReportPermission(CONFIG)
+  updateUnit(
+    @Param('id', ParseIntPipe) id: number,
+    @Body() dto: KpiUnitUpdateDto,
+  ) {
+    return this.rules.updateUnit(id, dto);
+  }
+
+  @Get('config/unit-targets')
+  @ReportPermission(CONFIG)
+  unitTargets(@Query() q: KpiTargetYearDto) {
+    return this.rules.targets(q.year);
+  }
+
+  @Patch('config/units/:id/targets')
+  @ReportPermission(CONFIG)
+  saveUnitTargets(
+    @Param('id', ParseIntPipe) id: number,
+    @Body() dto: KpiUnitTargetsDto,
+  ) {
+    return this.rules.saveTargets(id, dto);
+  }
+
+  @Delete('config/units/:id')
+  @ReportPermission(CONFIG)
+  deleteUnit(@Param('id', ParseIntPipe) id: number) {
+    return this.rules.deleteUnit(id);
+  }
+
+  @Post('config/rules')
+  @ReportPermission(CONFIG)
+  createRule(@Body() dto: KpiRuleDto) {
+    return this.rules.createRule(dto);
+  }
+
+  @Patch('config/rules/:id')
+  @ReportPermission(CONFIG)
+  updateRule(
+    @Param('id', ParseIntPipe) id: number,
+    @Body() dto: KpiRuleUpdateDto,
+  ) {
+    return this.rules.updateRule(id, dto);
+  }
+
+  @Delete('config/rules/:id')
+  @ReportPermission(CONFIG)
+  deleteRule(@Param('id', ParseIntPipe) id: number) {
+    return this.rules.deleteRule(id);
+  }
+
+  @Get('config/rule-preview')
+  @ReportPermission(CONFIG)
+  previewRule(@Query() q: KpiRulePreviewQueryDto) {
+    return this.rules.preview(q);
+  }
+
+  @Get('config/rule-check')
+  @ReportPermission(CONFIG)
+  checkRules(@Query() q: KpiMonthDto) {
+    return this.rules.check(q.year, q.month);
+  }
+
+  // ── Chốt KPI tháng ───────────────────────────────────────────────────────
+  @Get('config/locks')
+  @ReportPermission(CONFIG)
+  listLocks() {
+    return this.rules.locks();
+  }
+
+  @Post('config/locks')
+  @ReportPermission(CONFIG)
+  lockMonth(
+    @Body() dto: KpiMonthDto,
+    @Request() req: { user?: { id?: number } },
+  ) {
+    return this.rules.lock(dto.year, dto.month, req.user?.id);
+  }
+
+  @Delete('config/locks/:year/:month')
+  @ReportPermission(CONFIG)
+  unlockMonth(
+    @Param('year', ParseIntPipe) year: number,
+    @Param('month', ParseIntPipe) month: number,
+  ) {
+    return this.rules.unlock(year, month);
   }
 }

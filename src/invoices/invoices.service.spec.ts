@@ -17,10 +17,7 @@ describe('InvoicesService findAll', () => {
           findMany: jest.fn().mockResolvedValue([invoice]),
           count: jest.fn().mockResolvedValue(1),
         },
-        $queryRawUnsafe: jest
-          .fn()
-          .mockResolvedValueOnce([{ count: 1n }])
-          .mockResolvedValueOnce([{ id: 1 }]),
+        $queryRawUnsafe: jest.fn().mockResolvedValue([{ id: 1 }]),
       };
       const service = new InvoicesService(
         prisma as any,

@@ -6,6 +6,7 @@ import {
 } from '@nestjs/common';
 import { Response } from 'express';
 import * as ExcelJS from 'exceljs';
+import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { CreateOrderDto, UpdateOrderDto, OrderQueryDto } from './dto';
 import { OrderItemDto, AppliedPromotionDto } from './dto';
@@ -40,6 +41,7 @@ import { createOrderPaymentInTx } from './order-payments.service';
 import { createOrderPaymentNoteInTx } from '../payment-notes/payment-notes.service';
 import { RealtimeService } from 'src/realtime/realtime.service';
 import { searchCustomerIds } from '../common/customer-search.util';
+import { roundMoney } from '../common/money.util';
 import { PromotionsService } from '../promotions/promotions.service';
 import {
   findOrderPriceWarningIds,
@@ -1353,6 +1355,14 @@ export class OrdersService {
       bankAccountIds,
       createdByIds,
       soldByIds,
+      orderCodeSearch,
+      productSearch,
+      deliveryCodeSearch,
+      invoiceCodeSearch,
+      descriptionSearch,
+      productNoteSearch,
+      customerGroupIds,
+      paymentStatus,
     } = query;
 
     const where: any = {};
@@ -1366,8 +1376,69 @@ export class OrdersService {
       where.OR = [
         { code: { contains: search, mode: 'insensitive' } },
         { customerId: { in: matchedIds.length > 0 ? matchedIds : [-1] } },
+        { description: { contains: search, mode: 'insensitive' } },
       ];
     }
+
+    // ── Tìm kiếm nâng cao ──
+    const contains = (value: string) => ({
+      contains: value,
+      mode: Prisma.QueryMode.insensitive,
+    });
+    const advanced: Prisma.OrderWhereInput = {};
+    if (orderCodeSearch) advanced.code = contains(orderCodeSearch);
+    if (descriptionSearch) advanced.description = contains(descriptionSearch);
+    // Sản phẩm + ghi chú hàng hóa phải khớp trên cùng một dòng hàng.
+    if (productSearch || productNoteSearch) {
+      advanced.items = {
+        some: {
+          ...(productSearch && {
+            OR: [
+              { productCode: contains(productSearch) },
+              { productName: contains(productSearch) },
+            ],
+          }),
+          ...(productNoteSearch && { note: contains(productNoteSearch) }),
+        },
+      };
+    }
+    // Mã hóa đơn + mã vận đơn phải khớp trên cùng một hóa đơn của đơn.
+    if (invoiceCodeSearch || deliveryCodeSearch) {
+      advanced.invoices = {
+        some: {
+          ...(invoiceCodeSearch && { code: contains(invoiceCodeSearch) }),
+          ...(deliveryCodeSearch && {
+            delivery: { deliveryCode: contains(deliveryCodeSearch) },
+          }),
+        },
+      };
+    }
+    if (customerGroupIds?.length) {
+      advanced.customer = {
+        customerGroupDetails: {
+          some: { customerGroupId: { in: customerGroupIds } },
+        },
+      };
+    }
+    // Trạng thái thanh toán: xét tiền đã thu trước, vì đơn hủy bị đưa debtAmount
+    // về 0 dù chưa thu đồng nào; cột paymentStatus không được cập nhật đủ. Ba
+    // nhóm không chồng nhau và phủ hết mọi đơn.
+    if (paymentStatus === 'unpaid') {
+      advanced.AND = [{ paidAmount: { lte: 0 }, grandTotal: { gt: 0 } }];
+    } else if (paymentStatus === 'partial') {
+      advanced.AND = [{ paidAmount: { gt: 0 }, debtAmount: { gt: 0 } }];
+    } else if (paymentStatus === 'paid') {
+      advanced.AND = [
+        {
+          OR: [
+            { paidAmount: { gt: 0 }, debtAmount: { lte: 0 } },
+            { paidAmount: { lte: 0 }, grandTotal: { lte: 0 } },
+          ],
+        },
+      ];
+    }
+    Object.assign(where, advanced);
+
     if (statuses && statuses.length > 0) {
       const statusNumbers = statuses.map((s) => convertStatusStringToNumber(s));
       where.status = { in: statusNumbers };
@@ -1518,7 +1589,8 @@ export class OrdersService {
         skip: effectiveSkip,
         take: effectiveLimit,
         select: ORDER_LIST_SELECT,
-        orderBy: { [sortField]: sortDir },
+        // Thêm id để các đơn trùng giá trị sort không bị lặp/sót khi sang trang.
+        orderBy: [{ [sortField]: sortDir }, { id: sortDir }],
       }),
       this.prisma.order.count({ where }),
       includeStatusCounts
@@ -1627,7 +1699,7 @@ export class OrdersService {
     sheet.columns = [
       { header: 'STT', key: 'stt', width: 6 },
       { header: 'Mã đặt hàng', key: 'code', width: 16 },
-      { header: 'Thời gian', key: 'orderDate', width: 18 },
+      { header: 'Thời gian mua hàng', key: 'orderDate', width: 18 },
       { header: 'Thời gian tạo', key: 'createdAt', width: 18 },
       { header: 'Chi nhánh', key: 'branchName', width: 18 },
       { header: 'Mã khách hàng', key: 'customerCode', width: 14 },
@@ -1671,7 +1743,8 @@ export class OrdersService {
         where,
         skip: cursor,
         take: BATCH_SIZE,
-        orderBy: { orderDate: 'desc' },
+        // id: trùng ngày vẫn có thứ tự cố định, file không lặp/sót dòng giữa các lô.
+        orderBy: [{ orderDate: 'desc' }, { id: 'desc' }],
         select: {
           id: true,
           code: true,
@@ -1785,7 +1858,7 @@ export class OrdersService {
     sheet.columns = [
       { header: 'STT', key: 'stt', width: 6 },
       { header: 'Mã đặt hàng', key: 'code', width: 16 },
-      { header: 'Thời gian', key: 'orderDate', width: 18 },
+      { header: 'Thời gian mua hàng', key: 'orderDate', width: 18 },
       { header: 'Thời gian tạo', key: 'createdAt', width: 18 },
       { header: 'Chi nhánh', key: 'branchName', width: 18 },
       { header: 'Mã khách hàng', key: 'customerCode', width: 14 },
@@ -1824,7 +1897,8 @@ export class OrdersService {
         where,
         skip: cursor,
         take: BATCH_SIZE,
-        orderBy: { orderDate: 'desc' },
+        // id: trùng ngày vẫn có thứ tự cố định, file không lặp/sót dòng giữa các lô.
+        orderBy: [{ orderDate: 'desc' }, { id: 'desc' }],
         select: {
           id: true,
           code: true,
@@ -1976,9 +2050,11 @@ export class OrdersService {
       where: { orderId, status: { not: 2 } },
     });
 
-    const totalAmount = items.reduce(
-      (sum: number, item: any) => sum + Number(item.totalPrice),
-      0,
+    const totalAmount = roundMoney(
+      items.reduce(
+        (sum: number, item: any) => sum + Number(item.totalPrice),
+        0,
+      ),
     );
 
     const order = await tx.order.findUnique({ where: { id: orderId } });
@@ -1989,16 +2065,17 @@ export class OrdersService {
     // để mẫu in/báo cáo đọc field này luôn đúng.
     // ratio = 0 ⇒ mode tiền, giữ nguyên số user nhập.
     const ratio = Number(order.discountRatio) || 0;
-    const discountAmount =
-      ratio > 0 ? (totalAmount * ratio) / 100 : Number(order.discount) || 0;
-    const grandTotal =
-      totalAmount - discountAmount + Number(order.shippingFee || 0);
-
-    const paidAmount = payments.reduce(
-      (sum: number, p: any) => sum + Number(p.amount),
-      0,
+    const discountAmount = roundMoney(
+      ratio > 0 ? (totalAmount * ratio) / 100 : Number(order.discount) || 0,
     );
-    const debtAmount = grandTotal - paidAmount;
+    const grandTotal = roundMoney(
+      totalAmount - discountAmount + Number(order.shippingFee || 0),
+    );
+
+    const paidAmount = roundMoney(
+      payments.reduce((sum: number, p: any) => sum + Number(p.amount), 0),
+    );
+    const debtAmount = roundMoney(grandTotal - paidAmount);
 
     let paymentStatus = 'Draft';
     if (paidAmount >= grandTotal) paymentStatus = 'paid';

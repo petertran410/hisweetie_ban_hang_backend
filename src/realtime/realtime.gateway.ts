@@ -22,6 +22,18 @@ const VEHICLE_TRACKING_VIEW_PERMISSION = 'vehicle_tracking:view';
 const REVALIDATE_INTERVAL_MS = 5 * 60 * 1000;
 /** Giới hạn số kết nối đồng thời của 1 user (nhiều tab/máy). */
 const MAX_SOCKETS_PER_USER = 20;
+/**
+ * Mỗi user chỉ được "đẩy" kết nối cũ ra tối đa 1 lần trong khoảng này; kết nối
+ * vượt hạn đến sớm hơn bị từ chối. Không có chặn này, tab bị đẩy kết nối lại
+ * ngay và đẩy tab khác ra → vòng lặp vô hạn, kéo theo lụt /auth/refresh.
+ */
+const EVICT_COOLDOWN_MS = 10_000;
+/** Log 1 dòng / user / khoảng này khi vượt giới hạn, tránh lụt log. */
+const LIMIT_LOG_WINDOW_MS = 10 * 60_000;
+/** Báo cho tab TRƯỚC khi ngắt vì quá số kết nối (phân biệt với hết hạn/thu hồi). */
+export const SOCKET_LIMIT_EVENT = 'socket.limit';
+/** `connect_error.message` khi từ chối kết nối vượt hạn. KHÁC 'unauthorized'. */
+export const SOCKET_LIMIT_ERROR = 'too_many_sockets';
 
 export const ORDERS_ALL_ROOM = 'orders:all';
 export const ordersBranchRoom = (branchId: number) =>
@@ -59,6 +71,7 @@ interface SocketData {
 }
 
 class SocketAuthError extends Error {}
+class SocketLimitError extends Error {}
 
 /**
  * Gateway chỉ đẩy sự kiện server → client (không có @SubscribeMessage),
@@ -93,6 +106,9 @@ export class RealtimeGateway
   implements OnGatewayInit, OnGatewayConnection, OnGatewayDisconnect
 {
   private readonly logger = new Logger(RealtimeGateway.name);
+  /** Lần gần nhất mỗi user đẩy kết nối cũ ra (xem EVICT_COOLDOWN_MS). */
+  private readonly lastEvictAt = new Map<number, number>();
+  private readonly lastLimitLogAt = new Map<number, number>();
 
   @WebSocketServer()
   server: Server;
@@ -111,6 +127,11 @@ export class RealtimeGateway
       this.authenticate(socket)
         .then(() => next())
         .catch((error: unknown) => {
+          // Token vẫn hợp lệ → KHÔNG trả 'unauthorized' (client sẽ đi refresh).
+          if (error instanceof SocketLimitError) {
+            next(new Error(SOCKET_LIMIT_ERROR));
+            return;
+          }
           if (!(error instanceof SocketAuthError)) {
             this.logger.warn(
               `Socket auth error: ${(error as Error)?.message ?? error}`,
@@ -242,14 +263,35 @@ export class RealtimeGateway
     );
   }
 
-  /** Vượt giới hạn → ngắt các kết nối cũ nhất của user đó. */
+  /**
+   * Vượt giới hạn → ngắt các kết nối cũ nhất của user đó, tối đa 1 lần mỗi
+   * EVICT_COOLDOWN_MS; trong lúc chờ thì từ chối kết nối mới.
+   */
   private async enforceSocketLimit(userId: number) {
     const sockets = await this.server.fetchSockets();
     const mine = sockets.filter(
       (s) => (s.data as SocketData).userId === userId,
     );
     const excess = mine.length - (MAX_SOCKETS_PER_USER - 1);
-    for (let i = 0; i < excess; i++) mine[i].disconnect(true);
+    if (excess <= 0) return;
+
+    const now = Date.now();
+    const last = this.lastEvictAt.get(userId);
+    if (last !== undefined && now - last < EVICT_COOLDOWN_MS) {
+      throw new SocketLimitError('too many sockets');
+    }
+    this.lastEvictAt.set(userId, now);
+    const lastLog = this.lastLimitLogAt.get(userId);
+    if (lastLog === undefined || now - lastLog >= LIMIT_LOG_WINDOW_MS) {
+      this.lastLimitLogAt.set(userId, now);
+      this.logger.warn(
+        `User ${userId} mở quá ${MAX_SOCKETS_PER_USER} kết nối realtime (tab/máy) — ngắt ${excess} kết nối cũ nhất (chỉ log 1 lần/10 phút)`,
+      );
+    }
+    for (let i = 0; i < excess; i++) {
+      mine[i].emit(SOCKET_LIMIT_EVENT, { max: MAX_SOCKETS_PER_USER });
+      mine[i].disconnect(true);
+    }
   }
 
   private clearTimers(socket: Socket) {

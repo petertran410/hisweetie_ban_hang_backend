@@ -18,6 +18,7 @@ import {
   PC_STATUS,
 } from './price-change.constants';
 import { resolveAccess } from './price-change.rules';
+import type { AppliedChange, AppliedRow } from './price-change.calc';
 import { PriceChangeConfigService } from './price-change-config.service';
 import {
   CurrentValueRow,
@@ -217,14 +218,6 @@ export function buildApplyPlan(
   };
 }
 
-interface AppliedChange {
-  kind: 'COST' | 'PRICE';
-  targetId: number;
-  targetName: string;
-  before: number | null;
-  after: number;
-}
-
 /** "Áp dụng thay đổi giá" ở bước Phòng Dữ Liệu. */
 @Injectable()
 export class PriceChangeApplyService {
@@ -323,12 +316,7 @@ export class PriceChangeApplyService {
       );
     }
 
-    let applied: {
-      productId: number;
-      code: string;
-      name: string;
-      changes: AppliedChange[];
-    }[];
+    let applied: AppliedRow[];
     try {
       applied = await this.prisma.$transaction(
         async (tx) => {
@@ -365,7 +353,7 @@ export class PriceChangeApplyService {
             ).map((b) => [b.id, b.name]),
           );
 
-          const result: typeof applied = [];
+          const result: AppliedRow[] = [];
           for (const row of plan.rows) {
             const productId = row.productId!;
             const changes: AppliedChange[] = [];
@@ -483,7 +471,7 @@ export class PriceChangeApplyService {
       throw err;
     }
 
-    // Sau commit: audit từng sản phẩm (lịch sử giá), đồng bộ Lark, báo người đề xuất.
+    // Sau commit: audit từng sản phẩm (lịch sử giá), đồng bộ Lark, báo người đề xuất + người nhận tin giá vốn.
     for (const p of applied) {
       void this.auditLogs
         .create({
@@ -520,11 +508,15 @@ export class PriceChangeApplyService {
       'price_change.apply',
       `Áp dụng phiếu thay đổi giá ${ticket.code} (${applied.length} sản phẩm)`,
     );
-    this.notify.send('APPLIED', id, {
-      actorId: user.id,
-      decidedByName: user.name,
-      decidedByRole: 'Phòng Dữ Liệu',
-    });
+    this.notify.sendApplied(
+      id,
+      {
+        actorId: user.id,
+        decidedByName: user.name,
+        decidedByRole: 'Phòng Dữ Liệu',
+      },
+      applied,
+    );
     return this.service.findOne(id, user);
   }
 }

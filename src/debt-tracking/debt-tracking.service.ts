@@ -7,6 +7,7 @@ import {
 } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { searchCustomerIds } from '../common/customer-search.util';
+import { compareByLastPayment } from './debt-tracking-sort.util';
 import { Prisma } from '@prisma/client';
 import {
   DebtTrackingQueryDto,
@@ -449,6 +450,8 @@ export class DebtTrackingService {
           return (a.maxDaysOverdue - b.maxDaysOverdue) * dir;
         case 'overLimit':
           return (a.overLimitAmount - b.overLimitAmount) * dir;
+        case 'lastPaymentDate':
+          return compareByLastPayment(a, b, dir);
         case 'name':
           return a.name.localeCompare(b.name, 'vi') * (dir === 1 ? 1 : -1);
         case 'debtStatus':

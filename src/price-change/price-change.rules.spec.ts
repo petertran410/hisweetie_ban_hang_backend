@@ -3,7 +3,7 @@ import {
   computeStatus,
   nextStage,
   resolveAccess,
-  stagePath,
+  statusWhere,
   submitBlockReason,
 } from './price-change.rules';
 
@@ -22,18 +22,16 @@ const price = (priceBookId: number, newPrice: number | null) => ({
 
 describe('price-change rules', () => {
   describe('nextStage', () => {
-    it('chỉ giá bán: Kế toán trưởng → Phòng Dữ Liệu (bỏ CEO)', () => {
-      expect(nextStage('PROPOSAL', false)).toBe('CHIEF_ACCOUNTANT');
-      expect(nextStage('CHIEF_ACCOUNTANT', false)).toBe('DATA');
-      expect(nextStage('DATA', false)).toBe('DONE');
-      expect(stagePath(false)).not.toContain('CEO');
+    it('mọi phiếu: Đề xuất → Kế toán trưởng → CEO → Phòng Dữ Liệu → Hoàn thành', () => {
+      expect(nextStage('PROPOSAL')).toBe('CHIEF_ACCOUNTANT');
+      expect(nextStage('CHIEF_ACCOUNTANT')).toBe('CEO');
+      expect(nextStage('CEO')).toBe('DATA');
+      expect(nextStage('DATA')).toBe('DONE');
     });
 
-    it('có giá vốn: Kế toán trưởng → CEO → Phòng Dữ Liệu', () => {
-      expect(nextStage('CHIEF_ACCOUNTANT', true)).toBe('CEO');
-      expect(nextStage('CEO', true)).toBe('DATA');
-      expect(nextStage('DONE', true)).toBeNull();
-      expect(nextStage('ENDED', true)).toBeNull();
+    it('phiếu đã xong / đã kết thúc không còn bước kế tiếp', () => {
+      expect(nextStage('DONE')).toBeNull();
+      expect(nextStage('ENDED')).toBeNull();
     });
   });
 
@@ -58,6 +56,35 @@ describe('price-change rules', () => {
         'UNDER_REVIEW',
       );
     });
+  });
+
+  it('lọc trạng thái: phiếu đã kết thúc chỉ khớp "Từ chối"', () => {
+    const match = (
+      statuses: string[],
+      t: { stage: string; status: string },
+    ) => {
+      const w = statusWhere(statuses);
+      return (
+        w.status.in.includes(t.status) &&
+        w.OR.some((o) =>
+          'stage' in o && o.stage
+            ? t.stage !== o.stage.not
+            : t.status === o.status,
+        )
+      );
+    };
+    const ended = { stage: 'ENDED', status: 'UNDER_REVIEW' };
+    expect(match(['UNDER_REVIEW'], ended)).toBe(false);
+    expect(match(['UNDER_REVIEW', 'REJECTED'], ended)).toBe(false);
+    expect(match(['REJECTED'], { stage: 'ENDED', status: 'REJECTED' })).toBe(
+      true,
+    );
+    expect(
+      match(['UNDER_REVIEW'], { stage: 'CEO', status: 'UNDER_REVIEW' }),
+    ).toBe(true);
+    expect(match(['APPROVED'], { stage: 'DONE', status: 'APPROVED' })).toBe(
+      true,
+    );
   });
 
   describe('checkItems', () => {

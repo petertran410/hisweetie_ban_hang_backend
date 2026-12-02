@@ -6,6 +6,7 @@ import {
 } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import { searchCustomersAndSavedNames } from '../common/customer-search.util';
 import { AuditLogsService } from '../audit-logs/audit-logs.service';
 import { QuoteListQueryDto, QuotePayloadDto } from './dto/quote.dto';
 import { validateTiers } from './quote-pricing';
@@ -67,6 +68,13 @@ export class QuotesService {
   // ── Đọc ────────────────────────────────────────────────────────────
   async list(q: QuoteListQueryDto, actor: QuoteActor) {
     const library = q.tab === 'library';
+    const search = q.search?.trim();
+    const matched = search
+      ? await searchCustomersAndSavedNames(this.prisma, search, {
+          table: 'quotes',
+          column: 'customer_name',
+        })
+      : null;
     const where: Prisma.QuoteWhereInput = {
       isLibrary: library,
       ...(!library && actor.ownOnly ? { createdById: actor.id } : {}),
@@ -88,11 +96,15 @@ export class QuotesService {
             },
           }
         : {}),
-      ...(q.search?.trim()
+      ...(matched
         ? {
-            OR: ['code', 'title', 'customerName', 'customerCode'].map((f) => ({
-              [f]: { contains: q.search!.trim(), mode: 'insensitive' },
-            })),
+            OR: [
+              ...['code', 'title', 'customerCode'].map((f) => ({
+                [f]: { contains: search, mode: 'insensitive' },
+              })),
+              { customerId: { in: matched.customerIds } },
+              { customerName: { in: matched.names } },
+            ],
           }
         : {}),
     };

@@ -10,6 +10,7 @@ import {
   analyticsSettings,
   rangeDaysJoin,
 } from '../analytics-reports.service';
+import { kpiTargetCond } from './analytics-kpi-rules';
 import {
   CurrentPeriod,
   IsoDate,
@@ -43,6 +44,7 @@ import {
 // Phân tích › Kinh Doanh — các trang BC Định Kì, Khách Hàng, Sản Phẩm, Đối Thủ
 // (thay các trang ẩn của report Power BI "Báo Cáo Kinh Doanh", dataset_sale).
 //
+// Từ 01/11/2026 người bán / team của hoá đơn = dòng KPI khớp quy tắc (analytics-kpi-rules.ts).
 // Dùng chung bộ tính toán của AnalyticsReportsService (baseCtes: hoá đơn đã lọc
 // team sale + gộp hoá đơn cũ, khách cha, vùng…) rồi nối thêm CTE riêng:
 //   kd_inv  = invx + tên khách, tỉnh, sale_pic, nhóm bán của người bán, cờ khách KEY…
@@ -230,7 +232,7 @@ export class AnalyticsKinhDoanhService {
     dateCond: Prisma.Sql,
     opts: CteOpts = {},
   ): Promise<Prisma.Sql> {
-    const base = await this.base.baseCtes(q, dateCond);
+    const base = await this.base.baseCtes(q, dateCond, { kpiRules: true });
     const lake = await this.base.dataLakeReady();
 
     const custConds: Prisma.Sql[] = [];
@@ -244,16 +246,6 @@ export class AnalyticsKinhDoanhService {
       : Prisma.empty;
 
     const prodAnd = this.prodConds(q, Prisma.raw('l.product_code'));
-
-    const oldSeller = lake
-      ? Prisma.sql`
-        UNION ALL
-        SELECT x.code, s.seller_name, s.team_name
-        FROM inv_raw x
-        JOIN data_lake.invoice o ON o.code = x.code
-        JOIN kd_seller s ON s.kiot_viet_id::text = o."soldById"
-        WHERE NOT x.is_new`
-      : Prisma.empty;
 
     const lastCtes = opts.needLast ? this.lastCte(lake) : Prisma.empty;
 
@@ -283,23 +275,6 @@ export class AnalyticsKinhDoanhService {
 
     return Prisma.sql`
       ${base},
-      kd_seller AS (
-        SELECT DISTINCT ON (u.id) u.id AS user_id, u.kiot_viet_id, u.name AS seller_name, t.name AS team_name
-        FROM analytics_sale_team_members m
-        JOIN analytics_sale_teams t ON t.id = m.team_id AND t.is_sale
-        JOIN users u ON u.id = m.user_id
-        ORDER BY u.id
-      ),
-      kd_inv_seller AS MATERIALIZED (
-        SELECT DISTINCT ON (z.code) z.* FROM (
-          SELECT x.code, s.seller_name, s.team_name
-          FROM inv_raw x
-          JOIN invoices i ON i.id = x.id
-          JOIN kd_seller s ON s.user_id = i."soldById"
-          WHERE x.is_new
-          ${oldSeller}
-        ) z ORDER BY z.code
-      ),
       kd_salepic AS (
         SELECT g."customerId", string_agg(DISTINCT cg.name, ', ' ORDER BY cg.name) AS sale_pic
         FROM customer_group_details g JOIN customer_groups cg ON cg.id = g."customerGroupId"
@@ -346,11 +321,10 @@ export class AnalyticsKinhDoanhService {
                kc.customer_name, kc.province, kc.debt, kc.groups, kc.sale_pic, kc.cust_team,
                kc.is_key, kc.is_key_vip, kc.dlcl_lermao, kc.dlcl_boduo, kc.dlcl_ph,
                kc.last_d, kc.sale_admin_pic,
-               s.seller_name, s.team_name,
+               x.owner_name AS seller_name, x.team_name,
                ${newExpr} AS is_new_cust
         FROM invx x
         LEFT JOIN kd_cust kc ON kc.code = x.customer_code
-        LEFT JOIN kd_inv_seller s ON s.code = x.code
         ${newJoin}
         WHERE true ${custAnd}
       ),
@@ -709,6 +683,7 @@ export class AnalyticsKinhDoanhService {
       SELECT k.month, map.team, SUM(k.kpi_value)::float8 AS value
       FROM analytics_kpi_revenue_targets k JOIN map ON map.sale_code = k.sale_code
       WHERE k.year = ${year} AND k.month = ANY(${months}::int[])
+        AND ${kpiTargetCond(await this.base.kpiRules(), 'k')}
       GROUP BY 1, 2`;
     return rows.map((r) => ({
       month: Number(r.month),
@@ -721,7 +696,9 @@ export class AnalyticsKinhDoanhService {
   async group2026Targets(year: number, month: number) {
     const rows = await this.qr<{ g: string; v: number }[]>`
       SELECT product_group AS g, SUM(kpi_value)::float8 AS v
-      FROM analytics_kpi_product_targets WHERE year = ${year} AND month = ${month}
+      FROM analytics_kpi_product_targets t
+      WHERE year = ${year} AND month = ${month}
+        AND ${kpiTargetCond(await this.base.kpiRules())}
       GROUP BY 1`;
     return new Map(rows.map((r) => [r.g, Number(r.v)]));
   }

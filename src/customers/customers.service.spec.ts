@@ -237,3 +237,101 @@ describe('CustomersService.update → gán Sale PIC cho khách cũ', () => {
     );
   });
 });
+
+describe('CustomersService.findAll → sắp theo ngày giao dịch gần nhất', () => {
+  // 3 khách có hóa đơn (1, 2, 3), 4 khách chưa mua lần nào (11..14).
+  const withInvoice = [1, 2, 3];
+  const noInvoice = [11, 12, 13, 14];
+  const lastDate = (id: number) => new Date(2026, 10, id);
+
+  const build = () => {
+    const groupBy = jest.fn((args: any) => {
+      const ids: number[] = args.orderBy
+        ? (args.orderBy[0]._max.purchaseDate === 'desc'
+            ? [...withInvoice].reverse()
+            : withInvoice
+          ).slice(args.skip, args.skip + args.take)
+        : args.where.customerId.in.filter((id: number) =>
+            withInvoice.includes(id),
+          );
+      return Promise.resolve(
+        ids.map((id) => ({
+          customerId: id,
+          _max: { purchaseDate: lastDate(id) },
+        })),
+      );
+    });
+    const findMany = jest.fn((args: any) =>
+      Promise.resolve(
+        args.where.id
+          ? // DB không giữ thứ tự của danh sách id.
+            [...args.where.id.in]
+              .sort((a: number, b: number) => a - b)
+              .map((id: number) => ({ id, totalDebt: 0 }))
+          : noInvoice
+              .slice(args.skip, args.skip + args.take)
+              .map((id) => ({ id })),
+      ),
+    );
+    const count = jest.fn((args: any) =>
+      Promise.resolve(args.where.AND ? withInvoice.length : 7),
+    );
+    const service = new CustomersService(
+      {
+        invoice: { groupBy },
+        customer: { findMany, count },
+        $queryRaw: jest.fn().mockResolvedValue([]),
+      } as any,
+      {} as any,
+      {} as any,
+      {} as any,
+      {} as any,
+    );
+    const page = async (orderDirection: 'asc' | 'desc', skip: number) => {
+      const result = await service.findAll({
+        orderBy: 'lastTransactionDate',
+        orderDirection,
+        pageSize: 2,
+        currentItem: skip,
+      } as any);
+      return { ids: result.data.map((c) => c.id), result };
+    };
+    return { page, groupBy };
+  };
+
+  it.each([
+    ['desc', [3, 2, 1, 11, 12, 13, 14]],
+    ['asc', [1, 2, 3, 11, 12, 13, 14]],
+  ] as const)(
+    '%s: lật hết trang thì mỗi khách đúng một lần, khách chưa mua luôn ở cuối',
+    async (direction, expected) => {
+      const { page } = build();
+      const seen: number[] = [];
+      for (let skip = 0; skip < 7; skip += 2) {
+        const { ids, result } = await page(direction, skip);
+        expect(result.total).toBe(7);
+        seen.push(...ids);
+      }
+      expect(seen).toEqual(expected);
+    },
+  );
+
+  it('trả ngày giao dịch, khách chưa mua là null', async () => {
+    const { page } = build();
+    const { result } = await page('desc', 2);
+    expect(result.data.map((c) => c.lastTransactionDate)).toEqual([
+      lastDate(1),
+      null,
+    ]);
+  });
+
+  it('bỏ hóa đơn hủy và hóa đơn khách vãng lai khỏi phép gom nhóm', async () => {
+    const { page, groupBy } = build();
+    await page('desc', 0);
+    const sortCall = groupBy.mock.calls.find(([args]) => args.orderBy)![0];
+    expect(sortCall.where).toMatchObject({
+      customerId: { not: null },
+      status: { not: INVOICE_STATUS.CANCELLED },
+    });
+  });
+});

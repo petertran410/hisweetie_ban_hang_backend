@@ -1,6 +1,7 @@
 import { BadRequestException, Injectable } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import { searchCustomersAndSavedNames } from '../common/customer-search.util';
 import {
   CreateCashFlowDto,
   UpdateCashFlowDto,
@@ -943,7 +944,7 @@ export class CashFlowsService {
 
     const take = limit || pageSize;
 
-    const where = this.buildCashFlowWhere(query, currentUser);
+    const where = await this.buildCashFlowWhere(query, currentUser);
 
     if (invoiceId) {
       where.code = { contains: 'TT' };
@@ -1067,7 +1068,8 @@ export class CashFlowsService {
     query: CashFlowQueryDto,
     currentUser?: any,
   ) {
-    const periodWhere = this.buildCashFlowExportWhere(query);
+    const baseWhere = await this.buildCashFlowExportWhere(query);
+    const periodWhere = { ...baseWhere };
     if (currentUser && !currentUser.canViewOtherStaffData) {
       periodWhere.createdBy = currentUser.id;
     }
@@ -1075,7 +1077,7 @@ export class CashFlowsService {
       periodWhere.status = { not: 2 };
     }
 
-    const openingWhere = this.buildCashFlowExportWhere(query);
+    const openingWhere = { ...baseWhere };
     if (currentUser && !currentUser.canViewOtherStaffData) {
       openingWhere.createdBy = currentUser.id;
     }
@@ -2176,7 +2178,9 @@ export class CashFlowsService {
 
     // Tôn trọng các filter (chi nhánh, phương thức, tài khoản, người tạo, ...)
     // nhưng KHÔNG dùng khoảng ngày của filter — tồn đầu kỳ là số dư TRƯỚC startDate.
-    const where = this.buildCashFlowExportWhere(filters as CashFlowQueryDto);
+    const where = await this.buildCashFlowExportWhere(
+      filters as CashFlowQueryDto,
+    );
     where.status = 0; // chỉ tính phiếu đã thanh toán
     where.transDate = { lt: new Date(startDate) };
 
@@ -2200,7 +2204,7 @@ export class CashFlowsService {
   // Tổng thu / tổng chi trên TOÀN BỘ tập đã lọc (không phân trang).
   // Loại trừ phiếu đã hủy (status = 2) — khớp với cách FE tính trước đây.
   async getSummary(query: CashFlowQueryDto, currentUser?: any) {
-    const where = this.buildCashFlowExportWhere(query);
+    const where = await this.buildCashFlowExportWhere(query);
     where.status = { not: 2 };
 
     if (currentUser && !currentUser.canViewOtherStaffData) {
@@ -3341,8 +3345,11 @@ export class CashFlowsService {
     };
   }
 
-  private buildCashFlowWhere(query: CashFlowQueryDto, currentUser?: any): any {
-    const where = this.buildCashFlowExportWhere(query);
+  private async buildCashFlowWhere(
+    query: CashFlowQueryDto,
+    currentUser?: any,
+  ): Promise<any> {
+    const where = await this.buildCashFlowExportWhere(query);
 
     if (currentUser && !currentUser.canViewOtherStaffData) {
       where.createdBy = currentUser.id;
@@ -3355,8 +3362,35 @@ export class CashFlowsService {
     return where;
   }
 
+  /**
+   * Người nộp/nhận (các điều kiện nối bằng OR). Khách hàng theo luật tìm khách
+   * chung, gồm cả tên chép sẵn trong phiếu; NCC, đối tác khác tìm chuỗi con.
+   */
+  private async partnerNameConditions(
+    search: string,
+  ): Promise<Prisma.CashFlowWhereInput[]> {
+    const { customerIds, names } = await searchCustomersAndSavedNames(
+      this.prisma,
+      search,
+      {
+        table: 'cash_flows',
+        column: 'partnerName',
+        where: Prisma.sql`"partnerType" = 'C'`,
+      },
+    );
+    const contains = { contains: search, mode: 'insensitive' as const };
+    return [
+      { partnerType: 'C', partnerId: { in: customerIds } },
+      { partnerType: 'C', partnerName: { in: names } },
+      { partnerType: { not: 'C' }, partnerName: contains },
+      { partnerType: null, partnerName: contains },
+    ];
+  }
+
   // ─── BUILD WHERE ─────────────────────────────────────────────────────────
-  private buildCashFlowExportWhere(query: CashFlowQueryDto): any {
+  private async buildCashFlowExportWhere(
+    query: CashFlowQueryDto,
+  ): Promise<any> {
     const {
       branchIds,
       code,
@@ -3401,7 +3435,7 @@ export class CashFlowsService {
                 mode: 'insensitive',
               },
             },
-            { partnerName: { contains: search, mode: 'insensitive' } },
+            ...(await this.partnerNameConditions(search)),
           ],
         },
       ];
@@ -3424,8 +3458,8 @@ export class CashFlowsService {
     if (usedForFinancialReporting !== undefined) {
       where.usedForFinancialReporting = usedForFinancialReporting;
     }
-    if (partnerName) {
-      where.partnerName = { contains: partnerName, mode: 'insensitive' };
+    if (partnerName?.trim()) {
+      where.OR = await this.partnerNameConditions(partnerName.trim());
     }
     if (contactNumber) {
       where.contactNumber = { contains: contactNumber };
@@ -3444,8 +3478,12 @@ export class CashFlowsService {
   }
 
   // ─── EXPORT: Sổ quỹ tổng quan (1 dòng/phiếu) ────────────────────────────
-  async exportOverview(query: CashFlowQueryDto, res: Response): Promise<void> {
-    const where = this.buildCashFlowExportWhere(query);
+  async exportOverview(
+    query: CashFlowQueryDto,
+    res: Response,
+    currentUser: any,
+  ): Promise<void> {
+    const where = await this.buildCashFlowWhere(query, currentUser);
     const BATCH_SIZE = 500;
 
     const workbook = new ExcelJS.stream.xlsx.WorkbookWriter({

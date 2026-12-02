@@ -19,6 +19,8 @@ describe('CashFlowsService.findAll', () => {
     supplier: {
       findMany: jest.fn(),
     },
+    // Tìm khách hàng / tên chép sẵn (customer-search.util)
+    $queryRaw: jest.fn(),
   };
 
   let service: CashFlowsService;
@@ -33,6 +35,7 @@ describe('CashFlowsService.findAll', () => {
     prisma.returnOrder.groupBy.mockResolvedValue([]);
     prisma.customer.findMany.mockResolvedValue([]);
     prisma.supplier.findMany.mockResolvedValue([]);
+    prisma.$queryRaw.mockResolvedValue([]);
   });
 
   it('searches by cashflow code, Sepay reference code, and partner name', async () => {
@@ -54,12 +57,44 @@ describe('CashFlowsService.findAll', () => {
             mode: 'insensitive',
           },
         },
-        { partnerName: { contains: 'REF-123', mode: 'insensitive' } },
+        {
+          partnerType: { not: 'C' },
+          partnerName: { contains: 'REF-123', mode: 'insensitive' },
+        },
       ]),
     );
     expect(findManyArgs.include).toBeUndefined();
     expect(findManyArgs.select).toBeDefined();
   });
+
+  it.each([
+    ['ô tìm', { search: 'hằng thanh' }, (w: any) => w.AND[2].OR],
+    ['ô Người nộp/nhận', { partnerName: 'hằng thanh' }, (w: any) => w.OR],
+  ])(
+    '%s: tìm khách theo luật chung, gồm cả tên chép sẵn trong phiếu',
+    async (_label, query, orOf) => {
+      prisma.$queryRaw.mockImplementation((strings: readonly string[]) =>
+        Promise.resolve(
+          strings.join(' ').includes('DISTINCT')
+            ? [{ name: 'Ms Thanh Hằng (Sale 1)' }]
+            : [{ id: 7, name: 'Ms Thanh Hằng (Sale 4)', isActive: true }],
+        ),
+      );
+
+      await service.findAll({ ...query, pageSize: 15, currentItem: 0 });
+
+      const { where } = prisma.cashFlow.findMany.mock.calls[0][0];
+      expect(orOf(where)).toEqual(
+        expect.arrayContaining([
+          { partnerType: 'C', partnerId: { in: [7] } },
+          {
+            partnerType: 'C',
+            partnerName: { in: ['Ms Thanh Hằng (Sale 1)'] },
+          },
+        ]),
+      );
+    },
+  );
 
   it('returns summary and keeps it aligned with the requested period', async () => {
     prisma.cashFlow.findMany.mockResolvedValue([

@@ -50,6 +50,7 @@ import {
   getSeverityFromActionCode,
 } from '../audit-logs/audit-templates';
 import { recalcCustomerDebt } from 'src/common/customer-debt.util';
+import { roundMoney } from 'src/common/money.util';
 import { recalcOnHandForPairs } from 'src/common/inventory-onhand.util';
 import {
   BUCKET_DAMAGED,
@@ -66,7 +67,12 @@ import {
   buildInventoryLogActor,
   buildInventoryLogBase,
 } from '../common/inventory-log.util';
-import { computeInvoiceVat, computeLineVat } from '../misa-sync/misa-vat.util';
+import {
+  computeInvoiceVat,
+  computeLineVatForKind,
+  LINE_VAT_PRODUCT_CODES,
+  resolveLineVatRate,
+} from '../misa-sync/misa-vat.util';
 import { PackingSlipsService } from '../packing-slips/packing-slips.service';
 import { mapColdCargoInvoice } from '../common/cold-cargo.util';
 import { PromotionsService } from '../promotions/promotions.service';
@@ -479,7 +485,9 @@ export class InvoicesService {
       const ids: number[] = [];
       // Giới hạn số tham số SQL
       for (let offset = 0; offset < candidates.length; offset += 2000) {
-        const batch = candidates.slice(offset, offset + 2000).map((row) => row.id);
+        const batch = candidates
+          .slice(offset, offset + 2000)
+          .map((row) => row.id);
         ids.push(
           ...(await (price
             ? findInvoiceWarningIds(this.prisma, batch, quantity)
@@ -497,7 +505,9 @@ export class InvoicesService {
       const others = branches.splice(0);
       if (others.length > 0) {
         branches.push(
-          status === undefined ? { OR: others } : { AND: [{ status }, { OR: others }] },
+          status === undefined
+            ? { OR: others }
+            : { AND: [{ status }, { OR: others }] },
         );
       }
       const orphanIds = await this.findOrphanedPackingInvoiceIds();
@@ -935,19 +945,33 @@ export class InvoicesService {
     let statusCounts: Record<string, number> | undefined;
 
     if (isComputedSort) {
-      // Sort theo computed field: build WHERE conditions trực tiếp trong raw SQL
-      // để tránh fetch all ids vào memory
-      let aggregateExpr: string;
-      if (sortField === 'returnOrderAmount') {
-        aggregateExpr = `COALESCE(SUM(CASE WHEN ro.status >= 2 AND ro.status <> 5 AND ro.code LIKE 'TH%' THEN ro."refundAmount" ELSE 0 END), 0)`;
-      } else if (sortField === 'cashRefundAmount') {
-        aggregateExpr = `COALESCE(SUM(CASE WHEN ro.status = 4 AND ro."refundType" = 'cash_refund' AND ro.code LIKE 'TH%' THEN ro."refundedAmount" ELSE 0 END), 0)`;
-      } else if (sortField === 'debtOffsetAmount') {
-        aggregateExpr = `COALESCE(SUM(CASE WHEN ro.status = 4 AND ro."refundType" = 'debt_offset' AND ro.code LIKE 'TH%' THEN ro."refundAmount" ELSE 0 END), 0)`;
-      } else {
-        // remainingAmount ≈ grand_total - paid_amount - returnOrderAmount
-        aggregateExpr = `(i."grandTotal" - i."paidAmount" - COALESCE(SUM(CASE WHEN ro.status >= 2 AND ro.status <> 5 AND ro.code LIKE 'TH%' THEN ro."refundAmount" ELSE 0 END), 0))`;
-      }
+      // Sort theo computed field: lọc bằng đúng `where` của danh sách (cùng nguồn
+      // với nhánh sort thường), raw SQL chỉ lo sắp xếp. Không dựng lại điều kiện
+      // lọc trong SQL vì sẽ thiếu bộ lọc.
+      // Công thức phải khớp calculateReturnSummary (số hiển thị trên bảng).
+      const sumReturns = (condition: string, column: string) =>
+        `COALESCE(SUM(CASE WHEN ro.code LIKE 'TH%' AND ${condition} THEN ro."${column}" ELSE 0 END), 0)`;
+      const returned = sumReturns(
+        'ro.status >= 2 AND ro.status <> 5',
+        'refundAmount',
+      );
+      const cashRefund = sumReturns(
+        `ro.status = 4 AND ro."refundType" = 'cash_refund'`,
+        'refundedAmount',
+      );
+      const debtOffset = sumReturns(
+        `ro.status = 4 AND ro."refundType" = 'debt_offset'`,
+        'refundAmount',
+      );
+      const owed = `(i."grandTotal" - i."paidAmount")`;
+      const effectiveDebtOffset = `LEAST(${debtOffset}, GREATEST(0, ${returned} - ${owed}))`;
+      const aggregateExprs: Record<string, string> = {
+        returnOrderAmount: returned,
+        cashRefundAmount: cashRefund,
+        debtOffsetAmount: effectiveDebtOffset,
+        remainingAmount: `(${owed} - ${returned} + ${cashRefund} + ${effectiveDebtOffset})`,
+      };
+      const aggregateExpr = aggregateExprs[sortField];
 
       const sortDirSql = sortDir === 'asc' ? 'ASC' : 'DESC';
 
@@ -1058,7 +1082,7 @@ export class InvoicesService {
          LEFT JOIN return_orders ro ON ro."invoiceId" = i.id
          ${whereClause}
          GROUP BY i.id, i."grandTotal", i."paidAmount"
-         ORDER BY ${aggregateExpr} ${sortDirSql}
+         ORDER BY ${aggregateExpr} ${sortDirSql}, i.id ${sortDirSql}
          LIMIT $${sqlParams.length - 1} OFFSET $${sqlParams.length}`,
         ...sqlParams,
       );
@@ -1076,8 +1100,12 @@ export class InvoicesService {
         data = sortedIds.map((id) => dataMap.get(id)).filter(Boolean);
       }
     } else {
-      // Sort theo DB field thông thường — dùng Prisma orderBy
-      const prismaOrderBy = { [sortField]: sortDir };
+      // Sort theo DB field thông thường — dùng Prisma orderBy.
+      // Thêm id để các hóa đơn trùng giá trị sort không bị lặp/sót khi sang trang.
+      const prismaOrderBy: Prisma.InvoiceOrderByWithRelationInput[] = [
+        { [sortField]: sortDir },
+        { id: sortDir },
+      ];
 
       [data, total, statusCounts] = await Promise.all([
         this.prisma.invoice.findMany({
@@ -1203,22 +1231,27 @@ export class InvoicesService {
         ![INVOICE_STATUS.CANCELLED].includes((invoice as any).status),
     );
     const cancelled = invoices
-      .filter(
-        (invoice) => (invoice as any).status === INVOICE_STATUS.CANCELLED,
-      )
+      .filter((invoice) => (invoice as any).status === INVOICE_STATUS.CANCELLED)
       .map((invoice) => ({
         id: invoice.id,
         code: String((invoice as any).code ?? ''),
       }));
     const priceIds = active
-      .filter((invoice) => [2, 3].includes(Number((invoice as any).priceBookId)))
+      .filter((invoice) =>
+        [2, 3].includes(Number((invoice as any).priceBookId)),
+      )
       .map((invoice) => invoice.id);
     const activeIds = active.map((invoice) => invoice.id);
     const warnings = new Map<number, InvoiceListWarnings>();
     const entry = (id: number) => {
       let w = warnings.get(id);
       if (!w) {
-        w = { price: [], quantity: [], orderCode: null, previousInvoiceCodes: [] };
+        w = {
+          price: [],
+          quantity: [],
+          orderCode: null,
+          previousInvoiceCodes: [],
+        };
         warnings.set(id, w);
       }
       return w;
@@ -1300,7 +1333,14 @@ export class InvoicesService {
    * VAT chỉ tính trên các dòng có `product.misa_code` để khớp với voucher thật.
    */
   async findAllVat(query: InvoiceQueryDto, currentUser?: any) {
-    const { page = 1, limit = 15, pageSize, currentItem } = query;
+    const {
+      page = 1,
+      limit = 15,
+      pageSize,
+      currentItem,
+      orderBy: rawOrderBy,
+      orderDirection,
+    } = query;
 
     const effectiveLimit = pageSize || limit;
     const effectiveSkip =
@@ -1308,12 +1348,26 @@ export class InvoicesService {
 
     const where = await this.buildInvoiceListWhere(query, currentUser);
 
+    // Các field sort của trang hóa đơn VAT; giá trị khác → mặc định createdAt.
+    const VAT_SORT_FIELDS = [
+      'purchaseDate',
+      'createdAt',
+      'updatedAt',
+      'grandTotal',
+    ];
+    const sortField =
+      rawOrderBy && VAT_SORT_FIELDS.includes(rawOrderBy)
+        ? rawOrderBy
+        : 'createdAt';
+    const sortDir = orderDirection === 'asc' ? 'asc' : 'desc';
+
     const [data, total] = await this.prisma.$transaction([
       this.prisma.invoice.findMany({
         where,
         skip: effectiveSkip,
         take: effectiveLimit,
-        orderBy: { createdAt: 'desc' },
+        // Thêm id để các hóa đơn trùng giá trị sort không bị lặp/sót khi sang trang.
+        orderBy: [{ [sortField]: sortDir }, { id: sortDir }],
         include: {
           customer: {
             select: {
@@ -1354,12 +1408,19 @@ export class InvoicesService {
 
     const dataWithVat = data.map((invoice) => {
       // Tính VAT theo từng dòng sản phẩm (đúng nghiệp vụ kế toán) rồi cộng dồn.
+      // SP007601: 5% hoặc KKKNT theo lựa chọn GTGT dòng — khớp voucher Misa.
       const vat = computeInvoiceVat(
         (invoice.details || []).map((d) => ({
           quantity: d.quantity,
           price: d.price,
           discount: d.discount,
-          vatRate: Number((d.product as any)?.vat ?? 8),
+          resolvedVat: resolveLineVatRate(
+            {
+              productCode: d.product?.code ?? d.productCode,
+              lineVatRate: d.lineVatRate,
+            },
+            Number((d.product as any)?.vat ?? 8),
+          ),
         })),
       );
       const missingMisaCode = (invoice.details || []).some(
@@ -1413,7 +1474,15 @@ export class InvoicesService {
     >(Prisma.sql`
       WITH lines AS (
         SELECT FLOOR((d.price - d.discount) * d.quantity + 0.5) AS after_tax,
-               COALESCE(p.vat, 8) AS rate
+               -- SP007601 theo GTGT dòng POS: 5 → 5%; 0 → KKKNT (không kê khai
+               -- nộp thuế, KHÔNG phải thuế suất 0%) — tính rate 0 chỉ để thuế = 0,
+               -- trước thuế = sau thuế. Dòng cũ (trống) & SP khác: VAT SP như cũ.
+               CASE
+                 WHEN COALESCE(p.code, d."productCode") IN (${Prisma.join(LINE_VAT_PRODUCT_CODES)})
+                      AND d.line_vat_rate IS NOT NULL
+                 THEN d.line_vat_rate
+                 ELSE COALESCE(p.vat, 8)
+               END AS rate
         FROM unnest(${ids}::int[]) AS f(id)
         JOIN invoice_details d ON d."invoiceId" = f.id
         LEFT JOIN products p ON p.id = d."productId"
@@ -2013,20 +2082,22 @@ export class InvoicesService {
           promo.effectiveItems,
         );
 
-        const totalAmount = effectiveItems.reduce(
-          (sum, item) => sum + item.totalPrice,
-          0,
+        const totalAmount = roundMoney(
+          effectiveItems.reduce((sum, item) => sum + item.totalPrice, 0),
         );
         // Giảm giá cấp hóa đơn: discountRatio > 0 ⇒ mode %, quy đổi ra tiền theo
         // tổng tiền hàng (thêm/bớt hàng thì tiền đổi, % giữ nguyên).
         // ratio = 0 ⇒ mode tiền, giữ nguyên số user nhập.
-        const discountAmount =
+        const discountAmount = roundMoney(
           dto.discountRatio && dto.discountRatio > 0
             ? (totalAmount * dto.discountRatio) / 100 +
-              promo.extraInvoiceDiscount
-            : (dto.discountAmount || 0) + promo.extraInvoiceDiscount;
+                promo.extraInvoiceDiscount
+            : (dto.discountAmount || 0) + promo.extraInvoiceDiscount,
+        );
         const shippingFee = dto.shippingFee ?? 0;
-        const grandTotal = totalAmount - discountAmount + shippingFee;
+        const grandTotal = roundMoney(
+          totalAmount - discountAmount + shippingFee,
+        );
         const requestedPaymentAmount = this.getPosPaymentAmount(
           dto,
           Number(dto.paidAmount || 0),
@@ -2034,7 +2105,7 @@ export class InvoicesService {
         const paidAmount = fromPos
           ? requestedPaymentAmount
           : Number(dto.paidAmount || 0);
-        const debtAmount = grandTotal - paidAmount;
+        const debtAmount = roundMoney(grandTotal - paidAmount);
 
         const status: number = INVOICE_STATUS.PROCESSING;
         // Hóa đơn mới luôn bắt đầu ở PROCESSING — không tự chuyển COMPLETED dù đã thanh toán đủ,
@@ -2774,27 +2845,27 @@ export class InvoicesService {
           soldExpiryDate: detail.soldExpiryDate,
         })),
       );
-      const totalAmount = detailData.reduce(
-        (sum, item) => sum + Number(item.totalPrice),
-        0,
+      const totalAmount = roundMoney(
+        detailData.reduce((sum, item) => sum + Number(item.totalPrice), 0),
       );
-      const discount = invoices.reduce(
-        (sum, invoice) => sum + Number(invoice.discount),
-        0,
+      const discount = roundMoney(
+        invoices.reduce((sum, invoice) => sum + Number(invoice.discount), 0),
       );
       const shippingFee = invoices.reduce(
         (sum, invoice) => sum + Number(invoice.shippingFee),
         0,
       );
-      const grandTotal = totalAmount - discount + shippingFee;
+      const grandTotal = roundMoney(totalAmount - discount + shippingFee);
       const activePayments = invoices.flatMap((invoice) =>
         invoice.payments.filter((payment) => payment.status !== 2),
       );
-      const paidAmount = activePayments.reduce(
-        (sum, payment) => sum + Number(payment.amount),
-        0,
+      const paidAmount = roundMoney(
+        activePayments.reduce(
+          (sum, payment) => sum + Number(payment.amount),
+          0,
+        ),
       );
-      const debtAmount = grandTotal - paidAmount;
+      const debtAmount = roundMoney(grandTotal - paidAmount);
 
       const slipIds = [
         ...new Set(
@@ -2849,7 +2920,9 @@ export class InvoicesService {
       const target = await tx.invoice.create({
         data: {
           deliveryMode: sameDelivery ? invoices[0].deliveryMode : null,
-          deliveryCarrierId: sameDelivery ? invoices[0].deliveryCarrierId : null,
+          deliveryCarrierId: sameDelivery
+            ? invoices[0].deliveryCarrierId
+            : null,
           code,
           orderId: null,
           customerId,
@@ -3311,26 +3384,30 @@ export class InvoicesService {
           effectiveItems,
         );
 
-        const totalAmount = effectiveItems.reduce(
-          (sum, item) => sum + item.totalPrice,
-          0,
+        const totalAmount = roundMoney(
+          effectiveItems.reduce((sum, item) => sum + item.totalPrice, 0),
         );
-        const discountAmount =
+        const discountAmount = roundMoney(
           dto.discountRatio && dto.discountRatio > 0
             ? (totalAmount * dto.discountRatio) / 100 + extraInvoiceDiscount
-            : (dto.discountAmount || 0) + extraInvoiceDiscount;
+            : (dto.discountAmount || 0) + extraInvoiceDiscount,
+        );
         const shippingFee =
           dto.shippingFee ?? Number(currentInvoice.shippingFee || 0);
-        const grandTotal = totalAmount - discountAmount + shippingFee;
+        const grandTotal = roundMoney(
+          totalAmount - discountAmount + shippingFee,
+        );
         // Chỉ cộng các payment còn active (loại đã hủy) — payments sẽ được transfer sang HĐ mới
         const activePayments = currentInvoice.payments.filter(
           (p: any) => p.status !== 2,
         );
-        const paidAmount = activePayments.reduce(
-          (sum: number, p: any) => sum + Number(p.amount),
-          0,
+        const paidAmount = roundMoney(
+          activePayments.reduce(
+            (sum: number, p: any) => sum + Number(p.amount),
+            0,
+          ),
         );
-        const debtAmount = grandTotal - paidAmount;
+        const debtAmount = roundMoney(grandTotal - paidAmount);
 
         // Hóa đơn mới (.xx) kế thừa nguyên trạng thái của hóa đơn cũ
         // (processing → processing, packed → packed, loading → loading,
@@ -3714,12 +3791,14 @@ export class InvoicesService {
         updateData.description = dto.description;
       if (dto.shippingFee !== undefined) {
         updateData.shippingFee = dto.shippingFee;
-        updateData.grandTotal =
+        updateData.grandTotal = roundMoney(
           Number(currentInvoice.totalAmount) -
-          Number(currentInvoice.discount) +
-          dto.shippingFee;
-        updateData.debtAmount =
-          updateData.grandTotal - Number(currentInvoice.paidAmount);
+            Number(currentInvoice.discount) +
+            dto.shippingFee,
+        );
+        updateData.debtAmount = roundMoney(
+          updateData.grandTotal - Number(currentInvoice.paidAmount),
+        );
         if (currentInvoice.status === INVOICE_STATUS.COMPLETED) {
           updateData.status =
             updateData.debtAmount <= 0
@@ -3980,17 +4059,19 @@ export class InvoicesService {
           })),
         ]);
 
-        const totalAmount = inPlaceItems.reduce(
-          (sum, item) => sum + item.totalPrice,
-          0,
+        const totalAmount = roundMoney(
+          inPlaceItems.reduce((sum, item) => sum + item.totalPrice, 0),
         );
-        const discountAmount =
+        const discountAmount = roundMoney(
           dto.discountRatio && dto.discountRatio > 0
             ? (totalAmount * dto.discountRatio) / 100 + inPlaceExtraDiscount
-            : (dto.discountAmount || 0) + inPlaceExtraDiscount;
+            : (dto.discountAmount || 0) + inPlaceExtraDiscount,
+        );
         const shippingFee =
           dto.shippingFee ?? Number(currentInvoice.shippingFee || 0);
-        const grandTotal = totalAmount - discountAmount + shippingFee;
+        const grandTotal = roundMoney(
+          totalAmount - discountAmount + shippingFee,
+        );
 
         // Tổng invoicePayment còn active (loại đã hủy)
         const payments = await tx.invoicePayment.findMany({
@@ -4011,8 +4092,8 @@ export class InvoicesService {
           0,
         );
 
-        const paidAmount = sumPayments + sumCtns;
-        const debtAmount = grandTotal - paidAmount;
+        const paidAmount = roundMoney(sumPayments + sumCtns);
+        const debtAmount = roundMoney(grandTotal - paidAmount);
 
         let status: number = currentInvoice.status;
         if (
@@ -4549,9 +4630,32 @@ export class InvoicesService {
       const additionalPayment = Number(dto.additionalPayment || 0);
       const totalPaid = totalPaidFromOrder + additionalPayment;
 
+      // Client cũ (app điện thoại chưa cập nhật) gửi dòng hàng không kèm GTGT dòng
+      // → lấy theo dòng của đơn gốc (NULL = dòng cũ giữ NULL), không để mặc định
+      // NULL làm dòng đơn mới bị coi là dòng cũ.
+      const withOrderLineVat = (it: NonNullable<typeof dto.items>[number]) => {
+        if (it.lineVatRate !== undefined) return it;
+        const condition = it.conditionType || 'normal';
+        const sameProduct = order.items.filter(
+          (o) => o.productId === it.productId,
+        );
+        const match =
+          sameProduct.find(
+            (o) => (o.conditionType || 'normal') === condition,
+          ) ?? sameProduct[0];
+        return {
+          ...it,
+          lineVatRate: match
+            ? match.lineVatRate == null
+              ? null
+              : Number(match.lineVatRate)
+            : 0,
+        };
+      };
+
       const rawItemsToInvoice =
         dto.items && dto.items.length > 0
-          ? dto.items
+          ? dto.items.map(withOrderLineVat)
           : remainingItems.map((item) => ({
               productId: item.productId,
               productCode: item.productCode,
@@ -4690,28 +4794,29 @@ export class InvoicesService {
         effectiveItems,
       );
 
-      const totalAmount = effectiveItems.reduce(
-        (sum, item) => sum + item.totalPrice,
-        0,
+      const totalAmount = roundMoney(
+        effectiveItems.reduce((sum, item) => sum + item.totalPrice, 0),
       );
 
       // Mode %: quy đổi ra tiền theo tổng tiền hàng thực tế của HĐ này.
-      const effectiveManualDiscount =
+      const effectiveManualDiscount = roundMoney(
         dtoDiscountRatio != null && dtoDiscountRatio > 0
           ? (totalAmount * dtoDiscountRatio) / 100
-          : discountForThisInvoice;
+          : discountForThisInvoice,
+      );
 
       const shippingFee = this.allocateSourceShippingFee(
         order.shippingFee,
         order.invoices,
         dto.shippingFee,
       );
-      const grandTotal =
+      const grandTotal = roundMoney(
         totalAmount -
-        effectiveManualDiscount -
-        extraInvoiceDiscount +
-        shippingFee;
-      const debtAmount = grandTotal - totalPaid;
+          effectiveManualDiscount -
+          extraInvoiceDiscount +
+          shippingFee,
+      );
+      const debtAmount = roundMoney(grandTotal - totalPaid);
 
       // Hóa đơn tạo từ order luôn bắt đầu ở PROCESSING — chưa giao hàng nên không thể là COMPLETED.
       const status = INVOICE_STATUS.PROCESSING;
@@ -4784,7 +4889,8 @@ export class InvoicesService {
               lineType: item.lineType || 'normal',
               isGift: item.isGift || false,
               promotionId: item.promotionId ?? null,
-              lineVatRate: item.lineVatRate == null ? null : Number(item.lineVatRate),
+              lineVatRate:
+                item.lineVatRate == null ? null : Number(item.lineVatRate),
             })),
           },
           ...(order.delivery && {
@@ -5388,17 +5494,18 @@ export class InvoicesService {
               lineVatRate: (item as any).lineVatRate ?? null, // giữ NULL = dòng cũ
             }));
 
-      const totalAmount = itemsToInvoice.reduce(
-        (sum, item) => sum + item.totalPrice,
-        0,
+      const totalAmount = roundMoney(
+        itemsToInvoice.reduce((sum, item) => sum + item.totalPrice, 0),
       );
       const shippingFee = this.allocateSourceShippingFee(
         consignment.shippingFee,
         consignment.invoices,
         dto.shippingFee,
       );
-      const grandTotal = totalAmount - discountForThisInvoice + shippingFee;
-      const debtAmount = grandTotal - totalPaid;
+      const grandTotal = roundMoney(
+        totalAmount - discountForThisInvoice + shippingFee,
+      );
+      const debtAmount = roundMoney(grandTotal - totalPaid);
 
       const consignmentPaymentMethod = dto.paymentNoteType || dto.paymentType;
 
@@ -5456,7 +5563,8 @@ export class InvoicesService {
               discount: item.discount,
               discountRatio: item.discountRatio,
               totalPrice: item.totalPrice,
-              lineVatRate: item.lineVatRate == null ? null : Number(item.lineVatRate),
+              lineVatRate:
+                item.lineVatRate == null ? null : Number(item.lineVatRate),
               note: item.note,
               conditionType: item.conditionType || 'normal',
               soldExpiryDate: item.soldExpiryDate
@@ -6743,7 +6851,10 @@ export class InvoicesService {
     });
   }
 
-  private async buildInvoiceExportWhere(query: InvoiceQueryDto): Promise<any> {
+  private async buildInvoiceExportWhere(
+    query: InvoiceQueryDto,
+    currentUser: any,
+  ): Promise<any> {
     const {
       search,
       customerIds,
@@ -6770,6 +6881,10 @@ export class InvoicesService {
     } = query;
 
     const where: any = {};
+
+    if (currentUser && !currentUser.canViewOtherStaffData) {
+      where.createdBy = currentUser.id;
+    }
 
     if (search) {
       const matchedIds = await searchCustomerIds(this.prisma, search);
@@ -6904,7 +7019,7 @@ export class InvoicesService {
         where.misaSyncedAt.lte = new Date(query.toMisaSyncedDate);
     }
 
-    if (query.createdByIds?.length) {
+    if (query.createdByIds?.length && !where.createdBy) {
       where.createdBy = { in: query.createdByIds };
     }
 
@@ -6971,9 +7086,9 @@ export class InvoicesService {
     return [
       { key: 'branchName', header: 'Chi nhánh', width: 18 },
       { key: 'invoiceCode', header: 'Mã hóa đơn', width: 16 },
-      { key: 'purchaseDate', header: 'Thời gian', width: 18 },
+      { key: 'purchaseDate', header: 'Thời gian mua hàng', width: 18 },
       { key: 'createdAt', header: 'Thời gian tạo', width: 18 },
-      { key: 'updatedAt', header: 'Ngày cập nhật', width: 18 },
+      { key: 'updatedAt', header: 'Thời gian cập nhật', width: 18 },
       { key: 'orderCode', header: 'Mã đặt hàng', width: 16 },
       { key: 'customerCode', header: 'Mã khách hàng', width: 14 },
       { key: 'customerName', header: 'Tên khách hàng', width: 22 },
@@ -7020,8 +7135,12 @@ export class InvoicesService {
   }
 
   // ─── EXPORT 1: Tổng quan (1 dòng/hóa đơn) ──────────────────────────────────
-  async exportOverview(query: InvoiceQueryDto, res: Response): Promise<void> {
-    const where = await this.buildInvoiceExportWhere(query);
+  async exportOverview(
+    query: InvoiceQueryDto,
+    res: Response,
+    currentUser: any,
+  ): Promise<void> {
+    const where = await this.buildInvoiceExportWhere(query, currentUser);
     const BATCH_SIZE = 500;
 
     const workbook = new ExcelJS.stream.xlsx.WorkbookWriter({
@@ -7034,7 +7153,7 @@ export class InvoicesService {
       { header: 'STT', key: 'stt', width: 6 },
       { header: 'Chi nhánh', key: 'branchName', width: 18 },
       { header: 'Mã hóa đơn', key: 'invoiceCode', width: 16 },
-      { header: 'Thời gian', key: 'purchaseDate', width: 18 },
+      { header: 'Thời gian mua hàng', key: 'purchaseDate', width: 18 },
       { header: 'Thời gian tạo', key: 'createdAt', width: 18 },
       { header: 'Mã đặt hàng', key: 'orderCode', width: 16 },
       { header: 'Mã khách hàng', key: 'customerCode', width: 14 },
@@ -7075,7 +7194,8 @@ export class InvoicesService {
         where,
         skip: cursor,
         take: BATCH_SIZE,
-        orderBy: { purchaseDate: 'desc' },
+        // id: trùng ngày vẫn có thứ tự cố định, file không lặp/sót dòng giữa các lô.
+        orderBy: [{ purchaseDate: 'desc' }, { id: 'desc' }],
         select: {
           id: true,
           code: true,
@@ -7168,8 +7288,9 @@ export class InvoicesService {
     query: InvoiceQueryDto,
     selectedColumns: string[],
     res: Response,
+    currentUser: any,
   ): Promise<void> {
-    const where = await this.buildInvoiceExportWhere(query);
+    const where = await this.buildInvoiceExportWhere(query, currentUser);
     const BATCH_SIZE = 500;
     const catalog = this.getDetailColumns();
 
@@ -7211,7 +7332,8 @@ export class InvoicesService {
         where,
         skip: cursor,
         take: BATCH_SIZE,
-        orderBy: { purchaseDate: 'desc' },
+        // id: trùng ngày vẫn có thứ tự cố định, file không lặp/sót dòng giữa các lô.
+        orderBy: [{ purchaseDate: 'desc' }, { id: 'desc' }],
         select: {
           id: true,
           code: true,
@@ -7414,7 +7536,7 @@ export class InvoicesService {
       { key: 'invoiceCode', header: 'Mã hóa đơn', width: 16 },
       { key: 'purchaseDate', header: 'Thời gian', width: 18 },
       { key: 'createdAt', header: 'Thời gian tạo', width: 18 },
-      { key: 'updatedAt', header: 'Ngày cập nhật', width: 18 },
+      { key: 'updatedAt', header: 'Thời gian cập nhật', width: 18 },
       { key: 'orderCode', header: 'Mã đặt hàng', width: 16 },
       { key: 'customerCode', header: 'Mã khách hàng', width: 14 },
       { key: 'customerName', header: 'Tên khách hàng', width: 22 },
@@ -7471,8 +7593,9 @@ export class InvoicesService {
   async exportVatOverview(
     query: InvoiceQueryDto,
     res: Response,
+    currentUser: any,
   ): Promise<void> {
-    const where = await this.buildInvoiceExportWhere(query);
+    const where = await this.buildInvoiceExportWhere(query, currentUser);
     const BATCH_SIZE = 500;
 
     const workbook = new ExcelJS.stream.xlsx.WorkbookWriter({
@@ -7518,7 +7641,8 @@ export class InvoicesService {
         where,
         skip: cursor,
         take: BATCH_SIZE,
-        orderBy: { purchaseDate: 'desc' },
+        // id: trùng ngày vẫn có thứ tự cố định, file không lặp/sót dòng giữa các lô.
+        orderBy: [{ purchaseDate: 'desc' }, { id: 'desc' }],
         select: {
           id: true,
           code: true,
@@ -7541,10 +7665,12 @@ export class InvoicesService {
           },
           details: {
             select: {
+              productCode: true,
               quantity: true,
               price: true,
               discount: true,
-              product: { select: { vat: true } },
+              lineVatRate: true,
+              product: { select: { code: true, vat: true } },
             },
           },
         },
@@ -7559,7 +7685,13 @@ export class InvoicesService {
             quantity: d.quantity,
             price: d.price,
             discount: d.discount,
-            vatRate: Number((d.product as any)?.vat ?? 8),
+            resolvedVat: resolveLineVatRate(
+              {
+                productCode: d.product?.code ?? d.productCode,
+                lineVatRate: d.lineVatRate,
+              },
+              Number((d.product as any)?.vat ?? 8),
+            ),
           })),
         );
         sheet
@@ -7600,8 +7732,9 @@ export class InvoicesService {
     query: InvoiceQueryDto,
     selectedColumns: string[],
     res: Response,
+    currentUser: any,
   ): Promise<void> {
-    const where = await this.buildInvoiceExportWhere(query);
+    const where = await this.buildInvoiceExportWhere(query, currentUser);
     const BATCH_SIZE = 500;
     const catalog = this.getVatDetailColumns();
 
@@ -7643,7 +7776,8 @@ export class InvoicesService {
         where,
         skip: cursor,
         take: BATCH_SIZE,
-        orderBy: { purchaseDate: 'desc' },
+        // id: trùng ngày vẫn có thứ tự cố định, file không lặp/sót dòng giữa các lô.
+        orderBy: [{ purchaseDate: 'desc' }, { id: 'desc' }],
         select: {
           id: true,
           code: true,
@@ -7681,8 +7815,10 @@ export class InvoicesService {
               quantity: true,
               price: true,
               discount: true,
+              lineVatRate: true,
               product: {
                 select: {
+                  code: true,
                   vat: true,
                   misa_code: true,
                   misa_unit: true,
@@ -7696,11 +7832,19 @@ export class InvoicesService {
       if (batch.length === 0) break;
 
       for (const inv of batch) {
+        const resolveDetailVat = (d: (typeof inv.details)[number]) =>
+          resolveLineVatRate(
+            {
+              productCode: d.product?.code ?? d.productCode,
+              lineVatRate: d.lineVatRate,
+            },
+            Number((d.product as any)?.vat ?? 8),
+          );
         const lines = (inv.details || []).map((d) => ({
           quantity: d.quantity,
           price: d.price,
           discount: d.discount,
-          vatRate: Number((d.product as any)?.vat ?? 8),
+          resolvedVat: resolveDetailVat(d),
         }));
         const invVat = computeInvoiceVat(lines);
         const missingMisaCode = (inv.details || []).some(
@@ -7744,19 +7888,24 @@ export class InvoicesService {
           stt++;
           const row: Record<string, any> = { stt };
 
-          const vatRate = detail
-            ? Number((detail.product as any)?.vat ?? 8)
+          const resolvedVat = detail ? resolveDetailVat(detail) : null;
+          // KKKNT ghi chữ, không ghi 0 — không phải thuế suất 0%.
+          const vatRate = resolvedVat
+            ? resolvedVat.kind === 'KKKNT'
+              ? resolvedVat.label
+              : resolvedVat.misaVatRate
             : 0;
-          const lineVat = detail
-            ? computeLineVat(
-                {
-                  quantity: detail.quantity,
-                  price: detail.price,
-                  discount: detail.discount,
-                },
-                vatRate,
-              )
-            : null;
+          const lineVat =
+            detail && resolvedVat
+              ? computeLineVatForKind(
+                  {
+                    quantity: detail.quantity,
+                    price: detail.price,
+                    discount: detail.discount,
+                  },
+                  resolvedVat,
+                )
+              : null;
 
           for (const col of activeCols) {
             if (col.key in invData) {

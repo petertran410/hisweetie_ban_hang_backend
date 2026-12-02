@@ -160,10 +160,7 @@ describe('InvoicesService warning filter', () => {
       },
       returnOrder: { groupBy: jest.fn().mockResolvedValue([]) },
       $queryRaw: jest.fn().mockResolvedValue(invoices),
-      $queryRawUnsafe: jest
-        .fn()
-        .mockResolvedValueOnce([{ count: BigInt(invoices.length) }])
-        .mockResolvedValue(invoices),
+      $queryRawUnsafe: jest.fn().mockResolvedValue(invoices),
     };
     const service = new InvoicesService(
       prisma as any,
@@ -358,22 +355,4 @@ describe('InvoicesService warning filter', () => {
     expect(sqlOf(prisma.$queryRaw).values).toHaveLength(4000);
     expect(sqlOf(prisma.$queryRaw, 1).values).toEqual([2001, 2001]);
   });
-
-  it.each([
-    'remainingAmount',
-    'returnOrderAmount',
-    'cashRefundAmount',
-    'debtOffsetAmount',
-  ])(
-    'keeps warning IDs in raw count and sorted ID SQL for %s',
-    async (orderBy) => {
-      const { prisma, service } = setup();
-      await service.findAll({ ...filters, orderBy, page: 2, limit: 1 });
-      for (const [sql, ids] of prisma.$queryRawUnsafe.mock.calls) {
-        expect(sql).toContain('i.id = ANY($1)');
-        expect(ids).toEqual([2, 3, 4]);
-      }
-      expect(prisma.$queryRawUnsafe.mock.calls[1].slice(-2)).toEqual([1, 1]);
-    },
-  );
 });

@@ -10,6 +10,8 @@ import {
   ordersBranchRoom,
   RealtimeGateway,
   sessionRoom,
+  SOCKET_LIMIT_ERROR,
+  SOCKET_LIMIT_EVENT,
 } from './realtime.gateway';
 
 const SECRET = 'test-secret';
@@ -74,7 +76,7 @@ const build = (opts: {
   const runMiddleware = (socket: any) =>
     new Promise<Error | undefined>((resolve) => middleware!(socket, resolve));
 
-  return { gateway, jwtService, runMiddleware, jwtStrategy };
+  return { gateway, jwtService, runMiddleware, jwtStrategy, server };
 };
 
 const claims = { sub: 7, typ: 'access', sid: 3, pv: 1 };
@@ -196,5 +198,79 @@ describe('RealtimeGateway auth', () => {
     jest.advanceTimersByTime(3000);
     expect(socket.disconnect).toHaveBeenCalledWith(true);
     gateway.handleDisconnect(socket as any);
+  });
+});
+
+describe('RealtimeGateway giới hạn số kết nối mỗi user', () => {
+  afterEach(() => jest.useRealTimers());
+
+  interface FakeSocket {
+    data: { userId: number };
+    calls: string[];
+    emit: (event: string) => void;
+    disconnect: jest.Mock;
+  }
+
+  const addSocket = (open: FakeSocket[], userId = 7) => {
+    const socket: FakeSocket = {
+      data: { userId },
+      calls: [],
+      emit: (event) => void socket.calls.push(event),
+      disconnect: jest.fn(() => {
+        socket.calls.push('disconnect');
+        open.splice(open.indexOf(socket), 1);
+      }),
+    };
+    open.push(socket);
+  };
+
+  /** Server giả giữ danh sách kết nối theo thứ tự cũ → mới. */
+  const setup = (count: number, userId = 7) => {
+    const ctx = build({ user: { id: 7, roles: [], branchIds: [] } });
+    const open: FakeSocket[] = [];
+    for (let i = 0; i < count; i++) addSocket(open, userId);
+    ctx.server.fetchSockets.mockImplementation(() =>
+      Promise.resolve([...open] as never[]),
+    );
+    const connect = () =>
+      ctx.runMiddleware(makeSocket(accessToken(ctx.jwtService)));
+    return { open, connect };
+  };
+
+  it('chưa vượt giới hạn → không ngắt ai', async () => {
+    const { connect, open } = setup(19);
+    expect(await connect()).toBeUndefined();
+    expect(open).toHaveLength(19);
+  });
+
+  it('vượt giới hạn → báo lý do cho kết nối cũ nhất TRƯỚC khi ngắt', async () => {
+    const { connect, open } = setup(20);
+    const oldest = open[0];
+    expect(await connect()).toBeUndefined();
+    expect(oldest.calls).toEqual([SOCKET_LIMIT_EVENT, 'disconnect']);
+    expect(open).toHaveLength(19);
+  });
+
+  it('kết nối vượt hạn tiếp theo trong 10s bị từ chối, không đẩy thêm ai và không báo unauthorized', async () => {
+    jest.useFakeTimers();
+    const { connect, open } = setup(20);
+    await connect();
+    addSocket(open);
+
+    const err = await connect();
+    expect(err?.message).toBe(SOCKET_LIMIT_ERROR);
+    expect(err?.message).not.toBe('unauthorized');
+    expect(open).toHaveLength(20);
+
+    jest.setSystemTime(Date.now() + 10_000);
+    const next = open[0];
+    expect(await connect()).toBeUndefined();
+    expect(next.disconnect).toHaveBeenCalledWith(true);
+  });
+
+  it('kết nối của user khác không bị tính', async () => {
+    const { connect, open } = setup(30, 99);
+    expect(await connect()).toBeUndefined();
+    expect(open).toHaveLength(30);
   });
 });

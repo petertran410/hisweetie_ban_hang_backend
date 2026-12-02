@@ -6,8 +6,11 @@ import {
   larkFundCutoff,
   larkLedgerCutoff,
   readFundReceipt,
+  readPaymentVoucherDate,
   readPaymentVoucherDetails,
+  savedLarkFormDate,
   readSalaryAdvance,
+  readSalaryAdvanceDate,
   summarizeLarkInstance,
 } from './approval-lifecycle.constants';
 
@@ -271,6 +274,70 @@ describe('larkLedgerCutoff', () => {
     expect(larkLedgerCutoff(7)).toEqual(VPSG_FUND_START);
     expect(larkLedgerCutoff(null)).toEqual(LARK_LEDGER_CUTOFF);
     expect(VPHN_LEDGER_CUTOFF.toISOString()).toBe('2026-10-31T17:00:00.000Z');
+  });
+});
+
+describe('readPaymentVoucherDate', () => {
+  const field = (value: unknown, extra: Record<string, unknown> = {}) => ({
+    id: 'widget17321750020230001',
+    name: 'Ngày chi tiền',
+    type: 'date',
+    value,
+    ...extra,
+  });
+  const nov26 = new Date('2026-11-26T00:00:00+07:00');
+
+  it('reads the payment date by field id, then by label', () => {
+    expect(
+      readPaymentVoucherDate([
+        field('2026-11-26T00:00:00+07:00', { name: 'Tên ô đã đổi' }),
+      ]),
+    ).toEqual(nov26);
+    expect(
+      readPaymentVoucherDate([
+        field('2026-11-26T00:00:00+07:00', { id: 'ma-o-moi' }),
+      ]),
+    ).toEqual(nov26);
+  });
+
+  it('returns null when the date is missing or invalid', () => {
+    expect(readPaymentVoucherDate([])).toBeNull();
+    expect(readPaymentVoucherDate([field('')])).toBeNull();
+    expect(readPaymentVoucherDate([field('không phải ngày')])).toBeNull();
+  });
+
+  it('reads the request date of a salary advance, null when missing', () => {
+    const amount = {
+      id: 'widget17321752802850001',
+      type: 'amount',
+      value: 3000000,
+    };
+    expect(
+      readSalaryAdvanceDate([
+        field('2026-11-26T00:00:00+07:00', { name: 'Ngày đề xuất' }),
+        amount,
+      ]),
+    ).toEqual(nov26);
+    expect(readSalaryAdvanceDate([amount])).toBeNull();
+    expect(readSalaryAdvanceDate([])).toBeNull();
+  });
+
+  it('prefers the latest Lark form over the one saved at submission', () => {
+    const formSnapshot = { form: [field('2026-11-20T00:00:00+07:00')] };
+    const detailSnapshot = {
+      form: JSON.stringify([field('2026-11-26T00:00:00+07:00')]),
+    };
+    const saved = (form: unknown, detail: unknown) =>
+      savedLarkFormDate(
+        { formSnapshot: form, detailSnapshot: detail },
+        readPaymentVoucherDate,
+      );
+    expect(saved(formSnapshot, detailSnapshot)).toEqual(nov26);
+    for (const broken of [null, undefined, {}, { form: '{hỏng' }])
+      expect(saved(formSnapshot, broken)).toEqual(
+        new Date('2026-11-20T00:00:00+07:00'),
+      );
+    expect(saved(null, null)).toBeNull();
   });
 });
 

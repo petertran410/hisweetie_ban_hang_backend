@@ -223,6 +223,7 @@ export const PAYMENT_VOUCHER = {
     amount: 'widget17321752802850001',
     cashAmount: 'widget17643300136400001',
     description: 'widget17321750170610001',
+    paymentDate: 'widget17321750020230001',
   },
   // Theo chữ của lựa chọn "Nguồn Tiền Mặt"; nguồn khác (CHDT, không chi tiền mặt) bỏ qua.
   cashSourceBranches: {
@@ -307,17 +308,43 @@ export function readPaymentVoucherDetails(
   };
 }
 
-/** Ô "Ngày chi tiền" của đơn PHIẾU CHI (tìm theo tên ô); null nếu trống. */
+/** Ô "Ngày chi tiền" của đơn PHIẾU CHI (theo mã ô, rồi tên ô); null nếu trống. */
 export function readPaymentVoucherDate(form: ApprovalFormItem[]): Date | null {
-  const item = form.find(
-    (field) =>
-      normalizeLabel(field.name) ===
-      PAYMENT_VOUCHER.detailFieldNames.paymentDate,
-  );
+  const item =
+    form.find((field) => field.id === PAYMENT_VOUCHER.fieldIds.paymentDate) ||
+    form.find(
+      (field) =>
+        normalizeLabel(field.name) ===
+        PAYMENT_VOUCHER.detailFieldNames.paymentDate,
+    );
   const raw = item?.value;
   if (raw === undefined || raw === null || raw === '') return null;
   const date = new Date(typeof raw === 'number' ? raw : String(raw));
   return Number.isNaN(date.getTime()) ? null : date;
+}
+
+/**
+ * Ngày trên phiếu của một đơn Lark đã lưu (`read` đọc ô ngày của form): theo bản
+ * Lark mới nhất (người duyệt có thể sửa ô này), không có thì theo form lúc nhận
+ * đơn.
+ */
+export function savedLarkFormDate(
+  request: { formSnapshot?: unknown; detailSnapshot?: unknown },
+  read: (form: ApprovalFormItem[]) => Date | null,
+): Date | null {
+  for (const snapshot of [request.detailSnapshot, request.formSnapshot]) {
+    let form = (snapshot as { form?: unknown } | null | undefined)?.form;
+    if (typeof form === 'string') {
+      try {
+        form = JSON.parse(form) as unknown;
+      } catch {
+        continue;
+      }
+    }
+    const date = Array.isArray(form) ? read(form as ApprovalFormItem[]) : null;
+    if (date) return date;
+  }
+  return null;
 }
 
 /** Phần tiền mặt chi từ quỹ nội bộ của một đơn PHIẾU CHI; null nếu đơn không dùng quỹ. */
@@ -399,6 +426,11 @@ export function readSalaryAdvance(
     requestDate:
       requestDate && !Number.isNaN(requestDate.getTime()) ? requestDate : null,
   };
+}
+
+/** Ô "Ngày đề xuất" của đơn TẠM ỨNG LƯƠNG (ô ngày duy nhất của form). */
+export function readSalaryAdvanceDate(form: ApprovalFormItem[]): Date | null {
+  return readSalaryAdvance(form)?.requestDate ?? null;
 }
 
 /** Nguồn quỹ tiền mặt trên form PHIẾU THU ứng với quỹ của từng chi nhánh. */
@@ -670,7 +702,7 @@ export function summarizeLarkInstance(
       method: formText(form, ids.method),
       cashSource: formText(form, ids.cashSource),
       description: formText(form, ids.description),
-      occurredAt: fallbackDate,
+      occurredAt: readPaymentVoucherDate(form) ?? fallbackDate,
       direction: 'EXPENSE' as const,
     };
     if (!cash)

@@ -1,11 +1,14 @@
 import { Inject, Injectable, Logger, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { Prisma } from '@prisma/client';
 import * as lark from '@larksuiteoapi/node-sdk';
 import { PrismaService } from '../prisma/prisma.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { LARK_CLIENT } from '../lark-sync/lark-client.provider';
 import {
   TopicDelivery,
+  TopicMention,
+  TopicPost,
   pickTopicRoot,
   postToTopic,
 } from '../lark-sync/lark-topic';
@@ -20,12 +23,14 @@ import {
   STAGE_LABELS,
 } from './price-change.constants';
 import { PriceChangeConfigService } from './price-change-config.service';
+import { AppliedRow, costChangeRows } from './price-change.calc';
 import {
   BuiltCard,
   CardTicket,
-  GroupReplyContext,
   PcNotifyKind,
   ReminderItem,
+  buildCostChangedCard,
+  buildCostChangedReply,
   buildGroupReply,
   buildReminderCard,
   buildGroupRootCard,
@@ -46,6 +51,32 @@ interface Delivery {
   name: string;
   status: DeliveryStatus;
   error?: string;
+}
+
+interface NotifyUser {
+  id: number;
+  name: string;
+  larkUserId: string | null;
+}
+
+/** Dữ liệu phiếu cho card / tin mở chủ đề. */
+function toCardTicket(
+  t: Prisma.PriceChangeTicketGetPayload<{ include: { items: true } }>,
+): CardTicket {
+  return {
+    code: t.code,
+    createdByName: t.createdByName,
+    createdAt: t.createdAt,
+    note: t.note,
+    hasCost: t.hasCost,
+    hasSale: t.hasSale,
+    items: t.items.map((i) => ({
+      productCode: i.productCode,
+      productName: i.productName,
+      costs: (i.costs as unknown as CostLine[]) ?? [],
+      prices: (i.prices as unknown as PriceLine[]) ?? [],
+    })),
+  };
 }
 
 const NOTIFICATION_TYPE = 'price_change';
@@ -130,20 +161,7 @@ export class PriceChangeNotifyService {
     const users = ownerUsers.filter((u) => u.id !== ctx.actorId);
 
     const path = pcTicketPath(ticket.code, !VIEW_ONLY.includes(kind));
-    const cardTicket: CardTicket = {
-      code: ticket.code,
-      createdByName: ticket.createdByName,
-      createdAt: ticket.createdAt,
-      note: ticket.note,
-      hasCost: ticket.hasCost,
-      hasSale: ticket.hasSale,
-      items: ticket.items.map((i) => ({
-        productCode: i.productCode,
-        productName: i.productName,
-        costs: (i.costs as unknown as CostLine[]) ?? [],
-        prices: (i.prices as unknown as PriceLine[]) ?? [],
-      })),
-    };
+    const cardTicket = toCardTicket(ticket);
     const built = buildTicketCard(kind, cardTicket, {
       link: `${this.base()}${path}`,
       greetingNames: users.map((u) => u.name),
@@ -160,17 +178,22 @@ export class PriceChangeNotifyService {
 
     // Luồng song song: topic của phiếu trong nhóm Lark, tag người phụ trách bước mới
     const groupPost = cfg.larkChatId
-      ? await this.postToGroup(cfg.larkChatId, kind, ticket.id, cardTicket, {
-          link: `${this.base()}${path}`,
-          mentions: ownerUsers.map((u) => ({
-            name: u.name,
-            openId: u.larkUserId,
-          })),
-          reason: ctx.reason,
-          decidedByName: ctx.decidedByName,
-          decidedByRole: ctx.decidedByRole,
-          ended: ctx.ended,
-        })
+      ? await this.postToGroup(
+          cfg.larkChatId,
+          ticket.id,
+          cardTicket,
+          ownerUsers,
+          (mentions, hasTopic) =>
+            buildGroupReply(kind, {
+              link: `${this.base()}${path}`,
+              mentions,
+              resubmit: kind === 'TO_KTT' && hasTopic,
+              reason: ctx.reason,
+              decidedByName: ctx.decidedByName,
+              decidedByRole: ctx.decidedByRole,
+              ended: ctx.ended,
+            }),
+        )
       : null;
 
     await this.prisma.priceChangeEvent.create({
@@ -181,6 +204,10 @@ export class PriceChangeNotifyService {
         data: {
           kind,
           recipients: deliveries,
+          // Lý do không nhắn riêng — lịch sử phiếu phân biệt với "chưa cấu hình nhóm duyệt"
+          skippedActor: ownerUsers
+            .filter((u) => u.id === ctx.actorId)
+            .map((u) => u.name),
           ...(groupPost ? { group: groupPost } : {}),
         } as any,
       },
@@ -193,10 +220,10 @@ export class PriceChangeNotifyService {
    */
   private async postToGroup(
     chatId: string,
-    kind: PcNotifyKind,
     ticketId: number,
     t: CardTicket,
-    ctx: GroupReplyContext,
+    users: NotifyUser[],
+    replyOf: (mentions: TopicMention[], hasTopic: boolean) => TopicPost,
   ): Promise<TopicDelivery> {
     const events = await this.prisma.priceChangeEvent.findMany({
       where: { ticketId, type: PC_EVENT.NOTIFY },
@@ -208,15 +235,82 @@ export class PriceChangeNotifyService {
       chatId,
       existingRootId,
       rootCard: buildGroupRootCard(t, `${this.base()}${pcTicketPath(t.code)}`),
-      replyPost: buildGroupReply(kind, {
-        ...ctx,
-        resubmit: kind === 'TO_KTT' && !!existingRootId,
-      }),
-      mentioned: ctx.mentions.map((m) => m.name),
+      replyPost: replyOf(
+        users.map((u) => ({ name: u.name, openId: u.larkUserId })),
+        !!existingRootId,
+      ),
+      mentioned: users.map((u) => u.name),
       onRootBroken: (rootId, err) =>
         this.logger.warn(
           `Topic ${rootId} của phiếu #${ticketId} không dùng được (${err.message}) → tạo topic mới`,
         ),
+    });
+  }
+
+  /**
+   * Áp dụng xong: báo người đề xuất rồi báo giá vốn — lần lượt, để hai tin vào cùng một
+   * chủ đề của phiếu và đúng thứ tự. Không chờ kết quả — như send().
+   */
+  sendApplied(
+    ticketId: number,
+    ctx: PcNotifyContext,
+    applied: AppliedRow[],
+  ): void {
+    const logError = (what: string) => (err: Error) =>
+      this.logger.error(
+        `Gửi thông báo ${what} phiếu #${ticketId} lỗi: ${err?.message}`,
+      );
+    void this.notify('APPLIED', ticketId, ctx)
+      .catch(logError('APPLIED'))
+      .then(() => this.notifyCostChanged(ticketId, applied))
+      .catch(logError('giá vốn'));
+  }
+
+  /**
+   * Giá vốn đã đổi trên POS → báo người được chọn ở Cấu hình duyệt: tin Lark riêng + trong app,
+   * và tag họ trong chủ đề của phiếu ở nhóm Lark. Chỉ để biết: không nút, không link; gửi đủ
+   * kể cả người vừa áp dụng.
+   */
+  async notifyCostChanged(ticketId: number, applied: AppliedRow[]) {
+    const rows = costChangeRows(applied);
+    if (!rows.length) return;
+    const { costNotifyUserIds, larkChatId } = await this.pcConfig.get();
+    if (!costNotifyUserIds.length) return;
+    const ticket = await this.prisma.priceChangeTicket.findUnique({
+      where: { id: ticketId },
+      include: { items: { orderBy: { sort: 'asc' } } },
+    });
+    if (!ticket) return;
+    const users = await this.prisma.user.findMany({
+      where: { id: { in: costNotifyUserIds }, isActive: true },
+      select: { id: true, name: true, larkUserId: true },
+    });
+    const built = buildCostChangedCard(ticket, rows);
+    const recipients = await this.deliver(users, built, {
+      link: null,
+      dedupeKey: `pc_COST_CHANGED_${ticketId}`,
+    });
+    const group = larkChatId
+      ? await this.postToGroup(
+          larkChatId,
+          ticketId,
+          toCardTicket(ticket),
+          users,
+          (mentions) => buildCostChangedReply(ticket, rows, mentions),
+        )
+      : null;
+    await this.prisma.priceChangeEvent.create({
+      data: {
+        ticketId,
+        type: PC_EVENT.NOTIFY,
+        content: built.title,
+        data: {
+          kind: 'COST_CHANGED',
+          recipients,
+          skippedActor: [],
+          ...(group ? { group } : {}),
+        } as any,
+      },
     });
   }
 
@@ -247,9 +341,9 @@ export class PriceChangeNotifyService {
   }
 
   private async deliver(
-    users: { id: number; name: string; larkUserId: string | null }[],
+    users: NotifyUser[],
     built: BuiltCard,
-    opts: { link: string; dedupeKey: string },
+    opts: { link: string | null; dedupeKey: string },
   ): Promise<Delivery[]> {
     if (!users.length) return [];
     await this.notifications

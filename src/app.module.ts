@@ -75,6 +75,7 @@ import { PermissionCacheModule } from './permission-cache/permission-cache.modul
 import { ScheduleModule } from '@nestjs/schedule';
 import { ThrottlerModule } from '@nestjs/throttler';
 import { UserThrottlerGuard } from './common/guards/user-throttler.guard';
+import { ipCeilingThrottler } from './common/guards/ip-ceiling.throttler';
 import { FixedWindowThrottlerStorage } from './common/guards/fixed-window-throttler.storage';
 import { LoggingInterceptor } from './common/interceptors/logging.interceptor';
 // import { SyncKiotModule } from './sync-kiot/sync-kiot.module'; // disabled: bỏ hoàn toàn sync-kiot
@@ -123,6 +124,8 @@ import { ManufacturersModule } from './manufacturers/manufacturers.module';
     ScheduleModule.forRoot(),
     ThrottlerModule.forRoot({
       throttlers: [
+        // Trần theo IP, chỉ cho endpoint gắn @IpCeiling. Phải đứng trước default.
+        ipCeilingThrottler,
         {
           // Giới hạn mặc định toàn cục: 300 request / 60 giây / user.
           // Đếm theo user-id (UserThrottlerGuard) nên mỗi nhân viên có bucket

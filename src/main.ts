@@ -75,7 +75,8 @@ async function bootstrap() {
       'X-Request-Id',
       'Idempotency-Key',
     ],
-    exposedHeaders: ['Set-Cookie'],
+    // Retry-After: FE (khác origin) đọc được thời gian chờ khi bị 429.
+    exposedHeaders: ['Set-Cookie', 'Retry-After'],
     maxAge: 86400,
     optionsSuccessStatus: 200,
   });
