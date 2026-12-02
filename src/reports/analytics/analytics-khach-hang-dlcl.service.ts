@@ -1123,6 +1123,7 @@ export class AnalyticsKhachHangDlclService {
         SELECT x.* FROM (
           SELECT ${retDate} AS d, ro.code AS return_code, c.code AS customer_code, p.code AS product_code,
                  COALESCE(rd."confirmedQuantity", 0)::float8 AS quantity,
+                 COALESCE(rd."returnPrice", 0)::float8 AS price,
                  (COALESCE(rd."confirmedQuantity", 0) * COALESCE(rd."returnPrice", 0))::float8 AS amount,
                  COALESCE(rd."invoiceId", ro."invoiceId") AS invoice_id
           FROM return_orders ro
@@ -1170,7 +1171,8 @@ export class AnalyticsKhachHangDlclService {
       rt AS (
         SELECT x.d, x.return_code, x.customer_code, x.customer_name, x.parent_name, x.customer_type, x.is_vip, x.rep,
                x.product_code, pn.name AS product_name, pr.product_type, pr.brand, pr.category,
-               ROUND(x.quantity)::float8 AS quantity, ROUND(x.amount)::float8 AS amount
+               ROUND(x.quantity)::float8 AS quantity, ROUND(x.price)::float8 AS price,
+               ROUND(x.amount)::float8 AS amount
         FROM (
           SELECT t.*, cu.id AS cust_id, cu.parent_name, cu.customer_type, cu.is_vip, cu.region,
                  cn.name AS customer_name, ${o.reps ? Prisma.sql`r.rep` : Prisma.sql`NULL::text`} AS rep
@@ -1803,18 +1805,19 @@ export class AnalyticsKhachHangDlclService {
   }
 
   /**
-   * Xuất file (full): phiếu trả trong kỳ theo từng khách (cùng bộ lọc / cách tính với cột
+   * Xuất file (full): dòng phiếu trả trong kỳ theo phiếu × khách × sản phẩm (cùng bộ lọc / cách tính với cột
    * Số lượng trả hàng, Tổng tiền hàng sau trả hàng) để đưa vào sheet hóa đơn theo khách.
    */
   private async returnRows(ctes: Prisma.Sql, p: CurrentPeriod) {
     const rows = await this.base.q<Record<string, unknown>[]>(Prisma.sql`
       WITH ${ctes}
       SELECT x.d::text AS d, x.return_code, x.customer_code, x.customer_name, x.parent_name, x.rep,
+             x.product_code, x.product_name, x.price,
              COALESCE(SUM(x.quantity), 0)::float8 AS quantity, COALESCE(SUM(x.amount), 0)::float8 AS amount
       FROM rt x
       WHERE ${this.base.periodCond(p)}
-      GROUP BY 1, 2, 3, 4, 5, 6
-      ORDER BY 1 DESC, 2 DESC
+      GROUP BY 1, 2, 3, 4, 5, 6, 7, 8, 9
+      ORDER BY 1 DESC, 2 DESC, 8
       LIMIT ${DETAIL_EXPORT_LIMIT}`);
     return rows.map((r) => ({
       date: String(r.d),
@@ -1823,6 +1826,9 @@ export class AnalyticsKhachHangDlclService {
       customerName: (r.customer_name as string | null) ?? null,
       parentName: (r.parent_name as string | null) ?? null,
       representative: (r.rep as string | null) ?? null,
+      productCode: (r.product_code as string | null) ?? null,
+      productName: (r.product_name as string | null) ?? null,
+      price: Number(r.price),
       quantity: Number(r.quantity),
       amount: Number(r.amount),
     }));
