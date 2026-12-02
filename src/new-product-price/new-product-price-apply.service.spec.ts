@@ -63,7 +63,7 @@ const config = {
   defaults: { priceTargets: [], costBranches: [] },
 };
 
-function setup(ticket: any) {
+function setup(ticket: any, cfg: any = config) {
   const tx = {
     inventory: { updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
     product: { update: jest.fn().mockResolvedValue({}) },
@@ -107,6 +107,7 @@ function setup(ticket: any) {
         { id: 11, name: 'Bảng Giá Buôn HN' },
         { id: 12, name: 'Bảng Giá Lẻ HCM' },
         { id: 13, name: 'Bảng Giá Buôn HCM' },
+        { id: 24, name: 'BẢNG GIÁ SHOPEE' },
       ]),
     },
     newProductPriceTicket: {
@@ -119,14 +120,14 @@ function setup(ticket: any) {
     create: jest.fn().mockResolvedValue({ id: 500, code: 'SP000500' }),
   };
   const larkSync = { enqueueSync: jest.fn() };
-  const notify = { send: jest.fn() };
+  const notify = { send: jest.fn(), sendProductCreated: jest.fn() };
   const service = {
     getTicketOrThrow: jest.fn().mockResolvedValue(ticket),
     actorOf: (u: any) => ({ id: u.id, isSuperAdmin: false, permissions: [] }),
     audit: jest.fn(),
     findOne: jest.fn().mockResolvedValue({ ok: true }),
   };
-  const nppConfig = { get: jest.fn().mockResolvedValue(config) };
+  const nppConfig = { get: jest.fn().mockResolvedValue(cfg) };
   const factoryProducts = { create: jest.fn().mockResolvedValue({ id: 1 }) };
   const svc = new NewProductPriceApplyService(
     prisma,
@@ -237,9 +238,35 @@ describe('NewProductPriceApplyService', () => {
       }),
     );
     expect(larkSync.enqueueSync).toHaveBeenCalledWith(500);
-    expect(notify.send).toHaveBeenCalledWith('PRODUCT_CREATED', 7, {
-      actorId: 60,
-    });
+    expect(notify.sendProductCreated.mock.calls[0][2]).toEqual([
+      { targetName: 'Giá vốn Hà Nội', before: null, after: 100000 },
+      { targetName: 'Giá vốn Sài Gòn', before: null, after: 105000 },
+      { targetName: 'Giá vốn CH Diệp Trà', before: null, after: 98000 },
+      { targetName: 'Giá Shopee', before: null, after: null, unchanged: true },
+    ]);
+  });
+
+  it('apply có Giá Shopee, Giá lẻ HCM: ghi vào bảng giá và báo đủ giá vốn, giá lẻ HCM, giá Shopee', async () => {
+    const { svc, tx, notify } = setup(
+      baseTicket({ priceShopee: D(120000), priceSgRetail: D(160000) }),
+      {
+        ...config,
+        priceTargets: { ...config.priceTargets, SHOPEE: 24 },
+      },
+    );
+    await svc.apply(7, dataUser);
+    expect(tx.priceBookDetail.upsert).toHaveBeenCalledWith(
+      expect.objectContaining({
+        create: { priceBookId: 24, productId: 500, price: 120000 },
+      }),
+    );
+    expect(notify.sendProductCreated).toHaveBeenCalledWith(7, { actorId: 60 }, [
+      { targetName: 'Giá vốn Hà Nội', before: null, after: 100000 },
+      { targetName: 'Giá vốn Sài Gòn', before: null, after: 105000 },
+      { targetName: 'Giá vốn CH Diệp Trà', before: null, after: 98000 },
+      { targetName: 'Bảng Giá Lẻ HCM', before: null, after: 160000 },
+      { targetName: 'BẢNG GIÁ SHOPEE', before: null, after: 120000 },
+    ]);
   });
 
   it('apply lại sau lỗi bước 2: không tạo sản phẩm trùng', async () => {

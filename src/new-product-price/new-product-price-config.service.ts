@@ -24,6 +24,8 @@ export interface NppConfig {
   /** Nhóm Lark dạng chủ đề nhận tin song song (mỗi phiếu 1 chủ đề). null = tắt. */
   larkChatId: string | null;
   remindersEnabled: boolean;
+  /** Người nhận tin giá vốn, giá lẻ HCM, giá Shopee khi tạo sản phẩm (chỉ để biết). */
+  shopeeNotifyUserIds: number[];
   /** Các mục đang dùng giá trị dò mặc định (chưa lưu cấu hình). */
   defaults: { priceTargets: PriceTargetKey[]; costBranches: CostGroupKey[] };
   updatedAt: Date | null;
@@ -31,6 +33,8 @@ export interface NppConfig {
 }
 
 const CONFIG_ID = 1;
+/** Người nhận tin giá Shopee lưu chung cột JSON `approvers` (khóa riêng) để không phải thêm cột DB. */
+const SHOPEE_NOTIFY_KEY = 'shopeeNotifyUserIds';
 
 function asRecord(
   value: Prisma.JsonValue | null | undefined,
@@ -143,6 +147,7 @@ export class NewProductPriceConfigService {
       costBranches,
       larkChatId: row?.larkChatId ?? null,
       remindersEnabled: row?.remindersEnabled ?? true,
+      shopeeNotifyUserIds: toIds(approversRaw[SHOPEE_NOTIFY_KEY]),
       defaults,
       updatedAt: row?.updatedAt ?? null,
       updatedByName: row?.updatedByName ?? null,
@@ -162,13 +167,21 @@ export class NewProductPriceConfigService {
       updatedByName: actor.name ?? null,
     };
 
-    if (dto.approvers) {
+    // Cột approvers ghi lại cả cột → luôn giữ danh sách nhận tin giá Shopee cùng các nhóm duyệt.
+    if (dto.approvers || dto.shopeeNotifyUserIds !== undefined) {
       const approvers = {} as Record<string, number[]>;
       const allIds = new Set<number>();
       for (const g of NPP_GROUPS) {
-        approvers[g] = toIds(dto.approvers[g]);
+        approvers[g] = dto.approvers
+          ? toIds(dto.approvers[g])
+          : current.approvers[g];
         approvers[g].forEach((id) => allIds.add(id));
       }
+      approvers[SHOPEE_NOTIFY_KEY] =
+        dto.shopeeNotifyUserIds !== undefined
+          ? toIds(dto.shopeeNotifyUserIds)
+          : current.shopeeNotifyUserIds;
+      approvers[SHOPEE_NOTIFY_KEY].forEach((id) => allIds.add(id));
       if (allIds.size) {
         const found = await this.prisma.user.count({
           where: { id: { in: [...allIds] } },

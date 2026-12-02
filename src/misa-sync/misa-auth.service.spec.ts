@@ -1,4 +1,4 @@
-import { of } from 'rxjs';
+import { from, of } from 'rxjs';
 import { MisaAuthService } from './misa-auth.service';
 
 describe('MisaAuthService OpenAPI token flow', () => {
@@ -47,5 +47,43 @@ describe('MisaAuthService OpenAPI token flow', () => {
         },
       },
     );
+  });
+
+  it('shares one token request between concurrent force refreshes', async () => {
+    let resolveTokenRequest!: (value: unknown) => void;
+    const tokenResponse = new Promise((resolve) => {
+      resolveTokenRequest = resolve;
+    }).then(() => ({
+      data: {
+        Success: true,
+        Data: {
+          access_token: 'fresh-token',
+          expired_time: new Date(Date.now() + 2 * 60 * 60 * 1000).toISOString(),
+        },
+      },
+    }));
+    const post = jest.fn().mockReturnValue(from(tokenResponse));
+    const config = {
+      get: jest.fn(
+        (key: string) =>
+          ({
+            MISA_CLIENT_ID: 'client-id',
+            MISA_ACCESS_CODE: 'access-code',
+            MISA_ORG_COMPANY_CODE: 'company-code',
+          })[key],
+      ),
+    };
+    const service = new MisaAuthService(config as any, { post } as any);
+    jest.spyOn((service as any).logger, 'log').mockImplementation(() => {});
+
+    const first = service.forceRefreshToken();
+    const second = service.forceRefreshToken();
+    resolveTokenRequest(undefined);
+
+    await expect(Promise.all([first, second])).resolves.toEqual([
+      'fresh-token',
+      'fresh-token',
+    ]);
+    expect(post).toHaveBeenCalledTimes(1);
   });
 });

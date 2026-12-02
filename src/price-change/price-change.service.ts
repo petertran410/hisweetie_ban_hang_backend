@@ -855,6 +855,7 @@ export class PriceChangeService {
       ...new Set([
         ...PC_GROUPS.flatMap((g) => cfg.approvers[g]),
         ...cfg.costNotifyUserIds,
+        ...cfg.shopeeNotifyUserIds,
       ]),
     ];
     const users = ids.length

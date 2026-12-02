@@ -203,6 +203,94 @@ describe('CashFlowsService.findAll', () => {
   });
 });
 
+describe('CashFlowsService.findAll → relatedCodes', () => {
+  const findMany = () => jest.fn().mockResolvedValue([]);
+  const prisma = {
+    invoice: { findUnique: jest.fn() },
+    cashFlow: { findMany: findMany(), count: jest.fn(), groupBy: findMany() },
+    returnOrder: { groupBy: findMany(), findMany: findMany() },
+    customer: { findMany: findMany() },
+    supplier: { findMany: findMany() },
+    invoicePayment: { findMany: findMany() },
+    orderPayment: { findMany: findMany() },
+    purchaseOrderPayment: { findMany: findMany() },
+    orderSupplierPayment: { findMany: findMany() },
+    payableAllocation: { findMany: findMany() },
+    $queryRaw: findMany(),
+  };
+  const service = new CashFlowsService(prisma as any, {} as any);
+
+  beforeEach(() => {
+    prisma.cashFlow.findMany.mockResolvedValue([
+      { id: 1, code: 'TT001' },
+      { id: 2, code: 'PCPN002' },
+      { id: 3, code: 'TT003' },
+    ]);
+    prisma.cashFlow.count.mockResolvedValue(3);
+  });
+
+  it('không truy vấn mã liên quan khi không xin', async () => {
+    prisma.invoicePayment.findMany.mockClear();
+    const result = await service.findAll({ pageSize: 15, currentItem: 0 });
+
+    expect(prisma.invoicePayment.findMany).not.toHaveBeenCalled();
+    expect(result.data[0]).not.toHaveProperty('relatedCodes');
+  });
+
+  it('gom mã chứng từ theo FK hoặc tiền tố mã, bỏ trùng, giữ thứ tự tab chi tiết', async () => {
+    prisma.invoicePayment.findMany.mockResolvedValue([
+      { code: 'TT001', cashFlowId: null, invoice: { code: 'HD100' } },
+      { code: 'TT001-2', cashFlowId: 1, invoice: { code: 'HD101' } },
+      { code: 'TTHD100', cashFlowId: 1, invoice: { code: 'HD100' } },
+    ]);
+    prisma.returnOrder.findMany.mockResolvedValue([
+      { cashFlowId: 3, invoice: { code: 'HD300' } },
+    ]);
+    prisma.orderPayment.findMany.mockResolvedValue([
+      { code: 'TT001', order: { code: 'DH100' } },
+    ]);
+    prisma.purchaseOrderPayment.findMany.mockResolvedValue([
+      { code: 'PCPN002', cashFlowId: 2, purchaseOrder: { code: 'PN1' } },
+      { code: 'X', cashFlowId: 2, purchaseOrder: { code: 'PN2' } },
+    ]);
+    prisma.orderSupplierPayment.findMany.mockResolvedValue([]);
+    prisma.payableAllocation.findMany.mockResolvedValue([
+      { targetCode: 'SX9', batch: { cashFlowId: 3 } },
+    ]);
+
+    const result = await service.findAll({
+      includeRelatedCodes: true,
+      pageSize: 15,
+      currentItem: 0,
+    });
+
+    const byId = Object.fromEntries(
+      result.data.map((cf: any) => [cf.id, cf.relatedCodes]),
+    );
+    expect(byId[1]).toEqual([
+      { entity: 'invoice', code: 'HD100' },
+      { entity: 'invoice', code: 'HD101' },
+      { entity: 'order', code: 'DH100' },
+    ]);
+    expect(byId[2]).toEqual([
+      { entity: 'purchase-order', code: 'PN1' },
+      { entity: 'purchase-order', code: 'PN2' },
+    ]);
+    expect(byId[3]).toEqual([
+      { entity: 'invoice', code: 'HD300' },
+      { entity: 'production', code: 'SX9' },
+    ]);
+
+    const invoiceWhere = prisma.invoicePayment.findMany.mock.calls[0][0].where;
+    expect(invoiceWhere.OR).toEqual(
+      expect.arrayContaining([
+        { code: { startsWith: 'TT001' } },
+        { cashFlowId: { in: [1, 2, 3] } },
+      ]),
+    );
+  });
+});
+
 describe('CashFlowsService approval cashflows', () => {
   it('preserves transfer method for an internal receipt transfer', async () => {
     const created: any[] = [];

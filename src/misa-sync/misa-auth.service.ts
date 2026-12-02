@@ -13,6 +13,9 @@ import {
 export class MisaAuthService {
   private readonly logger = new Logger(MisaAuthService.name);
   private cachedToken: MisaCachedTokenDto | null = null;
+  // Lần lấy token đang chạy: nhiều request cùng cần token mới (vd đẩy lẻ trong
+  // lúc đang đẩy hàng loạt, cùng gặp lỗi token) dùng chung 1 lần gọi MISA.
+  private refreshInFlight: Promise<string> | null = null;
 
   constructor(
     private readonly configService: ConfigService,
@@ -47,9 +50,21 @@ export class MisaAuthService {
   }
 
   /**
+   * Lấy token mới; các lần gọi trùng lúc dùng chung 1 request.
+   */
+  private refreshToken(): Promise<string> {
+    if (!this.refreshInFlight) {
+      this.refreshInFlight = this.requestNewToken().finally(() => {
+        this.refreshInFlight = null;
+      });
+    }
+    return this.refreshInFlight;
+  }
+
+  /**
    * Gọi API để lấy token mới
    */
-  private async refreshToken(): Promise<string> {
+  private async requestNewToken(): Promise<string> {
     const baseUrl = this.getBaseUrl();
     const clientId = this.configService.get<string>('MISA_CLIENT_ID');
     const accessCode = this.configService.get<string>('MISA_ACCESS_CODE');
@@ -147,10 +162,11 @@ export class MisaAuthService {
   }
 
   /**
-   * Force refresh token (dùng khi cần)
+   * Force refresh token (dùng khi MISA báo token hết hạn / không hợp lệ)
    */
   async forceRefreshToken(): Promise<string> {
-    this.cachedToken = null;
+    // Đang có lần lấy token chạy dở thì dùng luôn kết quả đó (token mới).
+    if (!this.refreshInFlight) this.cachedToken = null;
     return this.refreshToken();
   }
 

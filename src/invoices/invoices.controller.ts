@@ -180,6 +180,19 @@ export class InvoicesController {
     return this.invoicesService.getVatTotals(query, user);
   }
 
+  @Get('vat/push-candidates')
+  @RequirePermissions('vat_invoices:push')
+  @ApiOperation({
+    summary:
+      'Mã các hóa đơn VAT match filter cần đẩy Misa (bỏ hóa đơn đã đồng bộ / đã hủy)',
+  })
+  getVatPushCandidates(
+    @Query() query: InvoiceQueryDto,
+    @CurrentUser() user: any,
+  ) {
+    return this.invoicesService.getVatPushCandidates(query, user);
+  }
+
   @Get('vat/export-detail/columns')
   @RequirePermissions('vat_invoices:export')
   @ApiOperation({ summary: 'Catalog cột export chi tiết hóa đơn VAT' })

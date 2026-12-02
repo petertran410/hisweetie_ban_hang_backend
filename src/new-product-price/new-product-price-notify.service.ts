@@ -18,11 +18,14 @@ import {
   NppNotifyKind,
   ReminderItem,
   buildReminderCard,
+  buildShopeeNoticeCard,
+  buildShopeeNoticeReply,
   buildTicketCard,
   buildTopicReply,
   buildTopicRootCard,
 } from './new-product-price-lark-cards';
 import { pickTopicRoot, postToTopic } from '../lark-sync/lark-topic';
+import type { PriceNoticeChange } from '../lark-sync/price-notice';
 
 export interface NotifyContext {
   actorId?: number | null;
@@ -224,6 +227,95 @@ export class NewProductPriceNotifyService {
     });
   }
 
+  /**
+   * Tạo sản phẩm xong: báo người đề xuất, rồi báo người theo dõi giá Shopee (giá vốn, giá lẻ
+   * HCM, giá Shopee) — lần lượt để tin vào cùng một chủ đề và đúng thứ tự. Không chờ kết quả.
+   */
+  sendProductCreated(
+    ticketId: number,
+    ctx: NotifyContext,
+    prices: PriceNoticeChange[],
+  ): void {
+    const logError = (what: string) => (err: Error) =>
+      this.logger.error(
+        `Gửi thông báo ${what} phiếu #${ticketId} lỗi: ${err?.message}`,
+      );
+    void this.notify('PRODUCT_CREATED', ticketId, ctx)
+      .catch(logError('PRODUCT_CREATED'))
+      .then(() => this.notifyShopeeTeam(ticketId, prices))
+      .catch(logError('giá vốn / giá lẻ HCM / giá Shopee'));
+  }
+
+  /**
+   * Giá vốn, giá lẻ HCM, giá Shopee của sản phẩm mới → báo người được chọn ở Cấu hình duyệt:
+   * tin Lark riêng + trong app, và tag họ trong chủ đề của phiếu ở nhóm Lark. Chỉ để biết:
+   * không nút, không link; gửi đủ kể cả người vừa áp dụng.
+   */
+  async notifyShopeeTeam(ticketId: number, prices: PriceNoticeChange[]) {
+    if (!prices.some((p) => !p.unchanged)) return;
+    const cfg = await this.nppConfig.get();
+    if (!cfg.shopeeNotifyUserIds.length) return;
+    const ticket = await this.prisma.newProductPriceTicket.findUnique({
+      where: { id: ticketId },
+    });
+    if (!ticket?.productCode) return;
+    const users = await this.prisma.user.findMany({
+      where: { id: { in: cfg.shopeeNotifyUserIds }, isActive: true },
+      select: { id: true, name: true, larkUserId: true },
+    });
+    const info = {
+      code: ticket.code,
+      productCode: ticket.productCode,
+      productName: ticket.productName,
+      createdByName: ticket.createdByName,
+      createdAt: ticket.createdAt,
+      appliedByName: ticket.appliedByName,
+      appliedAt: ticket.appliedAt,
+    };
+    const built = buildShopeeNoticeCard(info, prices);
+    const recipients = await this.deliver(users, built, {
+      link: null,
+      dedupeKey: `SHOPEE_CHANGED_${ticket.id}`,
+    });
+
+    const chatId = cfg.larkChatId;
+    await this.serial(ticket.id, async () => {
+      const group = chatId
+        ? await postToTopic(this.larkClient, {
+            chatId,
+            existingRootId: await this.findTopicRoot(ticket.id, chatId),
+            rootCard: buildTopicRootCard(
+              ticket,
+              `${this.base()}${this.ticketPath(ticket.code)}`,
+            ),
+            replyPost: buildShopeeNoticeReply(
+              info,
+              prices,
+              users.map((u) => ({ name: u.name, openId: u.larkUserId })),
+            ),
+            mentioned: users.map((u) => u.name),
+            onRootBroken: (rootId, err) =>
+              this.logger.warn(
+                `Chủ đề ${rootId} của phiếu ${ticket.code} không dùng được (${err.message}) → mở chủ đề mới`,
+              ),
+          })
+        : undefined;
+      await this.prisma.newProductPriceEvent.create({
+        data: {
+          ticketId: ticket.id,
+          type: NPP_EVENT.NOTIFY,
+          content: built.title,
+          data: {
+            kind: 'SHOPEE_CHANGED',
+            recipients,
+            skippedActor: [],
+            ...(group ? { group } : {}),
+          } as any,
+        },
+      });
+    });
+  }
+
   /** Chạy lần lượt theo phiếu (event ghi chủ đề xong mới tới lượt sau). */
   private serial<T>(ticketId: number, fn: () => Promise<T>): Promise<T> {
     const prev = this.topicQueue.get(ticketId) ?? Promise.resolve();
@@ -283,7 +375,7 @@ export class NewProductPriceNotifyService {
   private async deliver(
     users: { id: number; name: string; larkUserId: string | null }[],
     built: BuiltCard,
-    opts: { link: string; dedupeKey: string },
+    opts: { link: string | null; dedupeKey: string },
   ): Promise<Delivery[]> {
     if (!users.length) return [];
     await this.notifications
