@@ -76,6 +76,8 @@ const DETAIL_COLUMNS = [
   'representative',
 ] as const;
 const INTERNAL_PROGRAM = 'internal';
+/** Phiếu trả đã nhận hàng (STOCK_RECEIVED, COMPLETED) — như Báo cáo Khách hàng. */
+const RETURN_COUNTED_STATUS = [2, 4];
 /** Danh sách đại lý của chương trình này cũng là bảng người đại diện (gộp khách). */
 const REP_PROGRAM = 'lermao';
 
@@ -119,7 +121,8 @@ type CubeMap = Map<string, Map<string, MV>>;
 type Need = { orders?: boolean; customers?: boolean };
 /** 1 phép gom trong cubes(): nguồn (ln / inv), ≤ 2 chiều, các khoảng ngày (bucket). */
 interface CubeSpec {
-  src: 'line' | 'inv';
+  /** ret: dòng phiếu trả (CTE rt, chỉ khi ctes có returns). */
+  src: 'line' | 'inv' | 'ret';
   dims: (DimName | null)[];
   buckets: Bucket[];
   need: Need;
@@ -162,12 +165,18 @@ interface CteOpts {
   productType?: string;
   /** Gắn người đại diện (cột rep) cho từng khách theo danh sách đại lý ĐLCL Lermao. */
   reps?: boolean;
+  /** Dựng CTE rt: dòng phiếu trả đã nhận hàng, cùng bộ lọc khách / hàng với ln. */
+  returns?: boolean;
 }
 
 export type PivotMeasure =
   | 'value'
   | 'mom'
   | 'amount'
+  /** Tiền hàng − tiền hàng trả (cùng sản phẩm, theo ngày nhận hàng trả). */
+  | 'netAmount'
+  /** Số lượng hàng trả. */
+  | 'retQuantity'
   | 'orders'
   | 'quantity'
   | 'general'
@@ -372,7 +381,7 @@ export class AnalyticsKhachHangDlclService {
     }
     const metric = q.metric ?? 'amount';
     const grid = this.monthGrid(q.year, p);
-    const opts: CteOpts = { program, reps: true };
+    const opts: CteOpts = { program, reps: true, returns: true };
     if (q.invoicesOf !== undefined) {
       const ctes = await this.ctes(q, this.base.periodCond(p), opts);
       return {
@@ -383,7 +392,7 @@ export class AnalyticsKhachHangDlclService {
     const pf = this.productFiltered(q, opts);
     const ctes = await this.ctes(q, this.bucketSql(grid.buckets).cond, opts);
     const need = needFor(metric, { orders: true });
-    const [[line, inv], detail] = await Promise.all([
+    const [[line, inv, ret], detail, returns] = await Promise.all([
       this.cubes(ctes, [
         {
           src: 'line',
@@ -397,8 +406,15 @@ export class AnalyticsKhachHangDlclService {
           buckets: grid.buckets,
           need,
         },
+        {
+          src: 'ret',
+          dims: ['repParent', 'product'],
+          buckets: grid.buckets,
+          need: {},
+        },
       ]),
       this.detail(ctes, p, q.full),
+      q.full ? this.returnRows(ctes, p) : Promise.resolve(undefined),
     ]);
     const common = {
       columns: grid.columns,
@@ -407,6 +423,7 @@ export class AnalyticsKhachHangDlclService {
       productFiltered: pf,
       line,
       inv,
+      ret,
       hideBlank: program.categories.length > 0,
     };
     return {
@@ -416,15 +433,23 @@ export class AnalyticsKhachHangDlclService {
       byCustomer: this.pivot({
         ...common,
         rows: [0, 1],
-        measures: ['amount', 'orders', 'quantity', 'mom'],
+        measures: [
+          'amount',
+          'netAmount',
+          'orders',
+          'quantity',
+          'retQuantity',
+          'mom',
+        ],
       }),
       byProduct: this.pivot({
         ...common,
         rows: [1, 0],
-        measures: ['amount', 'quantity', 'mom'],
+        measures: ['amount', 'netAmount', 'quantity', 'retQuantity', 'mom'],
       }),
       growth: this.monthSeries(grid, metric, pf, line, inv),
       detail,
+      returns,
     };
   }
 
@@ -447,7 +472,7 @@ export class AnalyticsKhachHangDlclService {
     }
     const metric = q.metric ?? 'amount';
     const grid = this.monthGrid(q.year, p);
-    const opts: CteOpts = { program, reps: true };
+    const opts: CteOpts = { program, reps: true, returns: true };
     if (q.invoicesOf !== undefined) {
       const ctes = await this.ctes(q, this.base.periodCond(p), opts);
       return {
@@ -465,7 +490,7 @@ export class AnalyticsKhachHangDlclService {
         vipOnly: true,
       }),
     ]);
-    const [[line, inv, cat], [pie], detail] = await Promise.all([
+    const [[line, inv, cat, ret], [pie], detail, returns] = await Promise.all([
       this.cubes(ctes, [
         { src: 'line', dims: ['repCustomer'], buckets: grid.buckets, need },
         { src: 'inv', dims: ['repCustomer'], buckets: grid.buckets, need },
@@ -477,6 +502,7 @@ export class AnalyticsKhachHangDlclService {
           need,
           where: this.topNWhere(p, metric, 5),
         },
+        { src: 'ret', dims: ['repCustomer'], buckets: grid.buckets, need: {} },
       ]),
       this.cubes(pieCtes, [
         {
@@ -487,6 +513,7 @@ export class AnalyticsKhachHangDlclService {
         },
       ]),
       this.detail(ctes, p, q.full),
+      q.full ? this.returnRows(ctes, p) : Promise.resolve(undefined),
     ]);
     const common = {
       columns: grid.columns,
@@ -495,6 +522,7 @@ export class AnalyticsKhachHangDlclService {
       productFiltered: pf,
       line,
       inv,
+      ret,
       hideBlank: program.categories.length > 0,
     };
     return {
@@ -503,12 +531,13 @@ export class AnalyticsKhachHangDlclService {
       byCustomer: this.pivot({
         ...common,
         rows: [0],
-        measures: ['value', 'mom'],
+        measures: ['value', 'netAmount', 'retQuantity', 'mom'],
       }),
       byCategory: this.monthByDim(grid, metric, cat),
       trend: this.monthSeries(grid, metric, pf, line, inv),
       pie: this.dimList(pie, metric, TOTAL),
       detail,
+      returns,
     };
   }
 
@@ -533,7 +562,7 @@ export class AnalyticsKhachHangDlclService {
     }
     const metric = q.metric ?? 'amount';
     const grid = this.monthGrid(q.year, p);
-    const opts: CteOpts = { program, reps: true };
+    const opts: CteOpts = { program, reps: true, returns: true };
     if (q.invoicesOf !== undefined) {
       const ctes = await this.ctes(q, this.base.periodCond(p), opts);
       return {
@@ -545,7 +574,7 @@ export class AnalyticsKhachHangDlclService {
     const ctes = await this.ctes(q, this.bucketSql(grid.buckets).cond, opts);
     const need = needFor(metric);
     const periodB = this.periodBuckets(grid);
-    const [[line, inv, prod, trend], detail] = await Promise.all([
+    const [[line, inv, prod, trend, ret], detail, returns] = await Promise.all([
       this.cubes(ctes, [
         {
           src: 'line',
@@ -566,8 +595,15 @@ export class AnalyticsKhachHangDlclService {
           buckets: periodB,
           need,
         },
+        {
+          src: 'ret',
+          dims: ['repParent', 'product'],
+          buckets: grid.buckets,
+          need: {},
+        },
       ]),
       this.detail(ctes, p, q.full),
+      q.full ? this.returnRows(ctes, p) : Promise.resolve(undefined),
     ]);
     const common = {
       prevOf: grid.prevOf,
@@ -575,6 +611,7 @@ export class AnalyticsKhachHangDlclService {
       productFiltered: pf,
       line,
       inv,
+      ret,
       hideBlank: program.categories.length > 0,
     };
     return {
@@ -587,15 +624,16 @@ export class AnalyticsKhachHangDlclService {
         ...common,
         columns: grid.columns.filter((c) => c.key === TOTAL),
         rows: [1, 0],
-        measures: ['quantity'],
+        measures: ['quantity', 'retQuantity', 'netAmount'],
       }),
       byCustomer: this.pivot({
         ...common,
         columns: grid.columns,
         rows: [0, 1],
-        measures: ['value', 'mom'],
+        measures: ['value', 'netAmount', 'retQuantity', 'mom'],
       }),
       detail,
+      returns,
     };
   }
 
@@ -1016,7 +1054,16 @@ export class AnalyticsKhachHangDlclService {
       parentName: q.parentName,
       region: q.region,
     } as AnalyticsBusinessQueryDto;
-    const base = await this.base.baseCtes(baseQ, dateCond);
+    // Phiếu trả đã nhận hàng, ngày VN = ngày xác nhận nhận hàng (thiếu thì ngày tạo).
+    const retDate = Prisma.sql`(COALESCE(ro."confirmedAt", ro."createdAt") + interval '7 hour')::date`;
+    const retStatus = Prisma.join(RETURN_COUNTED_STATUS);
+    const base = await this.base.baseCtes(baseQ, dateCond, {
+      extraCustomers: o.returns
+        ? Prisma.sql`SELECT x.code FROM (
+            SELECT c.code, ${retDate} AS d FROM return_orders ro JOIN customers c ON c.id = ro."customerId"
+            WHERE ro.status IN (${retStatus})) x WHERE ${dateCond}`
+        : undefined,
+    });
     const lake = await this.base.dataLakeReady();
     const eq = (col: Prisma.Sql, v: string) =>
       Prisma.sql`lower(COALESCE(${col}, '')) = lower(${v})`;
@@ -1067,6 +1114,31 @@ export class AnalyticsKhachHangDlclService {
       )`
       : Prisma.empty;
 
+    // Dòng phiếu trả trong kỳ (khách đang hoạt động, hàng đang hoạt động). Dòng gắn hóa đơn chỉ
+    // tính khi hóa đơn đó được tính ở phía bán (inv_all: không hủy, NV thuộc team sale) → không trừ
+    // hàng trả của doanh số không được đếm; dòng không gắn hóa đơn trừ theo khách.
+    const retRaw = o.returns
+      ? Prisma.sql`,
+      dl_rt_raw AS (
+        SELECT x.* FROM (
+          SELECT ${retDate} AS d, ro.code AS return_code, c.code AS customer_code, p.code AS product_code,
+                 COALESCE(rd."confirmedQuantity", 0)::float8 AS quantity,
+                 (COALESCE(rd."confirmedQuantity", 0) * COALESCE(rd."returnPrice", 0))::float8 AS amount,
+                 COALESCE(rd."invoiceId", ro."invoiceId") AS invoice_id
+          FROM return_orders ro
+          JOIN return_order_details rd ON rd."returnOrderId" = ro.id
+          JOIN customers c ON c.id = ro."customerId" AND c."isActive"
+          LEFT JOIN products p ON p.id = rd."productId"
+          WHERE ro.status IN (${retStatus}) AND ${ACTIVE_PRODUCT}
+        ) x
+        WHERE ${dateCond}
+          AND (x.invoice_id IS NULL OR x.invoice_id IN (SELECT id FROM inv_all WHERE is_new))
+      )`
+      : Prisma.empty;
+    const custCodes = o.returns
+      ? Prisma.sql`SELECT customer_code FROM inv_raw WHERE customer_code IS NOT NULL UNION SELECT customer_code FROM dl_rt_raw`
+      : Prisma.sql`SELECT customer_code FROM inv_raw WHERE customer_code IS NOT NULL`;
+
     // Người đại diện: mã khách CHỨA mẫu (như cột đại lý của trang ĐLCL Lermao). Khớp nhiều người
     // → mẫu dài nhất (cụ thể nhất), rồi theo thứ tự: mỗi khách chỉ thuộc 1 người để không cộng trùng.
     const repCte = o.reps
@@ -1075,10 +1147,42 @@ export class AnalyticsKhachHangDlclService {
         SELECT DISTINCT ON (c.code) c.code, d.name AS rep
         FROM analytics_strategic_distributors d
         CROSS JOIN LATERAL unnest(d.customer_codes) pat
-        JOIN (SELECT DISTINCT customer_code AS code FROM inv_raw WHERE customer_code IS NOT NULL) c
+        JOIN (SELECT DISTINCT customer_code AS code FROM (${custCodes}) cc) c
           ON btrim(pat) <> '' AND strpos(lower(c.code), lower(btrim(pat))) > 0
         WHERE d.program_code = ${REP_PROGRAM} AND d.is_active AND NOT d.match_all
         ORDER BY c.code, length(btrim(pat)) DESC, d.sort_order, d.id
+      )`
+      : Prisma.empty;
+
+    // Bộ lọc khách của baseCtes (khách cha / vùng / nhóm đặc biệt) áp lại cho dòng trả.
+    const retCustConds: Prisma.Sql[] = [];
+    if (q.parentName)
+      retCustConds.push(Prisma.sql`x.parent_name = ${q.parentName}`);
+    if (q.region) retCustConds.push(Prisma.sql`x.region = ${q.region}`);
+    if (q.customerGroupId)
+      retCustConds.push(Prisma.sql`EXISTS (SELECT 1 FROM customer_group_details g
+        WHERE g."customerId" = x.cust_id AND g."customerGroupId" = ${q.customerGroupId})`);
+    const retCustAnd = retCustConds.length
+      ? Prisma.sql`AND ${Prisma.join(retCustConds, ' AND ')}`
+      : Prisma.empty;
+    const rtCte = o.returns
+      ? Prisma.sql`,
+      rt AS (
+        SELECT x.d, x.return_code, x.customer_code, x.customer_name, x.parent_name, x.customer_type, x.is_vip, x.rep,
+               x.product_code, pn.name AS product_name, pr.product_type, pr.brand, pr.category,
+               ROUND(x.quantity)::float8 AS quantity, ROUND(x.amount)::float8 AS amount
+        FROM (
+          SELECT t.*, cu.id AS cust_id, cu.parent_name, cu.customer_type, cu.is_vip, cu.region,
+                 cn.name AS customer_name, ${o.reps ? Prisma.sql`r.rep` : Prisma.sql`NULL::text`} AS rep
+          FROM dl_rt_raw t
+          JOIN cust cu ON cu.code = t.customer_code
+          LEFT JOIN dl_cname cn ON cn.code = t.customer_code
+          ${o.reps ? Prisma.sql`LEFT JOIN dl_rep r ON r.code = t.customer_code` : Prisma.empty}
+        ) x
+        LEFT JOIN prod pr ON pr.code = x.product_code
+        LEFT JOIN dl_pname pn ON pn.code = x.product_code
+        ${q.productPhase ? Prisma.sql`LEFT JOIN dl_phase ph ON ph.code = x.product_code` : Prisma.empty}
+        WHERE true ${retCustAnd} ${invAnd} ${lineAnd}
       )`
       : Prisma.empty;
 
@@ -1096,10 +1200,10 @@ export class AnalyticsKhachHangDlclService {
       : Prisma.empty;
 
     return Prisma.sql`
-      ${base}${progCte},
+      ${base}${progCte}${retRaw},
       dl_cname AS (
         SELECT DISTINCT ON (c.code) c.code, c.name
-        FROM customers c WHERE c.code IN (SELECT customer_code FROM inv_raw WHERE customer_code IS NOT NULL)
+        FROM customers c WHERE c.code IN (${custCodes})
         ORDER BY c.code, c.id
       )${repCte},
       inv AS (
@@ -1137,7 +1241,7 @@ export class AnalyticsKhachHangDlclService {
         LEFT JOIN dl_pname pn ON pn.code = l.product_code
         ${q.productPhase ? Prisma.sql`LEFT JOIN dl_phase ph ON ph.code = l.product_code` : Prisma.empty}
         WHERE true ${lineAnd}
-      )`;
+      )${rtCte}`;
   }
 
   /**
@@ -1214,7 +1318,7 @@ export class AnalyticsKhachHangDlclService {
       return Prisma.sql`(
         SELECT ${idx}::int AS part, b.k AS bucket, ${Prisma.join(sel)}, ${this.metricsSql(sp.src, sp.need)}
         FROM (SELECT x.*${inner.length ? Prisma.sql`, ${Prisma.join(inner)}` : Prisma.empty}
-              FROM ${Prisma.raw(sp.src === 'line' ? 'ln' : 'inv')} x) x
+              FROM ${Prisma.raw(sp.src === 'line' ? 'ln' : sp.src === 'ret' ? 'rt' : 'inv')} x) x
         ${rangeDaysJoin(values, Prisma.raw('x.d'), 'b')}
         ${sp.where ? Prisma.sql`WHERE ${sp.where}` : Prisma.empty}
         GROUP BY GROUPING SETS (${sets}))`;
@@ -1254,11 +1358,16 @@ export class AnalyticsKhachHangDlclService {
    * Total Orders (in Detail), Active Customer / active_customer_in_detail, Total Quantity) + doanh số
    * theo giá chung; COUNT(DISTINCT) chỉ tính khi cần (rất tốn khi gom nhiều tổ hợp).
    */
-  private metricsSql(src: 'line' | 'inv', need: Need): Prisma.Sql {
+  private metricsSql(src: CubeSpec['src'], need: Need): Prisma.Sql {
     const cnt = (on: boolean | undefined, expr: Prisma.Sql) =>
       on
         ? Prisma.sql`COUNT(DISTINCT (${expr}) COLLATE "C") FILTER (WHERE x.ok)::int`
         : Prisma.sql`0::int`;
+    if (src === 'ret') {
+      return Prisma.sql`
+        COALESCE(SUM(x.amount), 0)::float8 AS amount, 0::int AS orders, 0::int AS customers,
+        COALESCE(SUM(x.quantity), 0)::float8 AS quantity, 0::float8 AS general`;
+    }
     if (src === 'inv') {
       return Prisma.sql`
         COALESCE(SUM(x.total) FILTER (WHERE x.ok), 0)::float8 AS amount,
@@ -1294,6 +1403,8 @@ export class AnalyticsKhachHangDlclService {
     productFiltered: boolean;
     line: CubeMap;
     inv?: CubeMap;
+    /** Cube dòng phiếu trả (cùng chiều với line) cho netAmount / retQuantity. */
+    ret?: CubeMap;
     rows: number[];
     measures: PivotMeasure[];
     /** true: chỉ trả hàng cấp 1 (hàng con tải khi mở rộng). */
@@ -1320,6 +1431,7 @@ export class AnalyticsKhachHangDlclService {
       const k = this.key(bitsFor(idx), valsFor(idx, v));
       const lineRow = o.line.get(k);
       const invRow = o.inv?.get(k);
+      const retRow = o.ret?.get(k);
       const useLine = o.productFiltered || hasProductDim(idx) || !invRow;
       const sw = (bucket: string | undefined): number | null => {
         if (!bucket) return null;
@@ -1343,6 +1455,15 @@ export class AnalyticsKhachHangDlclService {
             }
             case 'amount':
               return l ? l.amount : null;
+            case 'netAmount': {
+              const rt = retRow?.get(c.key);
+              if (!l && !rt) return null;
+              return (l?.amount ?? 0) - (rt?.amount ?? 0);
+            }
+            case 'retQuantity': {
+              const rt = retRow?.get(c.key);
+              return rt ? rt.quantity : null;
+            }
             case 'orders':
               return l ? l.orders : null;
             case 'quantity':
@@ -1362,9 +1483,11 @@ export class AnalyticsKhachHangDlclService {
     };
     const displayKeys = new Set(o.columns.map((c) => c.key));
     const hasData = (k: string) =>
-      [...(o.line.get(k)?.keys() ?? []), ...(o.inv?.get(k)?.keys() ?? [])].some(
-        (b) => displayKeys.has(b),
-      );
+      [
+        ...(o.line.get(k)?.keys() ?? []),
+        ...(o.inv?.get(k)?.keys() ?? []),
+        ...(o.ret?.get(k)?.keys() ?? []),
+      ].some((b) => displayKeys.has(b));
     const sortVal = (cells: (number | null)[][]) =>
       cells[cells.length - 1]?.[0] ?? -Infinity;
 
@@ -1381,7 +1504,11 @@ export class AnalyticsKhachHangDlclService {
     const r1 = o.rows[1];
     const lvl1 = new Map<string, string | null>();
     const lvl2 = new Map<string, Map<string, string | null>>();
-    for (const k of new Set([...o.line.keys(), ...(o.inv?.keys() ?? [])])) {
+    for (const k of new Set([
+      ...o.line.keys(),
+      ...(o.inv?.keys() ?? []),
+      ...(o.ret?.keys() ?? []),
+    ])) {
       if (!hasData(k)) continue;
       const { mask, vals } = parse(k);
       if (mask === maskOf([r0])) lvl1.set(vals[r0] ?? NULL_KEY, vals[r0]);
@@ -1673,6 +1800,32 @@ export class AnalyticsKhachHangDlclService {
         amount: r.amount === null ? null : Number(r.amount),
       })),
     };
+  }
+
+  /**
+   * Xuất file (full): phiếu trả trong kỳ theo từng khách (cùng bộ lọc / cách tính với cột
+   * Số lượng trả hàng, Tổng tiền hàng sau trả hàng) để đưa vào sheet hóa đơn theo khách.
+   */
+  private async returnRows(ctes: Prisma.Sql, p: CurrentPeriod) {
+    const rows = await this.base.q<Record<string, unknown>[]>(Prisma.sql`
+      WITH ${ctes}
+      SELECT x.d::text AS d, x.return_code, x.customer_code, x.customer_name, x.parent_name, x.rep,
+             COALESCE(SUM(x.quantity), 0)::float8 AS quantity, COALESCE(SUM(x.amount), 0)::float8 AS amount
+      FROM rt x
+      WHERE ${this.base.periodCond(p)}
+      GROUP BY 1, 2, 3, 4, 5, 6
+      ORDER BY 1 DESC, 2 DESC
+      LIMIT ${DETAIL_EXPORT_LIMIT}`);
+    return rows.map((r) => ({
+      date: String(r.d),
+      code: String(r.return_code),
+      customerCode: (r.customer_code as string | null) ?? null,
+      customerName: (r.customer_name as string | null) ?? null,
+      parentName: (r.parent_name as string | null) ?? null,
+      representative: (r.rep as string | null) ?? null,
+      quantity: Number(r.quantity),
+      amount: Number(r.amount),
+    }));
   }
 
   private async detail(ctes: Prisma.Sql, p: CurrentPeriod, full?: boolean) {
