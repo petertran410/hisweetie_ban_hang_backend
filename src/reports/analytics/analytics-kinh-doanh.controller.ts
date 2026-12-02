@@ -21,8 +21,6 @@ import {
   KdCustomerKeyDto,
   KdCustomerKeyUpdateDto,
   KdCustomerQueryDto,
-  KdDlclColumnDto,
-  KdDlclColumnUpdateDto,
   KdJamFlavorDto,
   KdJamFlavorUpdateDto,
   KdVisualTargetDto,
@@ -159,33 +157,6 @@ export class AnalyticsKinhDoanhController {
   @ReportPermission({ key: 'reports:analytics_config' })
   deleteCustomerKey(@Param('id', ParseIntPipe) id: number) {
     return this.service.deleteCustomerKey(id);
-  }
-
-  @Get('config/dlcl-columns')
-  @ReportPermission({ key: 'reports:analytics_config' })
-  listDlclColumns() {
-    return this.service.listDlclColumns();
-  }
-
-  @Post('config/dlcl-columns')
-  @ReportPermission({ key: 'reports:analytics_config' })
-  createDlclColumn(@Body() dto: KdDlclColumnDto) {
-    return this.service.createDlclColumn(dto);
-  }
-
-  @Patch('config/dlcl-columns/:id')
-  @ReportPermission({ key: 'reports:analytics_config' })
-  updateDlclColumn(
-    @Param('id', ParseIntPipe) id: number,
-    @Body() dto: KdDlclColumnUpdateDto,
-  ) {
-    return this.service.updateDlclColumn(id, dto);
-  }
-
-  @Delete('config/dlcl-columns/:id')
-  @ReportPermission({ key: 'reports:analytics_config' })
-  deleteDlclColumn(@Param('id', ParseIntPipe) id: number) {
-    return this.service.deleteDlclColumn(id);
   }
 
   @Get('config/jam-flavors')
