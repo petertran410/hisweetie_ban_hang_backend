@@ -4,6 +4,7 @@ import {
   Controller,
   ForbiddenException,
   Get,
+  Inject,
   Post,
   Query,
   Req,
@@ -18,9 +19,13 @@ import {
   TrailQueryDto,
   VehicleColorDto,
 } from './dto/vehicle-gps.dto';
-import { gpsConfig } from './gps-policy';
+import { countLogin, gpsConfig, loginDecision } from './gps-policy';
 import { GpsPositionsService } from './gps-positions.service';
 import { GpsRuntimeService } from './gps-runtime.service';
+import {
+  VNTRACK_LOGIN_CLIENT,
+  VntrackLoginClient,
+} from './vntrack-login.client';
 import { VntrackSessionSource } from './vntrack-session.source';
 
 type AuthedRequest = {
@@ -44,6 +49,7 @@ export class VehicleTrackingController {
     private readonly source: VntrackSessionSource,
     private readonly auditLogs: AuditLogsService,
     private readonly access: TrackingBranchAccess,
+    @Inject(VNTRACK_LOGIN_CLIENT) private readonly login: VntrackLoginClient,
   ) {}
 
   @Get('positions')
@@ -88,13 +94,18 @@ export class VehicleTrackingController {
       return this.runtime.status();
     }
 
-    const token = (dto.token ?? '').trim();
-    if (!token) throw new BadRequestException('Thiếu token');
     const root = gpsConfig().rootCustomerId;
     if (!root)
       throw new BadRequestException(
         'Chưa cấu hình VNTRACK_CUSTOMER_ID (customerid tài khoản VN Track gốc) trên server',
       );
+    if (dto.action === 'refresh_token') {
+      await this.refreshToken(root, actor);
+      return this.runtime.status();
+    }
+
+    const token = (dto.token ?? '').trim();
+    if (!token) throw new BadRequestException('Thiếu token');
     // Kiểm tra token bằng 1 call treecustomer trước khi lưu
     try {
       await this.source.verifyToken(token, root);
@@ -114,6 +125,37 @@ export class VehicleTrackingController {
       'Cập nhật token VN Track (dán tay)',
     );
     return this.runtime.status();
+  }
+
+  /** "Làm mới ngay": đăng nhập lại VN Track (chung giới hạn cooldown / số lần mỗi ngày), kiểm tra rồi lưu token */
+  private async refreshToken(root: number, actor: AuthedRequest['user']) {
+    if (!this.login.configured)
+      throw new BadRequestException(
+        'Chưa cấu hình VNTRACK_ACCOUNT / VNTRACK_PASSWORD trên server — dán token tay',
+      );
+    const now = new Date();
+    const rt = await this.runtime.runtime();
+    const decision = loginDecision(rt, now, gpsConfig().maxLoginsPerDay);
+    if (!decision.allowed) throw new BadRequestException(decision.reason);
+    // Ghi bộ đếm trước khi login (như luồng tự động)
+    await this.runtime.update(countLogin(rt, now));
+    let token: string;
+    try {
+      token = await this.login.login();
+    } catch (error) {
+      throw new BadRequestException((error as Error).message);
+    }
+    try {
+      await this.source.verifyToken(token, root);
+    } catch (error) {
+      throw this.positions.vntrackFailure(error);
+    }
+    await this.runtime.saveToken(token, 'login', actor.id);
+    await this.audit(
+      actor,
+      'VEHICLE_TRACKING_REFRESH_TOKEN',
+      'Làm mới token VN Track (đăng nhập lại)',
+    );
   }
 
   @Post('vehicles/color')

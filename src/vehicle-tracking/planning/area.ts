@@ -54,3 +54,30 @@ export function isCoreArea(input: {
   if (input.lat == null || input.lng == null) return false;
   return inCoreBox(input.lat, input.lng);
 }
+
+const REGION_CITY_NAMES: Record<'SG' | 'HN', Set<string>> = {
+  SG: new Set(['ho chi minh', 'hcm', 'sai gon']),
+  HN: new Set(['ha noi']),
+};
+
+/**
+ * Điểm giao nằm ngoài khu vực giao tận nơi của kho (Kho Sài Gòn → TP.HCM cũ, Kho Hà Nội → Hà Nội cũ) → nên
+ * giao qua chành. Ưu tiên tên tỉnh trước sáp nhập, thiếu thì toạ độ; không đủ dữ kiện hoặc kho không thuộc
+ * vùng nào → false (không gợi ý).
+ */
+export function outsideRegionCore(
+  region: 'SG' | 'HN' | null,
+  input: { cityName?: string | null; lat?: number | null; lng?: number | null },
+): boolean {
+  if (!region) return false;
+  if (input.cityName?.trim())
+    return !REGION_CITY_NAMES[region].has(normalizeCityName(input.cityName));
+  if (input.lat == null || input.lng == null) return false;
+  const [latMin, latMax, lngMin, lngMax] = CORE_BOXES[region];
+  return !(
+    input.lat >= latMin &&
+    input.lat <= latMax &&
+    input.lng >= lngMin &&
+    input.lng <= lngMax
+  );
+}

@@ -3,8 +3,11 @@ import {
   customersToPoll,
   gpsConfig,
   loginDecision,
+  lastRefreshSlot,
   loginsTodayOf,
   mergeByImei,
+  nextRefreshSlot,
+  refreshDue,
   motionOf,
   pollBackoffMs,
   readStoredTree,
@@ -207,5 +210,38 @@ describe('readStoredTree', () => {
     ).toEqual([
       { customerId: 5, name: 'N', deviceCount: 0, devices: undefined },
     ]);
+  });
+});
+
+describe('làm mới token định kỳ (06:00 / 20:00 giờ VN)', () => {
+  it('mốc gần nhất / kế tiếp, kể cả qua nửa đêm', () => {
+    const morning = new Date('2026-12-01T00:30:00Z'); // 07:30 giờ VN 01/12
+    expect(lastRefreshSlot(morning).toISOString()).toBe(
+      '2026-11-30T23:00:00.000Z', // 06:00 giờ VN 01/12
+    );
+    expect(nextRefreshSlot(morning).toISOString()).toBe(
+      '2026-12-01T13:00:00.000Z', // 20:00 giờ VN 01/12
+    );
+    const night = new Date('2026-12-01T22:00:00Z'); // 05:00 giờ VN 02/12
+    expect(lastRefreshSlot(night).toISOString()).toBe(
+      '2026-12-01T13:00:00.000Z',
+    );
+    expect(nextRefreshSlot(night).toISOString()).toBe(
+      '2026-12-01T23:00:00.000Z',
+    );
+  });
+
+  it('tới hạn khi token lấy trước mốc gần nhất và chưa thử đăng nhập từ mốc đó', () => {
+    // NOW = 12:00 giờ VN → mốc gần nhất 06:00 (= 2026-11-28T23:00Z)
+    const before = new Date('2026-11-28T22:00:00Z');
+    const after = new Date('2026-11-29T00:00:00Z');
+    expect(refreshDue({ tokenAt: before, lastLoginAt: null }, NOW)).toBe(true);
+    expect(refreshDue({ tokenAt: null, lastLoginAt: null }, NOW)).toBe(true);
+    // Token lấy sau mốc (dán tay / đã làm mới)
+    expect(refreshDue({ tokenAt: after, lastLoginAt: null }, NOW)).toBe(false);
+    // Đã thử đăng nhập từ mốc (lỗi) → chờ mốc sau
+    expect(refreshDue({ tokenAt: before, lastLoginAt: after }, NOW)).toBe(
+      false,
+    );
   });
 });

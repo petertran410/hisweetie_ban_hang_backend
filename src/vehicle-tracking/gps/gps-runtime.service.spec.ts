@@ -1,5 +1,5 @@
 import { GpsRuntimeService } from './gps-runtime.service';
-import { UnconfiguredVntrackLoginClient } from './vntrack-login.client';
+import { HttpVntrackLoginClient } from './vntrack-login.client';
 
 /** Prisma giả: mô phỏng đúng UPDATE có điều kiện của lease trên 1 dòng runtime dùng chung */
 function sharedDb() {
@@ -35,10 +35,7 @@ function sharedDb() {
 }
 
 function instance(db: ReturnType<typeof sharedDb>, id: string) {
-  const svc = new GpsRuntimeService(
-    db as any,
-    new UnconfiguredVntrackLoginClient(),
-  );
+  const svc = new GpsRuntimeService(db as any, new HttpVntrackLoginClient({}));
   (svc as { instanceId: string }).instanceId = id;
   return svc;
 }

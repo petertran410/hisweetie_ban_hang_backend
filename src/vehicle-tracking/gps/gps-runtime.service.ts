@@ -6,6 +6,7 @@ import { GPS_LEASE_MS } from '../vehicle-tracking.constants';
 import {
   gpsConfig,
   loginsTodayOf,
+  nextRefreshSlot,
   readStoredTree,
   StoredCustomerNode,
 } from './gps-policy';
@@ -120,6 +121,10 @@ export class GpsRuntimeService {
       tokenSource: (rt.tokenEnc ? rt.tokenSource : null) as TokenSource | null,
       tokenAt: rt.tokenEnc && rt.tokenAt ? rt.tokenAt.toISOString() : null,
       loginConfigured: this.login.configured,
+      /** Mốc làm mới token định kỳ kế tiếp (06:00 / 20:00 giờ VN); null khi chưa cấu hình đăng nhập */
+      nextRefreshAt: this.login.configured
+        ? nextRefreshSlot(now).toISOString()
+        : null,
       lastPollAt: rt.lastPollAt?.toISOString() ?? null,
       lastOkAt: rt.lastOkAt?.toISOString() ?? null,
       consecutiveFailures: rt.consecutiveFailures,

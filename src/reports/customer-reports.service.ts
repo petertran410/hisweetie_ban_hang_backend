@@ -1,6 +1,7 @@
 import { Injectable, BadRequestException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import { utcTs } from '../common/sql-time';
 import { ReportsService } from './reports.service';
 import { CustomerReportQueryDto, CustomerViewType } from './dto';
 import { ReportQueryDto } from './dto';
@@ -94,9 +95,13 @@ export class CustomerReportsService {
       Prisma.sql`i.status NOT IN (${Prisma.join(CUSTOMER_INVOICE_EXCLUDE_STATUS)})`,
     ];
     if (query.fromDate)
-      conds.push(Prisma.sql`i."purchaseDate" >= ${new Date(query.fromDate)}`);
+      conds.push(
+        Prisma.sql`i."purchaseDate" >= ${utcTs(new Date(query.fromDate))}`,
+      );
     if (query.toDate)
-      conds.push(Prisma.sql`i."purchaseDate" <= ${new Date(query.toDate)}`);
+      conds.push(
+        Prisma.sql`i."purchaseDate" <= ${utcTs(new Date(query.toDate))}`,
+      );
     if (query.branchId)
       conds.push(Prisma.sql`i."branchId" = ${query.branchId}`);
     if (query.customerId)
@@ -195,9 +200,13 @@ export class CustomerReportsService {
       Prisma.sql`c."isActive" = true`,
     ];
     if (query.fromDate)
-      conds.push(Prisma.sql`i."purchaseDate" >= ${new Date(query.fromDate)}`);
+      conds.push(
+        Prisma.sql`i."purchaseDate" >= ${utcTs(new Date(query.fromDate))}`,
+      );
     if (query.toDate)
-      conds.push(Prisma.sql`i."purchaseDate" <= ${new Date(query.toDate)}`);
+      conds.push(
+        Prisma.sql`i."purchaseDate" <= ${utcTs(new Date(query.toDate))}`,
+      );
     if (query.branchId)
       conds.push(Prisma.sql`i."branchId" = ${query.branchId}`);
     if (query.customerId)
@@ -288,11 +297,11 @@ export class CustomerReportsService {
     ];
     if (query.fromDate)
       conds.push(
-        Prisma.sql`COALESCE(ro."confirmedAt", ro."createdAt") >= ${new Date(query.fromDate)}`,
+        Prisma.sql`COALESCE(ro."confirmedAt", ro."createdAt") >= ${utcTs(new Date(query.fromDate))}`,
       );
     if (query.toDate)
       conds.push(
-        Prisma.sql`COALESCE(ro."confirmedAt", ro."createdAt") <= ${new Date(query.toDate)}`,
+        Prisma.sql`COALESCE(ro."confirmedAt", ro."createdAt") <= ${utcTs(new Date(query.toDate))}`,
       );
     if (query.branchId)
       conds.push(Prisma.sql`ro."branchId" = ${query.branchId}`);
@@ -1004,8 +1013,8 @@ export class CustomerReportsService {
         FROM return_orders ro
         WHERE ro."invoiceId" = i.id
           AND ro.status IN (${Prisma.join(RETURN_COUNTED_STATUS)})
-          AND COALESCE(ro."confirmedAt", ro."createdAt") >= ${query.fromDate ? new Date(query.fromDate) : new Date(0)}
-          AND COALESCE(ro."confirmedAt", ro."createdAt") <= ${query.toDate ? new Date(query.toDate) : new Date()}
+          AND COALESCE(ro."confirmedAt", ro."createdAt") >= ${utcTs(query.fromDate ? new Date(query.fromDate) : new Date(0))}
+          AND COALESCE(ro."confirmedAt", ro."createdAt") <= ${utcTs(query.toDate ? new Date(query.toDate) : new Date())}
       ) ret ON true
       WHERE ${invoiceWhere} ${productExists}
       ORDER BY i."purchaseDate" DESC

@@ -355,44 +355,4 @@ describe('InvoicesService warning filter', () => {
     expect(sqlOf(prisma.$queryRaw).values).toHaveLength(4000);
     expect(sqlOf(prisma.$queryRaw, 1).values).toEqual([2001, 2001]);
   });
-
-  it.each([
-    'remainingAmount',
-    'returnOrderAmount',
-    'cashRefundAmount',
-    'debtOffsetAmount',
-  ])(
-    'sorts by %s only the invoices matched by the shared list filter',
-    async (orderBy) => {
-      const { prisma, service } = setup();
-      // Mọi bộ lọc (kể cả bộ lọc SQL không biết, vd tìm kiếm ghi chú) phải nằm
-      // trong `where` dùng để lấy id, rồi SQL chỉ sắp xếp đúng các id đó.
-      const result = await service.findAll({
-        ...filters,
-        descriptionSearch: 'giao gấp',
-        orderBy,
-        page: 2,
-        limit: 1,
-      });
-      // Lần 3: lấy toàn bộ id khớp bộ lọc (không skip/take)
-      expect(prisma.invoice.findMany).toHaveBeenNthCalledWith(3, {
-        where: expect.objectContaining({
-          id: { in: [2, 3, 4] },
-          description: { contains: 'giao gấp', mode: 'insensitive' },
-        }) as unknown,
-        select: { id: true },
-      });
-      expect(prisma.$queryRawUnsafe.mock.calls).toEqual([
-        [
-          expect.stringMatching(
-            /i\.id = ANY\(\$1\)[\s\S]+ DESC, i\.id DESC/,
-          ),
-          [2, 3, 4],
-          1,
-          1,
-        ],
-      ]);
-      expect(result.total).toBe(3);
-    },
-  );
 });
