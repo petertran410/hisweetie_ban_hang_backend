@@ -55,6 +55,8 @@ const BIEN_TM_CUSTOMER_TYPE = 'Khách buôn';
 const BIEN_TM_PRODUCT_TYPE = 'Hàng thương hiệu';
 const CUSTOMER_TYPES = ['Khách buôn', 'Khách chuỗi', 'Khách lẻ'];
 const DETAIL_LIMIT = 3000;
+/** Xuất Excel (full): lấy đủ dòng chi tiết, chặn trên để không vượt giới hạn 1 sheet. */
+const DETAIL_EXPORT_LIMIT = 200_000;
 /** Cột của bảng chi tiết (tableEx) — thứ tự phần tử trong mỗi dòng trả về. */
 const DETAIL_COLUMNS = [
   'date',
@@ -128,6 +130,8 @@ export interface StrategicProgram {
   customerGroupName: string | null;
   productType: string | null;
   brand: string | null;
+  /** Danh mục (products.child_name); rỗng = mọi danh mục. */
+  categories: string[];
   sortOrder: number;
 }
 export interface StrategicDistributor {
@@ -182,6 +186,15 @@ interface MonthGrid {
   columns: PivotColumn[];
   prevOf: Map<string, string>;
 }
+
+/**
+ * Cột của analytics_strategic_programs (alias p). categories đọc qua to_jsonb để DB chưa chạy
+ * prisma/scripts/analytics-strategic-program-categories.sql thì coi như không lọc, không lỗi trang.
+ */
+const PROGRAM_COLUMNS = Prisma.sql`
+  p.id, p.code, p.name, p.customer_group_name AS "customerGroupName", p.product_type AS "productType",
+  p.brand, p.sort_order AS "sortOrder",
+  COALESCE(NULLIF(to_jsonb(p)->'categories', 'null'::jsonb), '[]'::jsonb) AS categories`;
 
 const pad = (n: number) => String(n).padStart(2, '0');
 const ym = (y: number, m: number) => `${y}-${pad(m)}`;
@@ -361,7 +374,7 @@ export class AnalyticsKhachHangDlclService {
         },
         { src: 'inv', dims: ['parent', null], buckets: grid.buckets, need },
       ]),
-      this.detail(ctes, p),
+      this.detail(ctes, p, q.full),
     ]);
     const common = {
       columns: grid.columns,
@@ -370,6 +383,7 @@ export class AnalyticsKhachHangDlclService {
       productFiltered: pf,
       line,
       inv,
+      hideBlank: program.categories.length > 0,
     };
     return {
       ...this.periodInfo(p, q),
@@ -441,7 +455,7 @@ export class AnalyticsKhachHangDlclService {
           need,
         },
       ]),
-      this.detail(ctes, p),
+      this.detail(ctes, p, q.full),
     ]);
     const common = {
       columns: grid.columns,
@@ -450,6 +464,7 @@ export class AnalyticsKhachHangDlclService {
       productFiltered: pf,
       line,
       inv,
+      hideBlank: program.categories.length > 0,
     };
     return {
       ...this.periodInfo(p, q),
@@ -509,7 +524,7 @@ export class AnalyticsKhachHangDlclService {
           need,
         },
       ]),
-      this.detail(ctes, p),
+      this.detail(ctes, p, q.full),
     ]);
     const common = {
       prevOf: grid.prevOf,
@@ -517,6 +532,7 @@ export class AnalyticsKhachHangDlclService {
       productFiltered: pf,
       line,
       inv,
+      hideBlank: program.categories.length > 0,
     };
     return {
       ...this.periodInfo(p, q),
@@ -809,27 +825,29 @@ export class AnalyticsKhachHangDlclService {
   // Cấu hình: chương trình ĐLCL + danh sách đại lý / khách nội bộ
   // ─────────────────────────────────────────────────────────────────────────
   async listPrograms() {
-    const [programs, groups, productTypes, brands] = await Promise.all([
-      this.prisma.$queryRaw<StrategicProgram[]>`
-        SELECT id, code, name, customer_group_name AS "customerGroupName", product_type AS "productType",
-               brand, sort_order AS "sortOrder"
-        FROM analytics_strategic_programs ORDER BY sort_order, id`,
-      this.prisma.$queryRaw<
-        { name: string }[]
-      >`SELECT DISTINCT name FROM customer_groups ORDER BY 1`,
-      this.productTypes(),
-      this.brands(),
-    ]);
+    const [programs, groups, productTypes, brands, categories] =
+      await Promise.all([
+        this.prisma.$queryRaw<StrategicProgram[]>`
+        SELECT ${PROGRAM_COLUMNS}
+        FROM analytics_strategic_programs p ORDER BY p.sort_order, p.id`,
+        this.prisma.$queryRaw<
+          { name: string }[]
+        >`SELECT DISTINCT name FROM customer_groups ORDER BY 1`,
+        this.productTypes(),
+        this.brands(),
+        this.categories(),
+      ]);
     return {
       programs,
       customerGroups: groups.map((g) => g.name),
       productTypes,
       brands,
+      categories,
     };
   }
 
   async updateProgram(code: string, dto: AnalyticsStrategicProgramUpdateDto) {
-    await this.program(code);
+    const cur = await this.program(code);
     const sets: Prisma.Sql[] = [];
     const clean = (v: string | null | undefined) =>
       v?.trim() ? v.trim() : null;
@@ -843,6 +861,13 @@ export class AnalyticsKhachHangDlclService {
       sets.push(Prisma.sql`product_type = ${clean(dto.productType)}`);
     if (dto.brand !== undefined)
       sets.push(Prisma.sql`brand = ${clean(dto.brand)}`);
+    if (dto.categories !== undefined) {
+      const next = this.cleanCodes(dto.categories);
+      if (JSON.stringify(next) !== JSON.stringify(cur.categories)) {
+        await this.assertCategoriesColumn();
+        sets.push(Prisma.sql`categories = ${next}::text[]`);
+      }
+    }
     if (sets.length) {
       await this.prisma.$executeRaw`
         UPDATE analytics_strategic_programs SET ${Prisma.join(sets)}, updated_at = now() WHERE code = ${code}`;
@@ -973,6 +998,11 @@ export class AnalyticsKhachHangDlclService {
     }
     for (const v of [q.brand, o.program?.brand]) {
       if (v) lineConds.push(eq(Prisma.sql`pr.brand`, v));
+    }
+    const categories = o.program?.categories ?? [];
+    if (categories.length) {
+      const list = categories.map((c) => Prisma.sql`lower(${c})`);
+      lineConds.push(Prisma.sql`lower(pr.category) IN (${Prisma.join(list)})`);
     }
     if (q.productGroup)
       lineConds.push(Prisma.sql`pr.group2026 = ${q.productGroup}`);
@@ -1209,6 +1239,8 @@ export class AnalyticsKhachHangDlclService {
     measures: PivotMeasure[];
     /** true: chỉ trả hàng cấp 1 (hàng con tải khi mở rộng). */
     lazy?: boolean;
+    /** true: bỏ hàng trống (khách có hoá đơn nhưng không mua danh mục của chương trình). */
+    hideBlank?: boolean;
   }): Pivot {
     const dims = this.cubeDims.get(o.line) ?? [];
     const dimCount = dims.length;
@@ -1300,7 +1332,7 @@ export class AnalyticsKhachHangDlclService {
         lvl2.get(a)!.set(vals[r1] ?? NULL_KEY, vals[r1]);
       }
     }
-    const rows: PivotNode[] = [...lvl1.entries()].map(([a, va]) => {
+    const all: PivotNode[] = [...lvl1.entries()].map(([a, va]) => {
       const node: PivotNode = { label: va, cells: cellsOf([r0], [va]) };
       if (r1 !== undefined && o.lazy) {
         node.expandable = va !== null;
@@ -1311,6 +1343,9 @@ export class AnalyticsKhachHangDlclService {
       }
       return node;
     });
+    const rows = o.hideBlank
+      ? all.filter((n) => n.cells.some((c) => c.some((v) => v !== null)))
+      : all;
     rows.sort((x, y) => sortVal(y.cells) - sortVal(x.cells));
     return {
       columns: o.columns,
@@ -1539,7 +1574,7 @@ export class AnalyticsKhachHangDlclService {
   }
 
   /** Bảng chi tiết (tableEx): từng dòng hàng của hoá đơn trong kỳ. */
-  private async detail(ctes: Prisma.Sql, p: CurrentPeriod) {
+  private async detail(ctes: Prisma.Sql, p: CurrentPeriod, full?: boolean) {
     const rows = await this.base.q<Record<string, unknown>[]>(Prisma.sql`
       WITH ${ctes}
       SELECT x.d::text AS d, x.code, x.customer_name, x.customer_code, x.product_code, x.product_name,
@@ -1551,7 +1586,7 @@ export class AnalyticsKhachHangDlclService {
       WHERE ${this.base.periodCond(p)}
       GROUP BY 1, 2, 3, 4, 5, 6, 7, 8, 9, 10
       ORDER BY 1 DESC, 2 DESC, 6
-      LIMIT ${DETAIL_LIMIT}`);
+      LIMIT ${full ? DETAIL_EXPORT_LIMIT : DETAIL_LIMIT}`);
     const count = rows.length ? Number(rows[0].n) : 0;
     // Dòng dạng mảng (gọn): xem DETAIL_COLUMNS.
     return {
@@ -1720,7 +1755,8 @@ export class AnalyticsKhachHangDlclService {
       q.productName ||
       o.productType ||
       o.program?.productType ||
-      o.program?.brand
+      o.program?.brand ||
+      o.program?.categories.length
     );
   }
 
@@ -1729,9 +1765,8 @@ export class AnalyticsKhachHangDlclService {
   // ─────────────────────────────────────────────────────────────────────────
   private async program(code: string): Promise<StrategicProgram> {
     const rows = await this.prisma.$queryRaw<StrategicProgram[]>`
-      SELECT id, code, name, customer_group_name AS "customerGroupName", product_type AS "productType",
-             brand, sort_order AS "sortOrder"
-      FROM analytics_strategic_programs WHERE code = ${code}`;
+      SELECT ${PROGRAM_COLUMNS}
+      FROM analytics_strategic_programs p WHERE p.code = ${code}`;
     if (!rows.length)
       throw new NotFoundException(
         `Chưa cấu hình chương trình "${code}" (analytics_strategic_programs)`,
@@ -1773,5 +1808,26 @@ export class AnalyticsKhachHangDlclService {
       SELECT DISTINCT tm.name FROM products p JOIN trade_marks tm ON tm.id = p."tradeMarkId"
       WHERE tm.name IS NOT NULL AND p."isActive" ORDER BY 1`;
     return rows.map((r) => r.name);
+  }
+
+  /** Danh mục sản phẩm — cùng nguồn với bộ lọc "Danh Mục" của trang Sản phẩm. */
+  private async categories(): Promise<string[]> {
+    const rows = await this.prisma.category.findMany({
+      where: { type: 'child' },
+      orderBy: { name: 'asc' },
+      select: { name: true },
+    });
+    return rows.map((r) => r.name);
+  }
+
+  private async assertCategoriesColumn() {
+    const rows = await this.prisma.$queryRaw<{ ok: boolean }[]>`
+      SELECT EXISTS (SELECT 1 FROM pg_attribute
+        WHERE attrelid = to_regclass('analytics_strategic_programs')
+          AND attname = 'categories' AND NOT attisdropped) AS ok`;
+    if (!rows[0]?.ok)
+      throw new BadRequestException(
+        'Chưa có cột danh mục (analytics_strategic_programs.categories). Cần chạy prisma/scripts/analytics-strategic-program-categories.sql.',
+      );
   }
 }

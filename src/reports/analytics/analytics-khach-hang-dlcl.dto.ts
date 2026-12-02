@@ -128,7 +128,7 @@ export class AnalyticsDlclQueryDto {
   @IsString()
   expand?: string;
 
-  /** Trang Xuất Data: trả toàn bộ hàng con để tải CSV. */
+  /** Xuất file: Xuất Data trả toàn bộ hàng con, các trang ĐLCL trả đủ dòng chi tiết. */
   @IsOptional()
   @Transform(({ value }) => value === true || value === 'true' || value === '1')
   @IsBoolean()
@@ -161,6 +161,13 @@ export class AnalyticsStrategicProgramUpdateDto {
   @IsOptional()
   @IsString()
   brand?: string | null;
+
+  // Danh mục (products.child_name); rỗng = mọi danh mục
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(200)
+  @IsString({ each: true })
+  categories?: string[];
 }
 
 export class AnalyticsStrategicDistributorDto {
