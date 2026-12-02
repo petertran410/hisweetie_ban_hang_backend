@@ -28,8 +28,6 @@ import {
   KdCustomerKeyDto,
   KdCustomerKeyUpdateDto,
   KdCustomerQueryDto,
-  KdDlclColumnDto,
-  KdDlclColumnUpdateDto,
   KdJamFlavorDto,
   KdJamFlavorUpdateDto,
   KdVisualTargetDto,
@@ -161,17 +159,9 @@ const KEY_SALE_PIC: Record<string, string> = {
 /** Điều kiện cố định theo phạm vi biểu đồ (alias x = kd_inv, kc = kd_cust; pr = prod). */
 const SCOPE_CUSTOMER: Record<string, string> = {
   keyLermao: 'kc.dlcl_lermao',
-  lermaoKey: 'kc.dlcl_lermao',
-  mutLermaoKey: 'kc.dlcl_lermao',
-  boduoKey: 'kc.dlcl_boduo',
-  phKey: 'kc.dlcl_ph',
   vip: 'x.is_vip',
 };
 const SCOPE_PRODUCT: Record<string, string> = {
-  lermaoKey: `pr.product_type = 'Hàng thương hiệu' AND pr.brand = 'Lermao'`,
-  mutLermaoKey: `pr.product_type = 'Hàng thương hiệu' AND pr.brand = 'Lermao' AND pr.category = 'Mứt'`,
-  boduoKey: `pr.brand = 'Boduo'`,
-  phKey: `pr.product_type = 'Hàng thương hiệu' AND pr.brand = 'Phượng Hoàng'`,
   lermaoPh: `pr.product_type = 'Hàng thương hiệu' AND pr.brand IN ('Lermao', 'Phượng Hoàng')`,
   toppingLermao: `pr.product_type = 'Hàng thương hiệu' AND pr.brand = 'Lermao'`,
 };
@@ -1616,12 +1606,6 @@ export class AnalyticsKinhDoanhService {
         return { ...base, ...(await this.customerRepeat(q, period)) };
       case 'demand':
         return { ...base, ...(await this.customerDemand(q, period)) };
-      case 'lermao':
-      case 'mutLermao':
-        return { ...base, ...(await this.customerLermao(q, period)) };
-      case 'boduo':
-      case 'phuongHoang':
-        return { ...base, ...(await this.customerBrandKey(q, period)) };
       default:
         return base;
     }
@@ -2318,191 +2302,6 @@ export class AnalyticsKinhDoanhService {
     };
   }
 
-  /** Bookmark ĐLCL Lermao / Mứt Lermao: bảng KHCL Lermao (khách × sản phẩm) + chi tiết. */
-  private async customerLermao(q: KdCustomerQueryDto, p: CurrentPeriod) {
-    const mut = q.section === 'mutLermao';
-    const scope = mut ? 'mutLermaoKey' : 'lermaoKey';
-    const [dlcl, lines] = await Promise.all([
-      mut ? Promise.resolve(null) : this.dlclPivot(q, p),
-      mut
-        ? this.lineListing({ ...q, scope } as KdQueryDto, p)
-        : Promise.resolve(undefined),
-    ]);
-    return { scope, dlcl, lines };
-  }
-
-  /** Field parameter "KHCL Lermao": sản lượng hàng thương hiệu Lermao của từng khách ĐLCL. */
-  private async dlclPivot(q: KdQueryDto, p: CurrentPeriod) {
-    const ctes = await this.ctes(q, this.base.periodCond(p));
-    const columns = await this.qr<{ label: string }[]>`
-      SELECT label FROM analytics_kd_dlcl_columns ORDER BY sort_order, id`;
-    const rows = await this.qr<
-      {
-        category: string | null;
-        product_name: string | null;
-        label: string;
-        qty: number;
-        g: number;
-      }[]
-    >`
-      WITH ${ctes},
-      dc AS (SELECT label, unnest(customer_codes) AS code FROM analytics_kd_dlcl_columns),
-      lm AS (
-        SELECT x.* FROM kd_line x
-        WHERE x.product_type = 'Hàng thương hiệu' AND x.brand = 'Lermao'
-      ),
-      cm AS (
-        SELECT DISTINCT c.customer_code, dc.label
-        FROM (SELECT DISTINCT customer_code FROM lm WHERE customer_code IS NOT NULL) c
-        JOIN dc ON strpos(c.customer_code, dc.code) > 0
-        UNION ALL
-        SELECT DISTINCT customer_code, '__all__' FROM lm
-      )
-      SELECT GROUPING(x.category, x.product_name)::int AS g, x.category, x.product_name, cm.label,
-             SUM(x.quantity)::float8 AS qty
-      FROM lm x JOIN cm ON COALESCE(cm.customer_code, '') = COALESCE(x.customer_code, '')
-      GROUP BY GROUPING SETS ((x.category, x.product_name, cm.label), (x.category, cm.label), (cm.label))`;
-    const tree = new Map<
-      string,
-      {
-        values: Record<string, number>;
-        products: Map<string, Record<string, number>>;
-      }
-    >();
-    const total: Record<string, number> = {};
-    for (const r of rows) {
-      const g = Number(r.g);
-      const qty = Number(r.qty);
-      if (g === 3) {
-        total[r.label] = qty;
-        continue;
-      }
-      const cat = r.category ?? '(Trống)';
-      if (!tree.has(cat)) tree.set(cat, { values: {}, products: new Map() });
-      const node = tree.get(cat)!;
-      if (g === 1) node.values[r.label] = qty;
-      else {
-        const pn = r.product_name ?? '(Trống)';
-        if (!node.products.has(pn)) node.products.set(pn, {});
-        node.products.get(pn)![r.label] = qty;
-      }
-    }
-    return {
-      columns: [...columns.map((c) => c.label), '__all__'],
-      rows: [...tree.entries()].map(([category, n]) => ({
-        category,
-        values: n.values,
-        products: [...n.products.entries()].map(([name, values]) => ({
-          name,
-          values,
-        })),
-      })),
-      total,
-    };
-  }
-
-  /** Bảng chi tiết dòng hàng (tableEx "Báo cáo chi tiết doanh số sản phẩm …"). */
-  async lineListing(q: KdQueryDto, p: CurrentPeriod, limit = 2000) {
-    const lake = await this.base.dataLakeReady();
-    const ctes = await this.ctes(q, this.base.periodCond(p));
-    const prodAnd = this.prodConds(q, Prisma.raw('p.code'));
-    const old = lake
-      ? Prisma.sql`
-        UNION ALL
-        SELECT x.d, x.code, x.customer_code, x.customer_name, x.parent_name, x.total,
-               od."productCode" AS product_code, kp.name AS product_name,
-               COALESCE(od.quantity, 0)::float8, COALESCE(od.price, 0)::float8, COALESCE(od.discount, 0)::float8
-        FROM data_lake.invoice_detail od
-        JOIN kd_inv x ON NOT x.is_new AND x.code = od."invoiceCode"
-        LEFT JOIN prod pr ON pr.code = od."productCode"
-        LEFT JOIN kd_prod kp ON kp.code = od."productCode"
-        WHERE true ${this.prodConds(q, Prisma.raw('od."productCode"'))}`
-      : Prisma.empty;
-    const rows = await this.qr<
-      {
-        d: Date;
-        code: string;
-        customer_code: string | null;
-        customer_name: string | null;
-        parent_name: string | null;
-        total: number;
-        product_code: string | null;
-        product_name: string | null;
-        quantity: number;
-        price: number;
-        discount: number;
-      }[]
-    >`
-      WITH ${ctes}
-      SELECT * FROM (
-        SELECT x.d, x.code, x.customer_code, x.customer_name, x.parent_name, x.total,
-               p.code AS product_code, kp.name AS product_name,
-               COALESCE(d.quantity, 0)::float8 AS quantity, COALESCE(d.price, 0)::float8 AS price,
-               COALESCE(d.discount, 0)::float8 AS discount
-        FROM invoice_details d
-        JOIN kd_inv x ON x.is_new AND x.id = d."invoiceId"
-        LEFT JOIN products p ON p.id = d."productId"
-        LEFT JOIN prod pr ON pr.code = p.code
-        LEFT JOIN kd_prod kp ON kp.code = p.code
-        WHERE x.ok ${prodAnd}
-        ${old}
-      ) z ORDER BY z.d DESC, z.code
-      LIMIT ${limit + 1}`;
-    return {
-      truncated: rows.length > limit,
-      rows: rows.slice(0, limit).map((r) => ({
-        date: r.d.toISOString().slice(0, 10),
-        invoiceCode: r.code,
-        customerCode: r.customer_code,
-        customerName: r.customer_name,
-        parentName: r.parent_name,
-        productCode: r.product_code,
-        productName: r.product_name,
-        quantity: Math.round(Number(r.quantity)),
-        price: Number(r.price),
-        discount: Number(r.discount),
-        amount: Math.round(
-          Number(r.quantity) * (Number(r.price) - Number(r.discount)),
-        ),
-        discount100: Number(r.total) === 0,
-      })),
-    };
-  }
-
-  /** Bookmark ĐLCL Boduo / ĐLCL Phượng Hoàng: biểu đồ + chi tiết của khách ưu tiên. */
-  private async customerBrandKey(q: KdCustomerQueryDto, p: CurrentPeriod) {
-    const boduo = q.section === 'boduo';
-    const scope = boduo ? 'boduoKey' : 'phKey';
-    const qs = { ...q, scope } as KdQueryDto;
-    const metric = q.metric ?? 'amount';
-    const axis = this.axisDim(q);
-    const cur = this.periodRanges(p, q.year, 'c');
-    const [res, lines] = await Promise.all([
-      this.agg(qs, {
-        level: 'line',
-        sets: [['ym'], [axis], ['category'], ['product_name']],
-        ranges: cur,
-      }),
-      this.lineListing(qs, p),
-    ]);
-    return {
-      scope,
-      metric,
-      byMonth: res
-        .filter((r) => r.set === 0)
-        .map((r) => ({ key: r.dims.ym, value: this.metricOf(r, metric) }))
-        .sort((a, b) => String(a.key).localeCompare(String(b.key))),
-      trend: this.base.axisKeys(p, q.year, q.axis ?? 'month').map((k) => ({
-        key: k,
-        label: this.base.axisLabel(q.axis ?? 'month', Number(k)),
-        value: this.metricOf(this.pick(res, 1, 'c', { [axis]: k }), metric),
-      })),
-      byCategory: this.series(res, 2, 'c', 'category', metric),
-      topProducts: this.series(res, 3, 'c', 'product_name', metric).slice(0, 5),
-      lines,
-    };
-  }
-
   // ═════════════════════════════════════════════════════════════════════════
   // TRANG SẢN PHẨM
   // ═════════════════════════════════════════════════════════════════════════
@@ -3016,44 +2815,6 @@ export class AnalyticsKinhDoanhService {
   async deleteCustomerKey(id: number) {
     await this.prisma
       .$executeRaw`DELETE FROM analytics_kd_customer_keys WHERE id = ${id}`;
-    return { ok: true };
-  }
-
-  listDlclColumns() {
-    return this.qr<
-      {
-        id: number;
-        label: string;
-        customerCodes: string[];
-        sortOrder: number;
-      }[]
-    >`
-      SELECT id, label, customer_codes AS "customerCodes", sort_order AS "sortOrder"
-      FROM analytics_kd_dlcl_columns ORDER BY sort_order, id`;
-  }
-
-  async createDlclColumn(d: KdDlclColumnDto) {
-    await this.prisma.$executeRaw`
-      INSERT INTO analytics_kd_dlcl_columns (label, customer_codes, sort_order)
-      VALUES (${d.label}, ${d.customerCodes}::text[], ${d.sortOrder})`;
-    return { ok: true };
-  }
-
-  async updateDlclColumn(id: number, d: KdDlclColumnUpdateDto) {
-    const n = await this.prisma.$executeRaw`
-      UPDATE analytics_kd_dlcl_columns SET
-        label = COALESCE(${d.label ?? null}, label),
-        customer_codes = COALESCE(${d.customerCodes ?? null}::text[], customer_codes),
-        sort_order = COALESCE(${d.sortOrder ?? null}::int, sort_order),
-        updated_at = now()
-      WHERE id = ${id}`;
-    if (!n) throw new NotFoundException('Không tìm thấy cột');
-    return { ok: true };
-  }
-
-  async deleteDlclColumn(id: number) {
-    await this.prisma
-      .$executeRaw`DELETE FROM analytics_kd_dlcl_columns WHERE id = ${id}`;
     return { ok: true };
   }
 
