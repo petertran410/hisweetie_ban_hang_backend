@@ -156,4 +156,14 @@ export class CashFlowQueryDto {
   })
   @IsBoolean()
   includeSummary?: boolean;
+
+  /** Kèm mã chứng từ liên quan (HĐ, đơn hàng, PN, PDN, phiếu SX) cho từng phiếu trong trang. */
+  @IsOptional()
+  @Transform(({ value }) => {
+    if (value === 'true' || value === true) return true;
+    if (value === 'false' || value === false) return false;
+    return value;
+  })
+  @IsBoolean()
+  includeRelatedCodes?: boolean;
 }

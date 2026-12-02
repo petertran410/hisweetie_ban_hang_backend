@@ -1128,7 +1128,12 @@ export class NewProductPriceService {
 
   async getConfigView() {
     const cfg = await this.nppConfig.get();
-    const ids = [...new Set(NPP_GROUPS.flatMap((g) => cfg.approvers[g]))];
+    const ids = [
+      ...new Set([
+        ...NPP_GROUPS.flatMap((g) => cfg.approvers[g]),
+        ...cfg.shopeeNotifyUserIds,
+      ]),
+    ];
     const users = ids.length
       ? await this.prisma.user.findMany({
           where: { id: { in: ids } },

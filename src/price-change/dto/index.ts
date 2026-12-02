@@ -145,6 +145,9 @@ export class PcConfigDto {
 
   /** Người nhận tin "giá vốn đã thay đổi" sau khi áp dụng; [] = không gửi. */
   @IsOptional() @IsArray() costNotifyUserIds?: number[];
+
+  /** Người nhận tin thay đổi giá vốn, giá lẻ HCM, giá Shopee sau khi áp dụng; [] = không gửi. */
+  @IsOptional() @IsArray() shopeeNotifyUserIds?: number[];
 }
 
 export class PcCurrentValuesDto {

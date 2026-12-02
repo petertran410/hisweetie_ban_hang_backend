@@ -6053,7 +6053,7 @@ model AnalyticsDkWeeklySeller {
 // Chờ gộp vào schema.prisma — cấu hình trang ĐLCL của báo cáo Phân tích › Khách Hàng
 // (khớp pbi-extract/seed/khach-hang-dlcl-tables.sql).
 
-// Chương trình đại lý chiến lược: nhóm khách POS + ngành hàng / thương hiệu áp dụng.
+// Chương trình đại lý chiến lược: nhóm khách POS + ngành hàng / thương hiệu / danh mục áp dụng.
 // code: lermao | mut-lermao | boduo | phuong-hoang | internal (khách nội bộ).
 model AnalyticsStrategicProgram {
   id                Int      @id @default(autoincrement())
@@ -6062,6 +6062,7 @@ model AnalyticsStrategicProgram {
   customerGroupName String?  @map("customer_group_name")
   productType       String?  @map("product_type")
   brand             String?
+  categories        String[] @default([])
   sortOrder         Int      @default(0) @map("sort_order")
   createdAt         DateTime @default(now()) @map("created_at")
   updatedAt         DateTime @default(now()) @updatedAt @map("updated_at")

@@ -39,6 +39,14 @@ const TRANSIENT_NETWORK_ERROR_CODES = new Set([
   'ERR_NETWORK',
 ]);
 
+// Mã lỗi token MISA trả về (HTTP 200, Success=false). Tài liệu MISA: gặp các mã
+// này thì gọi lại API token lấy access_token mới.
+const MISA_TOKEN_ERROR_CODES = new Set([
+  'InvalidToken',
+  'ExpiredToken',
+  'InvalidAccessToken',
+]);
+
 type MisaFailureStage =
   | 'invoice_not_found'
   | 'cancelled'
@@ -778,6 +786,8 @@ export class MisaVoucherService {
 
   /**
    * Gửi chứng từ lên MISA, tự thử lại khi lỗi tạm thời (timeout, 429, 5xx).
+   * Token bị MISA từ chối (hết hạn / không hợp lệ) → lấy token mới rồi gửi lại
+   * 1 lần; nếu không, mọi hóa đơn sau đó trong đợt đẩy hàng loạt đều lỗi theo.
    * An toàn khi gửi lại: cùng org_refid thì MISA cập nhật đề nghị cũ, không tạo trùng.
    */
   private async sendVoucherToMisa(payload: MisaSaveVoucherRequestDto): Promise<{
@@ -788,9 +798,31 @@ export class MisaVoucherService {
     const orgRefId = payload.voucher?.[0]?.org_refid;
     const orgRefNo = payload.voucher?.[0]?.org_refno;
     const maxAttempts = this.SAVE_RETRY_DELAYS_MS.length + 1;
+    let tokenRefreshed = false;
 
     for (let attempt = 1; ; attempt++) {
-      const { retryable, ...result } = await this.postVoucherOnce(payload);
+      const { retryable, tokenError, ...result } =
+        await this.postVoucherOnce(payload);
+
+      if (tokenError && !tokenRefreshed) {
+        tokenRefreshed = true;
+        this.logger.warn(
+          `🔐 Misa rejected access token invoice=${orgRefNo} orgRefId=${orgRefId} ` +
+            `→ refreshing token and resending`,
+        );
+        try {
+          await this.misaAuthService.forceRefreshToken();
+        } catch (refreshError: any) {
+          return {
+            ...result,
+            message: `${result.message} (lấy token mới thất bại: ${refreshError?.message})`,
+          };
+        }
+        // Gửi lại ngay, không tính vào số lần thử lại lỗi tạm thời.
+        attempt--;
+        continue;
+      }
+
       if (result.success || !retryable || attempt >= maxAttempts) {
         return result;
       }
@@ -809,6 +841,8 @@ export class MisaVoucherService {
     message: string;
     stage?: MisaFailureStage;
     retryable: boolean;
+    /** MISA từ chối access token → cần lấy token mới rồi gửi lại. */
+    tokenError: boolean;
   }> {
     const baseUrl =
       this.configService.get<string>('MISA_BASE_URL')?.replace(/\/+$/, '') ||
@@ -851,6 +885,7 @@ export class MisaVoucherService {
           success: true,
           message: data.Data || 'Voucher queued successfully',
           retryable: false,
+          tokenError: false,
         };
       }
 
@@ -866,6 +901,7 @@ export class MisaVoucherService {
           'Misa rejected voucher',
         stage: 'misa_rejected',
         retryable: false,
+        tokenError: MISA_TOKEN_ERROR_CODES.has(String(data.ErrorCode ?? '')),
       };
     } catch (error: any) {
       const respData = error.response?.data;
@@ -885,6 +921,7 @@ export class MisaVoucherService {
         message,
         stage: 'misa_request',
         retryable: this.isTransientMisaError(error),
+        tokenError: error.response?.status === 401,
       };
     }
   }

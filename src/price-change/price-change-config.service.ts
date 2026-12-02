@@ -12,6 +12,8 @@ export interface PcConfig {
   remindersEnabled: boolean;
   /** Người nhận tin "giá vốn đã thay đổi" sau khi Phòng Dữ Liệu áp dụng (chỉ để biết). */
   costNotifyUserIds: number[];
+  /** Người nhận tin thay đổi giá vốn, giá lẻ HCM, giá Shopee sau khi áp dụng (chỉ để biết). */
+  shopeeNotifyUserIds: number[];
   updatedAt: Date | null;
   updatedByName: string | null;
 }
@@ -21,6 +23,7 @@ const CONFIG_ID = 1;
 const CHAT_KEY = 'larkChatId';
 const REMIND_KEY = 'remindersEnabled';
 const COST_NOTIFY_KEY = 'costNotifyUserIds';
+const SHOPEE_NOTIFY_KEY = 'shopeeNotifyUserIds';
 const CHAT_ID_RE = /^oc_[A-Za-z0-9]+$/;
 
 function asRecord(
@@ -64,6 +67,7 @@ export class PriceChangeConfigService {
       larkChatId: toChatId(raw[CHAT_KEY]),
       remindersEnabled: raw[REMIND_KEY] !== false,
       costNotifyUserIds: toIds(raw[COST_NOTIFY_KEY]),
+      shopeeNotifyUserIds: toIds(raw[SHOPEE_NOTIFY_KEY]),
       updatedAt: row?.updatedAt ?? null,
       updatedByName: row?.updatedByName ?? null,
     };
@@ -80,9 +84,13 @@ export class PriceChangeConfigService {
     const costNotifyUserIds = dto.costNotifyUserIds
       ? toIds(dto.costNotifyUserIds)
       : current.costNotifyUserIds;
+    const shopeeNotifyUserIds = dto.shopeeNotifyUserIds
+      ? toIds(dto.shopeeNotifyUserIds)
+      : current.shopeeNotifyUserIds;
     const allIds = new Set<number>([
       ...PC_GROUPS.flatMap((g) => approvers[g]),
       ...costNotifyUserIds,
+      ...shopeeNotifyUserIds,
     ]);
     if (allIds.size) {
       const found = await this.prisma.user.count({
@@ -110,6 +118,7 @@ export class PriceChangeConfigService {
         ...(larkChatId ? { [CHAT_KEY]: larkChatId } : {}),
         [REMIND_KEY]: remindersEnabled,
         [COST_NOTIFY_KEY]: costNotifyUserIds,
+        [SHOPEE_NOTIFY_KEY]: shopeeNotifyUserIds,
       },
       updatedById: actor.id,
       updatedByName: actor.name ?? null,

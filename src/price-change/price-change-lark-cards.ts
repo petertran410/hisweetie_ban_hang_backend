@@ -7,6 +7,12 @@ import {
   type TopicMention,
   type TopicPost,
 } from '../lark-sync/lark-topic';
+import {
+  PriceNoticeRow,
+  buildNoticeCard,
+  buildNoticeReply,
+  noticeDateTime,
+} from '../lark-sync/price-notice';
 
 export type PcNotifyKind =
   | 'TO_KTT'
@@ -62,17 +68,6 @@ export function fmtMoney(value: unknown): string {
 
 function fmtDate(value: Date): string {
   return value.toLocaleDateString('vi-VN', { timeZone: TZ });
-}
-
-function fmtDateTime(value: Date): string {
-  return value.toLocaleString('vi-VN', {
-    timeZone: TZ,
-    hour: '2-digit',
-    minute: '2-digit',
-    day: '2-digit',
-    month: '2-digit',
-    year: 'numeric',
-  });
 }
 
 function text(value: string | null | undefined): string {
@@ -225,9 +220,21 @@ export function buildTicketCard(
   };
 }
 
-// ───────────── Báo giá vốn đã thay đổi (chỉ để biết: không nút, không link) ─────────────
+// ───────────── Báo giá đã thay đổi (chỉ để biết: không nút, không link) ─────────────
+// Bố cục chung với Bảng giá SP mới: lark-sync/price-notice.ts
 
-export interface CostChangedInfo {
+/** COST = giá vốn; SHOPEE = tin cho người theo dõi giá Shopee (giá vốn, giá lẻ HCM, giá Shopee). */
+export type PcPriceNotice = 'COST' | 'SHOPEE';
+
+const PRICE_NOTICE: Record<PcPriceNotice, { title: string; what: string }> = {
+  COST: { title: 'Thông báo giá vốn đã thay đổi', what: 'giá vốn' },
+  SHOPEE: {
+    title: 'Thông báo thay đổi giá vốn, giá lẻ HCM, giá Shopee',
+    what: 'giá',
+  },
+};
+
+export interface PriceNoticeInfo {
   code: string;
   createdByName?: string | null;
   createdAt: Date;
@@ -236,89 +243,41 @@ export interface CostChangedInfo {
   appliedAt?: Date | null;
 }
 
-/** Tin Lark tối đa 30KB; tin này không có nút mở phiếu nên liệt kê nhiều nhất có thể. */
-const MAX_COST_BYTES = 20_000;
-/** Phần JSON bọc quanh mỗi dòng khi gửi (card: xuống dòng; post: thẻ text, tính cả ký tự thoát). */
-const CARD_LINE_BYTES = 8;
-const POST_LINE_BYTES = 95;
-
-const costChangeText = (c: AppliedRow['changes'][number]) =>
-  `${c.targetName}: ${c.before === null ? 'chưa có ' : ''}${changeText(c.before, c.after)}`;
-
-/** Các dòng của từng sản phẩm, dừng khi đầy tin rồi ghi "… và N sản phẩm khác". */
-function costLines(
-  rows: AppliedRow[],
-  lineOverhead: number,
-  linesOf: (r: AppliedRow) => string[],
-): string[] {
-  const out: string[] = [];
-  let bytes = 0;
-  let shown = 0;
-  for (const r of rows) {
-    const lines = linesOf(r);
-    for (const l of lines) bytes += Buffer.byteLength(l) + lineOverhead;
-    if (shown && bytes > MAX_COST_BYTES) break;
-    out.push(...lines);
-    shown++;
-  }
-  const more = rows.length - shown;
-  if (more > 0) out.push(`… và ${more} sản phẩm khác`);
-  return out;
-}
-
-const COST_CHANGED_TITLE = 'Thông báo giá vốn đã thay đổi';
-
-/** `rows` = các ô giá vốn đã đổi (costChangeRows). */
-export function buildCostChangedCard(
-  t: CostChangedInfo,
-  rows: AppliedRow[],
+/** Tin riêng. `rows` = các dòng giá cần báo (costChangeRows / shopeeTeamRows), ít nhất 1 dòng. */
+export function buildPriceNoticeCard(
+  kind: PcPriceNotice,
+  t: PriceNoticeInfo,
+  rows: PriceNoticeRow[],
 ): BuiltCard {
-  const blocks = costLines(rows, CARD_LINE_BYTES, (r) => [
-    `• **${r.code}** <font color='green'>${text(r.name)}</font>`,
-    ...r.changes.map((c) => `    ${costChangeText(c)}`),
-  ]);
-  const title = COST_CHANGED_TITLE;
-  const head = [
-    `**Mã phiếu:** ${t.code}`,
-    `**Người đề xuất:** ${text(t.createdByName)} — ${fmtDateTime(t.createdAt)}`,
-    `**Người áp dụng:** ${text(t.appliedByName)}${t.appliedAt ? ` — ${fmtDateTime(t.appliedAt)}` : ''}`,
-    `**Ghi chú:** ${text(t.note)}`,
-  ];
-  const first = rows[0];
-  const rest = rows.length - 1;
-  return {
+  const { title, what } = PRICE_NOTICE[kind];
+  return buildNoticeCard({
     title,
-    body: `${t.code} — ${first.code} ${first.name} · ${first.changes.map(costChangeText).join('; ')}${rest > 0 ? ` … và ${rest} sản phẩm khác` : ''}`,
-    card: card(
-      title,
-      'green',
-      `${head.join('\n')}\n\n${blocks.join('\n')}\n\nGiá vốn mới đã được áp dụng trên POS (${rows.length} sản phẩm).`,
-      [],
-    ),
-  };
+    code: t.code,
+    head: [
+      `**Mã phiếu:** ${t.code}`,
+      `**Người đề xuất:** ${text(t.createdByName)} — ${noticeDateTime(t.createdAt)}`,
+      `**Người áp dụng:** ${text(t.appliedByName)}${t.appliedAt ? ` — ${noticeDateTime(t.appliedAt)}` : ''}`,
+      `**Ghi chú:** ${text(t.note)}`,
+    ],
+    rows,
+    footer: `${what[0].toUpperCase()}${what.slice(1)} mới đã được áp dụng trên POS (${rows.length} sản phẩm).`,
+  });
 }
 
-/** Tin trong chủ đề của phiếu: tag người nhận, giá vốn cũ → mới; không có link. */
-export function buildCostChangedReply(
-  t: Pick<CostChangedInfo, 'appliedByName'>,
-  rows: AppliedRow[],
+/** Tin trong chủ đề của phiếu: tag người nhận, giá cũ → mới; không có link. */
+export function buildPriceNoticeReply(
+  kind: PcPriceNotice,
+  t: Pick<PriceNoticeInfo, 'appliedByName'>,
+  rows: PriceNoticeRow[],
   mentions: TopicMention[],
 ): TopicPost {
-  const post = buildTopicReplyPost({
-    title: COST_CHANGED_TITLE,
+  const { title, what } = PRICE_NOTICE[kind];
+  return buildNoticeReply({
+    title,
     mentions,
-    lines: [
-      `${actorText(t.appliedByName, 'Phòng Dữ Liệu')} đã áp dụng giá vốn mới trên POS (${rows.length} sản phẩm).`,
-      ...costLines(rows, POST_LINE_BYTES, (r) => [
-        `**${r.code}** ${text(r.name)}`,
-        ...r.changes.map((c) => `• ${costChangeText(c)}`),
-      ]),
-    ],
-    link: { label: 'Xem phiếu', url: '' },
+    intro: `${actorText(t.appliedByName, 'Phòng Dữ Liệu')} đã áp dụng ${what} mới trên POS (${rows.length} sản phẩm).`,
+    rows,
   });
-  // Chỉ để biết → bỏ hàng link cuối của khuôn chung
-  post.zh_cn.content.pop();
-  return post;
 }
 
 // ───────────── Nhắc việc hằng ngày (tin riêng, 1 tin / bước) ─────────────

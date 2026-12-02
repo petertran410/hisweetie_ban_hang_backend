@@ -1,5 +1,7 @@
 import {
   buildReminderCard,
+  buildShopeeNoticeCard,
+  buildShopeeNoticeReply,
   buildTicketCard,
   buildTopicReply,
   buildTopicRootCard,
@@ -158,5 +160,70 @@ describe('chủ đề trong nhóm Lark', () => {
     expect(done.zh_cn.content.at(-1)).toEqual([
       { tag: 'a', text: 'Xem phiếu', href: link },
     ]);
+  });
+});
+
+describe('tin giá vốn, giá lẻ HCM, giá Shopee của sản phẩm mới (chỉ để biết)', () => {
+  const info = {
+    code: 'SPM000123',
+    productCode: 'SP000500',
+    productName: 'Siro Đào 750ml',
+    createdByName: 'Nguyễn A',
+    createdAt: new Date('2026-11-20T03:00:00Z'),
+    appliedByName: 'NV Dữ Liệu',
+    appliedAt: new Date('2026-12-02T02:05:00Z'),
+  };
+  const prices = [
+    { targetName: 'Giá vốn Hà Nội', before: null, after: 100000 },
+    { targetName: 'BẢNG GIÁ LẺ HCM', before: null, after: 160000 },
+    { targetName: 'BẢNG GIÁ SHOPEE', before: null, after: 120000 },
+  ];
+
+  it('tin riêng: các giá của sản phẩm mới; không nút, không link', () => {
+    const built = buildShopeeNoticeCard(info, prices);
+    const text = JSON.stringify(built.card);
+    expect(built.title).toBe(
+      'Thông báo thay đổi giá vốn, giá lẻ HCM, giá Shopee',
+    );
+    expect(text).toContain('**SP000500**');
+    expect(text).toContain('Giá vốn Hà Nội: chưa có → 100,000');
+    expect(text).toContain('BẢNG GIÁ LẺ HCM: chưa có → 160,000');
+    expect(text).toContain('BẢNG GIÁ SHOPEE: chưa có → 120,000');
+    expect(text).toContain('NV Dữ Liệu — 09:05 02/12/2026');
+    expect(text).not.toContain('"tag":"action"');
+    expect(text).not.toContain('http');
+  });
+
+  it('chưa có Giá Shopee thì ghi "chưa có giá"', () => {
+    const text = JSON.stringify(
+      buildShopeeNoticeCard(info, [
+        prices[0],
+        {
+          targetName: 'Giá Shopee',
+          before: null,
+          after: null,
+          unchanged: true,
+        },
+      ]).card,
+    );
+    expect(text).toContain('Giá Shopee: chưa có giá');
+  });
+
+  it('tin trong chủ đề: tag người nhận, không có link', () => {
+    const post = buildShopeeNoticeReply(info, prices, [
+      { name: 'Chị Shopee', openId: 'ou_s' },
+    ]);
+    const { title, content: rows } = post.zh_cn;
+    expect(title).toBe('Thông báo thay đổi giá vốn, giá lẻ HCM, giá Shopee');
+    expect(rows[0]).toEqual([
+      { tag: 'at', user_id: 'ou_s', user_name: 'Chị Shopee' },
+    ]);
+    expect(JSON.stringify(rows[1])).toContain('đã tạo sản phẩm mới trên POS.');
+    expect(rows.slice(-3)).toEqual([
+      [{ tag: 'text', text: '• Giá vốn Hà Nội: chưa có → 100,000' }],
+      [{ tag: 'text', text: '• BẢNG GIÁ LẺ HCM: chưa có → 160,000' }],
+      [{ tag: 'text', text: '• BẢNG GIÁ SHOPEE: chưa có → 120,000' }],
+    ]);
+    expect(JSON.stringify(post)).not.toContain('"tag":"a"');
   });
 });

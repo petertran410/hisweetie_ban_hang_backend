@@ -79,6 +79,19 @@ const CASH_FLOW_LIST_SELECT = {
   },
 } as const;
 
+/** Loại chứng từ liên quan — trùng tên `CodeEntity` của CodeLink ở frontend. */
+export type CashFlowRelatedEntity =
+  | 'invoice'
+  | 'order'
+  | 'production'
+  | 'purchase-order'
+  | 'order-supplier';
+
+export interface CashFlowRelatedCode {
+  entity: CashFlowRelatedEntity;
+  code: string;
+}
+
 @Injectable()
 export class CashFlowsService {
   constructor(
@@ -940,6 +953,7 @@ export class CashFlowsService {
       pageSize = 20,
       currentItem = 0,
       includeSummary,
+      includeRelatedCodes,
     } = query;
 
     const take = limit || pageSize;
@@ -996,7 +1010,7 @@ export class CashFlowsService {
       ),
     ];
 
-    const [customers, suppliers, debtOffsetGroups] = await Promise.all([
+    const [customers, suppliers, debtOffsetGroups, relatedCodesMap] = await Promise.all([
       customerIds.length
         ? this.prisma.customer.findMany({
             where: { id: { in: customerIds } },
@@ -1020,6 +1034,9 @@ export class CashFlowsService {
             _sum: { refundAmount: true },
           })
         : Promise.resolve([]),
+      includeRelatedCodes
+        ? this.getRelatedCodesByCashFlow(cashFlows)
+        : Promise.resolve(undefined),
     ]);
 
     const customerMap = new Map(customers.map((c) => [c.id, c] as const));
@@ -1054,6 +1071,9 @@ export class CashFlowsService {
           ? (supplierMap.get(cashFlow.partnerId) ?? null)
           : null,
       debtOffsetTotal: debtOffsetMap.get(cashFlow.id) || 0,
+      ...(relatedCodesMap
+        ? { relatedCodes: relatedCodesMap.get(cashFlow.id) ?? [] }
+        : {}),
     }));
 
     return {
@@ -1062,6 +1082,140 @@ export class CashFlowsService {
       data,
       ...(summary ? { summary } : {}),
     };
+  }
+
+  /**
+   * Mã chứng từ liên quan của từng phiếu trong 1 trang danh sách — cùng nguồn
+   * và cùng luật ghép với tab "Mã phiếu liên quan" (`getRelatedInvoicePayments`):
+   * dòng thanh toán khớp qua FK `cashFlowId` hoặc mã bắt đầu bằng mã phiếu.
+   * Gộp truy vấn cho cả trang để tránh N+1.
+   */
+  private async getRelatedCodesByCashFlow(
+    cashFlows: Array<{ id: number; code: string | null }>,
+  ): Promise<Map<number, CashFlowRelatedCode[]>> {
+    const result = new Map<number, CashFlowRelatedCode[]>();
+    const ids = cashFlows.map((cf) => cf.id);
+    if (ids.length === 0) return result;
+
+    const idSet = new Set(ids);
+    // Mã rỗng sẽ khớp mọi dòng với startsWith → loại ra.
+    const coded = cashFlows.filter(
+      (cf): cf is { id: number; code: string } => !!cf.code,
+    );
+    const codePrefixOr = coded.map((cf) => ({
+      code: { startsWith: cf.code },
+    }));
+    // Bảng có FK `cashFlowId`: khớp theo FK hoặc theo tiền tố mã.
+    const linkedOr = [...codePrefixOr, { cashFlowId: { in: ids } }];
+
+    const [
+      invoicePayments,
+      orderPayments,
+      debtOffsets,
+      purchaseOrderPayments,
+      orderSupplierPayments,
+      payableAllocations,
+    ] = await Promise.all([
+      this.prisma.invoicePayment.findMany({
+        where: { OR: linkedOr },
+        select: {
+          code: true,
+          cashFlowId: true,
+          invoice: { select: { code: true } },
+        },
+        orderBy: { paymentDate: 'desc' },
+      }),
+      codePrefixOr.length
+        ? this.prisma.orderPayment.findMany({
+            where: { OR: codePrefixOr },
+            select: { code: true, order: { select: { code: true } } },
+            orderBy: { paymentDate: 'desc' },
+          })
+        : Promise.resolve([]),
+      this.prisma.returnOrder.findMany({
+        where: { cashFlowId: { in: ids }, refundType: 'manual_offset' },
+        select: { cashFlowId: true, invoice: { select: { code: true } } },
+        orderBy: { refundConfirmedAt: 'desc' },
+      }),
+      this.prisma.purchaseOrderPayment.findMany({
+        where: { OR: linkedOr },
+        select: {
+          code: true,
+          cashFlowId: true,
+          purchaseOrder: { select: { code: true } },
+        },
+        orderBy: { paymentDate: 'desc' },
+      }),
+      this.prisma.orderSupplierPayment.findMany({
+        where: { OR: linkedOr },
+        select: {
+          code: true,
+          cashFlowId: true,
+          orderSupplier: { select: { code: true } },
+        },
+        orderBy: { paymentDate: 'desc' },
+      }),
+      this.prisma.payableAllocation.findMany({
+        where: { batch: { cashFlowId: { in: ids } }, targetType: 'production' },
+        select: { targetCode: true, batch: { select: { cashFlowId: true } } },
+      }),
+    ]);
+
+    // Phiếu sở hữu 1 dòng thanh toán: FK trỏ tới phiếu, hoặc mã dòng bắt đầu
+    // bằng mã phiếu (giữ đúng luật của tab chi tiết).
+    const ownersOf = (paymentCode?: string | null, fkId?: number | null) => {
+      const owners = new Set<number>();
+      if (fkId != null && idSet.has(fkId)) owners.add(fkId);
+      if (paymentCode) {
+        for (const cf of coded) {
+          if (paymentCode.startsWith(cf.code)) owners.add(cf.id);
+        }
+      }
+      return owners;
+    };
+
+    const add = (
+      cashFlowId: number,
+      entity: CashFlowRelatedEntity,
+      code?: string | null,
+    ) => {
+      const value = code?.trim();
+      if (!value) return;
+      const list = result.get(cashFlowId) ?? [];
+      if (!list.some((r) => r.entity === entity && r.code === value)) {
+        list.push({ entity, code: value });
+        result.set(cashFlowId, list);
+      }
+    };
+
+    // Thứ tự hiển thị giống tab chi tiết: HĐ → đơn hàng → phiếu SX → PN → PDN.
+    for (const p of invoicePayments) {
+      for (const id of ownersOf(p.code, p.cashFlowId)) {
+        add(id, 'invoice', p.invoice?.code);
+      }
+    }
+    for (const o of debtOffsets) {
+      if (o.cashFlowId != null) add(o.cashFlowId, 'invoice', o.invoice?.code);
+    }
+    for (const p of orderPayments) {
+      for (const id of ownersOf(p.code)) add(id, 'order', p.order?.code);
+    }
+    for (const a of payableAllocations) {
+      const id = a.batch?.cashFlowId;
+      if (id != null) add(id, 'production', a.targetCode);
+    }
+    for (const p of purchaseOrderPayments) {
+      for (const id of ownersOf(p.code, p.cashFlowId)) {
+        add(id, 'purchase-order', p.purchaseOrder?.code);
+      }
+    }
+    for (const p of orderSupplierPayments) {
+      for (const id of ownersOf(p.code, p.cashFlowId)) {
+        add(id, 'order-supplier', p.orderSupplier?.code);
+      }
+    }
+
+    return result;
   }
 
   private async getCashFlowListSummary(

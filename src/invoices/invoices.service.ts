@@ -1324,6 +1324,25 @@ export class InvoicesService {
     return counts;
   }
 
+  /** Cột sort của trang hóa đơn VAT; giá trị khác → mặc định createdAt. */
+  private resolveVatSort(
+    rawOrderBy?: string,
+    orderDirection?: string,
+  ): { sortField: string; sortDir: 'asc' | 'desc' } {
+    const VAT_SORT_FIELDS = [
+      'purchaseDate',
+      'createdAt',
+      'updatedAt',
+      'grandTotal',
+    ];
+    const sortField =
+      rawOrderBy && VAT_SORT_FIELDS.includes(rawOrderBy)
+        ? rawOrderBy
+        : 'createdAt';
+    const sortDir = orderDirection === 'asc' ? 'asc' : 'desc';
+    return { sortField, sortDir };
+  }
+
   /**
    * Danh sách hóa đơn cho trang /don-hang/hoa-don-vat.
    * Tái dùng nguyên filter `buildInvoiceListWhere`, nhưng mỗi hóa đơn được gắn
@@ -1347,19 +1366,10 @@ export class InvoicesService {
       currentItem !== undefined ? currentItem : (page - 1) * effectiveLimit;
 
     const where = await this.buildInvoiceListWhere(query, currentUser);
-
-    // Các field sort của trang hóa đơn VAT; giá trị khác → mặc định createdAt.
-    const VAT_SORT_FIELDS = [
-      'purchaseDate',
-      'createdAt',
-      'updatedAt',
-      'grandTotal',
-    ];
-    const sortField =
-      rawOrderBy && VAT_SORT_FIELDS.includes(rawOrderBy)
-        ? rawOrderBy
-        : 'createdAt';
-    const sortDir = orderDirection === 'asc' ? 'asc' : 'desc';
+    const { sortField, sortDir } = this.resolveVatSort(
+      rawOrderBy,
+      orderDirection,
+    );
 
     const [data, total] = await this.prisma.$transaction([
       this.prisma.invoice.findMany({
@@ -1500,6 +1510,53 @@ export class InvoicesService {
       totalPreTax,
       totalVat: totalAfterTax - totalPreTax,
       totalAfterTax,
+    };
+  }
+
+  /**
+   * Toàn bộ hóa đơn match filter trang hóa đơn VAT (không phân trang) để đẩy
+   * Misa hàng loạt theo bộ lọc. Cùng filter + thứ tự với findAllVat nên khớp
+   * `total` trên bảng. Bỏ trước các hóa đơn mà createSaleVoucherFromInvoice
+   * (không force) chắc chắn từ chối: đã hủy, đã đồng bộ / đã có mã chứng từ.
+   * Chỉ trả id + code (id để frontend ghép thông tin người mua nhập tay).
+   */
+  async getVatPushCandidates(query: InvoiceQueryDto, currentUser?: any) {
+    const where = await this.buildInvoiceListWhere(query, currentUser);
+    const { sortField, sortDir } = this.resolveVatSort(
+      query.orderBy,
+      query.orderDirection,
+    );
+
+    const rows = await this.prisma.invoice.findMany({
+      where,
+      orderBy: [{ [sortField]: sortDir }, { id: sortDir }],
+      select: {
+        id: true,
+        code: true,
+        status: true,
+        misaSyncStatus: true,
+        misaOrgRefId: true,
+      },
+    });
+
+    let skippedCancelled = 0;
+    let skippedSynced = 0;
+    const invoices: { id: number; code: string }[] = [];
+    for (const row of rows) {
+      if (row.status === 2) {
+        skippedCancelled++;
+      } else if (row.misaSyncStatus === 'SYNCED' || row.misaOrgRefId) {
+        skippedSynced++;
+      } else {
+        invoices.push({ id: row.id, code: row.code });
+      }
+    }
+
+    return {
+      total: rows.length,
+      invoices,
+      skippedSynced,
+      skippedCancelled,
     };
   }
 

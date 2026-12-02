@@ -253,6 +253,11 @@ export class NppConfigDto {
   @IsOptional()
   @IsBoolean()
   remindersEnabled?: boolean;
+
+  /** Người nhận tin giá vốn, giá lẻ HCM, giá Shopee khi tạo sản phẩm; [] = không gửi. */
+  @IsOptional()
+  @IsArray()
+  shopeeNotifyUserIds?: number[];
 }
 
 export class NppCustomerSearchDto {
