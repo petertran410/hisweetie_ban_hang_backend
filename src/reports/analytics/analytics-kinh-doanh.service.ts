@@ -26,6 +26,7 @@ import {
   todayVn,
 } from './analytics-period';
 import {
+  KD_NO_REP,
   KdChurnQueryDto,
   KdCustomerQueryDto,
   KdJamFlavorDto,
@@ -267,6 +268,9 @@ export class AnalyticsKinhDoanhService {
     if (q.specialGroup) custConds.push(this.specialGroupCond(q.specialGroup));
     const scopeCust = q.scope ? SCOPE_CUSTOMER[q.scope] : undefined;
     if (scopeCust) custConds.push(Prisma.raw(scopeCust));
+    // Người đại diện: tính 1 lần / khách ở kd_cust (chỉ khi đang lọc); hoá đơn không có khách = chưa có.
+    const repFilter = this.repCond(q, Prisma.raw('kc.rep'));
+    if (repFilter) custConds.push(repFilter);
     const custAnd = custConds.length
       ? Prisma.sql`AND ${Prisma.join(custConds, ' AND ')}`
       : Prisma.empty;
@@ -335,6 +339,7 @@ export class AnalyticsKinhDoanhService {
           COALESCE(cg.dlcl_lermao, false) AS dlcl_lermao,
           COALESCE(cg.dlcl_boduo, false) AS dlcl_boduo,
           COALESCE(cg.dlcl_ph, false) AS dlcl_ph,
+          ${repFilter ? this.repOf(Prisma.raw('cu.code')) : Prisma.sql`NULL::text`} AS rep,
           ${lastCols}
         FROM cust cu
         JOIN customers c ON c.id = cu.id
@@ -907,6 +912,8 @@ export class AnalyticsKinhDoanhService {
       parents,
       ctypes,
       demandCustomers,
+      reps,
+      parentReps,
     ] = await Promise.all([
       this.qr<{ v: string }[]>`
           SELECT DISTINCT parent_name AS v FROM products WHERE parent_name IS NOT NULL AND "isActive" ORDER BY 1`,
@@ -928,6 +935,20 @@ export class AnalyticsKinhDoanhService {
       this.qr<{ code: string; name: string }[]>`
           SELECT DISTINCT c.code, c.name FROM customer_demands cd
           JOIN customers c ON c.id = cd.customer_id WHERE c."isActive" ORDER BY c.name`,
+      this.qr<{ v: string }[]>`
+          SELECT DISTINCT name AS v FROM analytics_strategic_distributors
+          WHERE program_code = ${REP_PROGRAM} AND is_active AND NOT match_all ORDER BY 1`,
+      // Khách cha → người đại diện của các mã khách thuộc khách cha đó (nhiều người nối dấu phẩy).
+      this.qr<{ p: string; reps: string }[]>`
+          WITH ${this.base.custCte(Prisma.sql`c.code IS NOT NULL AND EXISTS (
+            SELECT 1 FROM analytics_strategic_distributors d
+            CROSS JOIN LATERAL unnest(d.customer_codes) pat
+            WHERE d.program_code = ${REP_PROGRAM} AND d.is_active AND NOT d.match_all
+              AND btrim(pat) <> '' AND strpos(lower(c.code), lower(btrim(pat))) > 0)`)}
+          SELECT x.parent_name AS p, string_agg(DISTINCT x.rep, ', ' ORDER BY x.rep) AS reps
+          FROM (SELECT cu.parent_name, ${this.repOf(Prisma.raw('cu.code'))} AS rep FROM cust cu) x
+          WHERE x.rep IS NOT NULL AND x.parent_name IS NOT NULL
+          GROUP BY 1`,
     ]);
     return {
       productTypes: types.map((r) => r.v),
@@ -952,7 +973,47 @@ export class AnalyticsKinhDoanhService {
         'chị Bé Setup',
       ],
       demandCustomers,
+      /** Người đại diện (đại lý ĐLCL Lermao) — bộ lọc Người đại diện. */
+      representatives: reps.map((r) => r.v),
+      /** Khách cha → người đại diện (cột Người đại diện của các bảng theo khách cha). */
+      parentReps: Object.fromEntries(parentReps.map((r) => [r.p, r.reps])),
     };
+  }
+
+  /**
+   * Người đại diện của 1 mã khách: như cột Người đại diện của trang ĐLCL — mã khách CHỨA mẫu của
+   * đại lý; khớp nhiều → mẫu dài nhất, rồi theo thứ tự (KH005032 khớp cả KH005032.1). NULL = chưa có.
+   */
+  repOf(code: Prisma.Sql): Prisma.Sql {
+    return Prisma.sql`(
+      SELECT d.name FROM analytics_strategic_distributors d
+      CROSS JOIN LATERAL unnest(d.customer_codes) pat
+      WHERE d.program_code = ${REP_PROGRAM} AND d.is_active AND NOT d.match_all
+        AND btrim(pat) <> '' AND strpos(lower(${code}), lower(btrim(pat))) > 0
+      ORDER BY length(btrim(pat)) DESC, d.sort_order, d.id
+      LIMIT 1)`;
+  }
+
+  /** Người đại diện của 1 danh sách mã khách (mã không có người đại diện thì không có trong Map). */
+  async repsOf(codes: string[]): Promise<Map<string, string>> {
+    if (!codes.length) return new Map();
+    const rows = await this.qr<{ code: string; rep: string | null }[]>`
+      SELECT t.code, ${this.repOf(Prisma.raw('t.code'))} AS rep
+      FROM unnest(${codes}::text[]) AS t(code)`;
+    return new Map(
+      rows.filter((r) => r.rep).map((r) => [r.code, r.rep as string]),
+    );
+  }
+
+  /** Điều kiện bộ lọc Người đại diện trên biểu thức rep (null = không lọc). */
+  repCond(q: KdQueryDto, rep: Prisma.Sql): Prisma.Sql | null {
+    const reps = q.representatives ?? [];
+    if (!reps.length) return null;
+    const names = reps.filter((r) => r !== KD_NO_REP);
+    const parts: Prisma.Sql[] = [];
+    if (names.length) parts.push(Prisma.sql`${rep} IN (${Prisma.join(names)})`);
+    if (reps.includes(KD_NO_REP)) parts.push(Prisma.sql`${rep} IS NULL`);
+    return Prisma.sql`(${Prisma.join(parts, ' OR ')})`;
   }
 
   // ═════════════════════════════════════════════════════════════════════════
@@ -1719,25 +1780,15 @@ export class AnalyticsKinhDoanhService {
         WHERE r.customer_code IN (SELECT code FROM ac)
           ${this.prodConds(q, Prisma.raw('r.product_code'))}
         GROUP BY 1
-      ),
-      -- Người đại diện: như cột Người đại diện của trang ĐLCL — mã khách CHỨA mẫu của đại lý; khớp
-      -- nhiều đại lý → mẫu dài nhất, rồi theo thứ tự (KH005032 khớp cả KH005032.1).
-      ac_rep AS (
-        SELECT DISTINCT ON (a.code) a.code, d.name AS rep
-        FROM analytics_strategic_distributors d
-        CROSS JOIN LATERAL unnest(d.customer_codes) pat
-        JOIN ac a ON btrim(pat) <> '' AND strpos(lower(a.code), lower(btrim(pat))) > 0
-        WHERE d.program_code = ${REP_PROGRAM} AND d.is_active AND NOT d.match_all
-        ORDER BY a.code, length(btrim(pat)) DESC, d.sort_order, d.id
       )
-      SELECT a.code, a.name, a.base, a.in_group, a.debt, rp.rep,
+      SELECT a.code, a.name, a.base, a.in_group, a.debt,
+             ${this.repOf(Prisma.raw('a.code'))} AS rep,
              COALESCE(s.amount, 0)::float8 AS amount, COALESCE(s.disc, 0)::float8 AS disc,
              COALESCE(s.cost, 0)::float8 AS cost,
              COALESCE(r.amount, 0)::float8 AS ret_amount, COALESCE(r.cost, 0)::float8 AS ret_cost
       FROM ac a
       LEFT JOIN ac_sale s ON s.code = a.code
       LEFT JOIN ac_ret r ON r.code = a.code
-      LEFT JOIN ac_rep rp ON rp.code = a.code
       WHERE a.base IN (SELECT base FROM ac_base)
         -- Tài khoản đã ngừng hoạt động chỉ hiện khi còn nợ hoặc có số trong kỳ.
         AND (a.in_group OR a.active OR a.debt <> 0 OR s.code IS NOT NULL OR r.code IS NOT NULL)
@@ -2075,6 +2126,8 @@ export class AnalyticsKinhDoanhService {
     if (q.customerGroupId)
       conds.push(Prisma.sql`EXISTS (SELECT 1 FROM customer_group_details g
         WHERE g."customerId" = cu.id AND g."customerGroupId" = ${q.customerGroupId})`);
+    const repFilter = this.repCond(q, this.repOf(Prisma.raw('cu.code')));
+    if (repFilter) conds.push(repFilter);
     const rows = await this.qr<
       {
         code: string;
@@ -2085,6 +2138,7 @@ export class AnalyticsKinhDoanhService {
         cust_team: string | null;
         sale_admin_pic: string;
         last_d: Date | null;
+        rep: string | null;
       }[]
     >`
       WITH ${this.base
@@ -2101,7 +2155,8 @@ export class AnalyticsKinhDoanhService {
         SELECT cu.code, c.name, cu.parent_name, cu.region,
           COALESCE(na."newCityName", oa."cityName") AS province,
           ${SALE_PIC_TEAM_SQL} AS cust_team,
-          ${this.adminPicSql()} AS sale_admin_pic, kl.last_d
+          ${this.adminPicSql()} AS sale_admin_pic, kl.last_d,
+          ${this.repOf(Prisma.raw('cu.code'))} AS rep
         FROM cust cu JOIN customers c ON c.id = cu.id
         LEFT JOIN addr_new na ON na."customerId" = cu.id
         LEFT JOIN addr_old oa ON oa."customerId" = cu.id
@@ -2303,6 +2358,7 @@ export class AnalyticsKinhDoanhService {
         return {
           code: x.code,
           name: x.name,
+          representative: x.rep,
           parentName: x.parent_name,
           group: x.sale_admin_pic,
           province: x.province,
@@ -2410,6 +2466,10 @@ export class AnalyticsKinhDoanhService {
         };
       })
       .sort((a, b) => (b.churnDays ?? 0) - (a.churnDays ?? 0));
+    const shown = customers.slice(0, CHURN_ROW_LIMIT);
+    const reps = await this.repsOf(
+      shown.map((c) => c.code).filter((c): c is string => !!c),
+    );
     const bySale = new Map<string, Set<string>>();
     for (const { r } of byCode.values()) {
       const k = r.dims.sale_pic ?? '(Trống)';
@@ -2423,7 +2483,10 @@ export class AnalyticsKinhDoanhService {
       metric,
       customerCount: customers.length,
       truncated: customers.length > CHURN_ROW_LIMIT,
-      customers: customers.slice(0, CHURN_ROW_LIMIT),
+      customers: shown.map((c) => ({
+        ...c,
+        representative: (c.code && reps.get(c.code)) || null,
+      })),
       bySalePic: [...bySale.entries()]
         .map(([key, s]) => ({ key, value: s.size }))
         .sort((a, b) => b.value - a.value),
@@ -2435,9 +2498,12 @@ export class AnalyticsKinhDoanhService {
     const bulk = q.unit === 'bulk';
     const from = daxDate(q.year, p.months[0], 1);
     const to = daxDate(q.year, p.months[p.months.length - 1], 1);
-    const custCond = q.demandCustomer
-      ? Prisma.sql`AND c.code = ${q.demandCustomer}`
-      : Prisma.empty;
+    const repFilter = this.repCond(q, this.repOf(Prisma.raw('c.code')));
+    const custCond = Prisma.sql`${
+      q.demandCustomer
+        ? Prisma.sql`AND c.code = ${q.demandCustomer}`
+        : Prisma.empty
+    } ${repFilter ? Prisma.sql`AND ${repFilter}` : Prisma.empty}`;
     const demand = await this.qr<
       {
         code: string;

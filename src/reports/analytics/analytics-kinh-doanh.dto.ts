@@ -15,6 +15,9 @@ import {
 } from 'class-validator';
 import { AnalyticsBusinessQueryDto } from '../dto';
 
+/** Giá trị "(Chưa có người đại diện)" của bộ lọc representatives. */
+export const KD_NO_REP = '__none__';
+
 /** Chọn nhiều theo tên: giữ nguyên từng giá trị (không tách dấu phẩy — tên có thể chứa dấu phẩy). */
 const toNameList = ({ value }: { value: unknown }) => {
   if (value === undefined || value === null || value === '') return undefined;
@@ -152,6 +155,12 @@ export class KdQueryDto extends AnalyticsBusinessQueryDto {
   @Transform(toNameList)
   @IsString({ each: true })
   productCodes?: string[];
+
+  /** Người đại diện (đại lý ĐLCL Lermao) của khách; KD_NO_REP = khách chưa có người đại diện. */
+  @IsOptional()
+  @Transform(toNameList)
+  @IsString({ each: true })
+  representatives?: string[];
 
   @IsOptional()
   @IsIn(KD_SPECIAL_GROUPS)
