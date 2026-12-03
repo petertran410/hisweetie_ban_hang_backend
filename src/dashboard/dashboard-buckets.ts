@@ -11,6 +11,7 @@ export type Trunc = 'hour' | 'day' | 'month';
  * dài hơn theo tháng.
  */
 export function trendTrunc(range: string, spanDays: number): Trunc {
+  if (range === 'all') return 'month';
   if (range === 'custom') {
     return spanDays <= 1 ? 'hour' : spanDays <= 92 ? 'day' : 'month';
   }
@@ -21,6 +22,10 @@ const pad = (n: number) => String(n).padStart(2, '0');
 
 /** Giờ Việt Nam = UTC+7 (không đổi giờ theo mùa). */
 const VN_OFFSET_MS = 7 * 3600_000;
+
+/** Mốc date_trunc(vnTime(...)) (giờ VN ghi ở trường UTC) → thời điểm thật. */
+export const vnWallToInstant = (d: Date): Date =>
+  new Date(new Date(d).getTime() - VN_OFFSET_MS);
 
 /**
  * Đầu từng mốc (giờ / ngày / tuần thứ Hai / tháng) theo giờ Việt Nam từ start → end, dạng Date
