@@ -185,3 +185,25 @@ describe('solveRoute', () => {
     expect(new Set(res.order).size).toBe(n);
   });
 });
+
+describe('solveRoute — tuyến mở (endNode)', () => {
+  it('không quay về nút 0: kết thúc ở endNode, chọn thứ tự tối ưu cho tuyến mở', () => {
+    // 0 = vị trí xe, 1..2 = điểm, 3 = kho về. Vòng kín 0→…→0 chọn khác tuyến mở 0→…→3
+    const D = [
+      [0, 100, 500, 900],
+      [100, 0, 100, 900],
+      [500, 100, 0, 100],
+      [900, 900, 100, 0],
+    ];
+    const travel: TravelTimeProvider = {
+      travel: (i, j) => ({ durationS: D[i][j], distanceM: D[i][j] }),
+    };
+    const input = { n: 2, travel, startAtMs: 0, dwellS: () => 0 };
+    const open = solveRoute({ ...input, endNode: 3 });
+    expect(open.order).toEqual([1, 2]);
+    expect(open.durationS).toBe(300);
+    expect(evaluateOrder({ ...input, endNode: 3 }, [2, 1]).durationS).toBe(
+      1500,
+    );
+  });
+});

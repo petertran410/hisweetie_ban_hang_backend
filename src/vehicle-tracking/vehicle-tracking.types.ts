@@ -51,7 +51,8 @@ export type TripEventType =
   | 'ACC_OFF'
   | 'OFFLINE'
   | 'TRIP_DONE'
-  | 'STALE_PLAN';
+  | 'STALE_PLAN'
+  | 'ROUTE_REORDERED';
 
 /** Socket: sự kiện gửi tới room vehicles:branch:{id} (và vehicles:all) */
 export const VEHICLE_POSITIONS_EVENT = 'vehicle.positions';

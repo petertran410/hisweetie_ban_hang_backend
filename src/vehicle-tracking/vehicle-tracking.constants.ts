@@ -71,6 +71,11 @@ export const DEFAULT_PEAK_FACTORS: {
 
 // ── Theo dõi chuyến (tracker/) ──────────────────────────────────────
 export const ARRIVE_MIN_TICKS = 2;
+/**
+ * Xe tới điểm khác điểm dự kiến kế tiếp: phải đứng yên trong geofence điểm đó lâu hơn mới tính là đã tới
+ * (tránh tối ưu lại lộ trình chỉ vì xe đi ngang / dừng đèn đỏ trước cửa khách)
+ */
+export const OUT_OF_ORDER_MIN_STAY_MS = 3 * 60_000;
 export const DEPART_EXTRA_M = 300;
 export const DELAY_THRESHOLDS_MIN = [10, 20, 30] as const;
 export const EARLY_MIN = 30;

@@ -7200,6 +7200,7 @@ model DeliveryTrip {
   updatedAt        DateTime            @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
   stops            DeliveryTripStop[]
   events           DeliveryTripEvent[]
+  routeVersions    DeliveryTripRouteVersion[]
 
   @@index([branchId, status])
   @@index([vehicleId, status])
@@ -7254,7 +7255,7 @@ model DeliveryTripEvent {
   id        Int          @id @default(autoincrement())
   tripId    Int          @map("trip_id")
   stopId    Int?         @map("stop_id")
-  /// DEPARTED_DEPOT | ARRIVED | DEPARTED | DELIVERED | DELAY_10 | DELAY_20 | DELAY_30 | EARLY | OFF_ROUTE | DWELL_TOO_LONG | ACC_OFF | OFFLINE | TRIP_DONE | STALE_PLAN
+  /// DEPARTED_DEPOT | ARRIVED | DEPARTED | DELIVERED | DELAY_10 | DELAY_20 | DELAY_30 | EARLY | OFF_ROUTE | DWELL_TOO_LONG | ACC_OFF | OFFLINE | TRIP_DONE | STALE_PLAN | ROUTE_REORDERED
   type      String       @db.VarChar(32)
   at        DateTime     @db.Timestamptz(6)
   detail    Json?
@@ -7265,4 +7266,26 @@ model DeliveryTripEvent {
 
   @@index([tripId, at])
   @@map("delivery_trip_events")
+}
+
+/// Module Tracking: lịch sử lộ trình — bản 0 = kế hoạch lúc xuất kho, 1.. = mỗi lần tự tối ưu lại khi xe đến sai thứ tự
+model DeliveryTripRouteVersion {
+  id             Int          @id @default(autoincrement())
+  tripId         Int          @map("trip_id")
+  version        Int
+  /// planned | optimized
+  kind           String       @db.VarChar(16)
+  /// Điểm xe thực tế đã đến / điểm dự kiến kế tiếp lúc phát sinh (null với bản planned)
+  triggerStopId  Int?         @map("trigger_stop_id")
+  expectedStopId Int?         @map("expected_stop_id")
+  /// [{ stopId, seq, kind, name, plannedArriveAt }] theo thứ tự của bản này
+  stops          Json
+  routeGeometry  String?      @map("route_geometry")
+  distanceM      Int?         @map("distance_m")
+  durationS      Int?         @map("duration_s")
+  createdAt      DateTime     @default(now()) @map("created_at") @db.Timestamptz(6)
+  trip           DeliveryTrip @relation(fields: [tripId], references: [id], onDelete: Cascade)
+
+  @@unique([tripId, version])
+  @@map("delivery_trip_route_versions")
 }

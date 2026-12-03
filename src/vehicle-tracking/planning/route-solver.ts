@@ -17,6 +17,11 @@ export interface SolveRouteInput {
   startAtMs: number;
   /** Thời gian dừng tại điểm i (giây), i = 1..n */
   dwellS: (i: number) => number;
+  /**
+   * Nút kết thúc (mặc định 0 = quay về nút xuất phát). Tối ưu lại khi xe đang chạy: nút 0 = vị trí xe,
+   * nút n+1 = kho về (tuyến mở, không quay về nút 0).
+   */
+  endNode?: number;
   tieSeconds?: number;
   exactMaxStops?: number;
   budgetMs?: number;
@@ -35,9 +40,9 @@ export interface SolveRouteResult extends RouteCost {
   method: 'trivial' | 'exact' | 'heuristic';
 }
 
-/** Tổng thời gian / quãng đường của 1 thứ tự: kho → order → kho */
+/** Tổng thời gian / quãng đường của 1 thứ tự: kho → order → kho (hoặc → endNode) */
 export function evaluateOrder(
-  input: Pick<SolveRouteInput, 'travel' | 'startAtMs' | 'dwellS'>,
+  input: Pick<SolveRouteInput, 'travel' | 'startAtMs' | 'dwellS' | 'endNode'>,
   order: number[],
 ): RouteCost {
   let t = input.startAtMs;
@@ -49,7 +54,7 @@ export function evaluateOrder(
     d += leg.distanceM;
     prev = i;
   }
-  const back = input.travel.travel(prev, 0, t);
+  const back = input.travel.travel(prev, input.endNode ?? 0, t);
   t += back.durationS * 1000;
   d += back.distanceM;
   return { durationS: (t - input.startAtMs) / 1000, distanceM: d };
@@ -157,7 +162,7 @@ function heldKarp(input: SolveRouteInput, tie: number): SolveRouteResult {
   const finals: { cost: RouteCost; last: number; li: number }[] = [];
   for (let last = 0; last < n; last++)
     for (const [li, l] of labels[full][last].entries()) {
-      const back = travel.travel(last + 1, 0, l.t);
+      const back = travel.travel(last + 1, input.endNode ?? 0, l.t);
       finals.push({
         cost: {
           durationS: (l.t + back.durationS * 1000 - startAtMs) / 1000,
