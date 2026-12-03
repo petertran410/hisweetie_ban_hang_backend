@@ -2,6 +2,7 @@ import {
   VntrackCustomerNode,
   VntrackDeviceRecord,
   VntrackError,
+  VntrackPlaybackPoint,
 } from './vntrack.types';
 
 /**
@@ -173,4 +174,56 @@ export function parseCustomerChildren(
     });
   }
   return out;
+}
+
+/**
+ * gpstime của playback: mốc ms (app gốc dùng làm begintime trang sau); phòng khi là giây hoặc chuỗi
+ * "YYYY-MM-DD HH:mm:ss" (request gửi timezone=0 → hiểu là UTC)
+ */
+function playbackTime(v: string): Date | null {
+  const s = v.trim();
+  if (/^\d+$/.test(s)) {
+    const n = Number(s);
+    if (!n) return null;
+    return new Date(n < 1e12 ? n * 1000 : n);
+  }
+  const ms = Date.parse(
+    `${s.replace(' ', 'T')}${/[zZ]|[+-]\d\d:?\d\d$/.test(s) ? '' : 'Z'}`,
+  );
+  return Number.isFinite(ms) ? new Date(ms) : null;
+}
+
+/**
+ * `record` của playback: chuỗi "lng,lat,gpstime,speed,course;…" → điểm hợp lệ (bỏ điểm thiếu / sai toạ độ /
+ * sai giờ). `count` = số mục thô (kể cả mục bỏ) — dùng xét trang cuối (< PLAYBACK_PAGE_SIZE).
+ * Phòng ngược thứ tự lat/lng: ở VN kinh độ > 90 nên số nào > 90 là kinh độ.
+ */
+export function parsePlaybackRecord(record: unknown): {
+  points: VntrackPlaybackPoint[];
+  count: number;
+} {
+  if (typeof record !== 'string' || !record.trim())
+    return { points: [], count: 0 };
+  const items = record.split(';').filter((x) => x.trim());
+  const points: VntrackPlaybackPoint[] = [];
+  for (const item of items) {
+    const p = item.split(',');
+    if (p.length < 3) continue;
+    let lng = num(p[0]);
+    let lat = num(p[1]);
+    if (lng === null || lat === null) continue;
+    if (Math.abs(lng) <= 90 && Math.abs(lat) > 90) [lat, lng] = [lng, lat];
+    if (Math.abs(lat) > 90 || Math.abs(lng) > 180 || (lat === 0 && lng === 0))
+      continue;
+    const gpsTime = playbackTime(p[2]);
+    if (!gpsTime) continue;
+    points.push({
+      lat,
+      lng,
+      gpsTime,
+      speed: num(p[3]) ?? 0,
+      course: num(p[4]) ?? 0,
+    });
+  }
+  return { points, count: items.length };
 }

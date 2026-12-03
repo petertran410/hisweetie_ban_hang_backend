@@ -5,6 +5,10 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { RealtimeService } from '../../realtime/realtime.service';
 import { TripTrackerService } from '../tracker/trip-tracker.service';
 import {
+  GPS_BACKFILL_LIVE_MAX_DEVICES,
+  GPS_BACKFILL_LIVE_MAX_GAP_MS,
+  GPS_BACKFILL_LOOKBACK_DAYS,
+  GPS_BACKFILL_NIGHTLY_MAX_GAPS,
   GPS_POLL_INTERVAL_MS,
   GPS_TREE_REFRESH_MS,
 } from '../vehicle-tracking.constants';
@@ -13,9 +17,12 @@ import {
   VEHICLE_POSITIONS_EVENT,
 } from '../vehicle-tracking.types';
 import {
+  backfillTrackerCalls,
   countLogin,
   customersToPoll,
+  findBackfillGaps,
   gpsConfig,
+  isBackfillGap,
   loginDecision,
   refreshDue,
   mergeByImei,
@@ -34,6 +41,7 @@ import {
   VehiclePositionSource,
   VntrackDeviceRecord,
   VntrackError,
+  VntrackPlaybackPoint,
 } from './vntrack.types';
 
 type GpsConfig = ReturnType<typeof gpsConfig>;
@@ -225,7 +233,13 @@ export class GpsIngestorService {
     }
     const states = await this.prisma.vehicleGpsState.findMany({
       where: { imei: { in: [...vehicleByImei.keys()] } },
-      select: { imei: true, vntrackCustomerId: true, gpsTime: true },
+      select: {
+        imei: true,
+        vntrackCustomerId: true,
+        gpsTime: true,
+        lat: true,
+        lng: true,
+      },
     });
     const stateCustomer = new Map<string, number>();
     for (const s of states)
@@ -310,6 +324,16 @@ export class GpsIngestorService {
       });
 
     try {
+      // Đoạn thiếu (mất kết nối / hệ thống ngừng poll) → bù từ playback, cho tracker chạy qua theo thứ tự giờ
+      // trước vị trí hiện tại (bắt được điểm đã tới / rời trong lúc mất)
+      const filled = await this.backfillLive(
+        token,
+        merged,
+        new Map(states.map((st) => [st.imei, st])),
+        vehicleByImei,
+      );
+      for (const c of filled)
+        await this.tracker.onPositions([c.position], c.now);
       await this.tracker.onPositions(positions, now);
     } catch (error) {
       this.logger.error(
@@ -327,6 +351,149 @@ export class GpsIngestorService {
     ].filter(Boolean);
     await this.markOk(now, warnings.length ? warnings.join('; ') : null);
     return 'ok';
+  }
+
+  /**
+   * Bù ngay lúc poll: thiết bị có điểm mới cách điểm trước ≥ 3' và đã dời ≥ 300 m (đoạn ≤ 6h, tối đa 5 thiết bị
+   * / lượt) → lấy playback, lưu tick. Trả các lượt gọi tracker (vị trí bù + now) theo thứ tự giờ.
+   */
+  private async backfillLive(
+    token: string,
+    merged: VntrackDeviceRecord[],
+    prev: Map<string, { gpsTime: Date; lat: number; lng: number }>,
+    vehicleByImei: Map<string, { id: number }>,
+  ): Promise<{ position: GpsPosition; now: Date }[]> {
+    const calls: { position: GpsPosition; now: Date }[] = [];
+    let devices = 0;
+    for (const r of merged) {
+      const p = prev.get(r.imei);
+      if (!p || !isBackfillGap(p, r, GPS_BACKFILL_LIVE_MAX_GAP_MS)) continue;
+      if (devices++ >= GPS_BACKFILL_LIVE_MAX_DEVICES) break;
+      const points = await this.fillGap(
+        token,
+        r.imei,
+        r.deviceId,
+        p.gpsTime,
+        r.gpsTime,
+      );
+      const vehicleId = vehicleByImei.get(r.imei)!.id;
+      for (const c of backfillTrackerCalls(points ?? [], r.gpsTime)) {
+        calls.push({
+          now: c.now,
+          position: {
+            imei: r.imei,
+            vehicleId,
+            lat: c.point.lat,
+            lng: c.point.lng,
+            speed: c.point.speed,
+            course: c.point.course,
+            accStatus: null,
+            gpsTime: c.point.gpsTime,
+            heartTime: c.point.gpsTime,
+          },
+        });
+      }
+    }
+    return calls.sort((a, b) => a.now.getTime() - b.now.getTime());
+  }
+
+  /** Playback trong (from, to) (bỏ 2 đầu mút đã có) → lưu tick (trùng bỏ qua). Lỗi → ghi log, null */
+  private async fillGap(
+    token: string,
+    imei: string,
+    deviceId: number,
+    from: Date,
+    to: Date,
+  ): Promise<VntrackPlaybackPoint[] | null> {
+    try {
+      const points = await this.source.fetchPlayback(
+        token,
+        deviceId,
+        new Date(from.getTime() + 1),
+        new Date(to.getTime() - 1),
+      );
+      if (points.length)
+        await this.prisma.vehicleGpsTick.createMany({
+          data: points.map((p) => ({
+            imei,
+            gpsTime: p.gpsTime,
+            lat: p.lat,
+            lng: p.lng,
+            speed: p.speed,
+            course: p.course,
+            accStatus: null,
+          })),
+          skipDuplicates: true,
+        });
+      return points;
+    } catch (error) {
+      this.logger.warn(
+        `Bù GPS ${imei} (${from.toISOString()} → ${to.toISOString()}) lỗi: ${(error as Error)?.message ?? error}`,
+      );
+      return null;
+    }
+  }
+
+  /** Job đêm: bù các đoạn còn thiếu trong N ngày gần nhất (lúc poll bù lỗi / đoạn > 6h / trước khi có tính năng) */
+  @Cron('40 2 * * *', { timeZone: 'Asia/Ho_Chi_Minh' })
+  async nightlyBackfill() {
+    if (!gpsConfig().enabled) return;
+    try {
+      const r = await this.backfillHistory();
+      if (typeof r === 'object')
+        this.logger.log(
+          `Bù GPS đêm: ${r.gaps} đoạn, ${r.points} điểm, ${r.failed} đoạn lỗi`,
+        );
+    } catch (error) {
+      this.logger.warn(`Bù GPS đêm lỗi: ${(error as Error)?.message ?? error}`);
+    }
+  }
+
+  /** Quét tick N ngày gần nhất từng thiết bị → bù đoạn thiếu (không chạy lại tracker cho dữ liệu cũ) */
+  async backfillHistory(now = new Date()) {
+    const rt = await this.runtime.runtime();
+    if (!(await this.runtime.acquireLease(now))) return 'not_leader';
+    const token = this.runtime.tokenOf(rt);
+    if (!token) return 'no_token';
+    const since = new Date(
+      now.getTime() - GPS_BACKFILL_LOOKBACK_DAYS * 86_400_000,
+    );
+    const vehicles = await this.prisma.vehicle.findMany({
+      where: { gpsImei: { not: null }, isActive: true },
+      select: { gpsImei: true },
+    });
+    const states = await this.prisma.vehicleGpsState.findMany({
+      where: { imei: { in: vehicles.map((v) => v.gpsImei as string) } },
+      select: { imei: true, raw: true },
+    });
+    let gaps = 0;
+    let points = 0;
+    let failed = 0;
+    for (const st of states) {
+      const deviceId = Number(
+        (st.raw as Record<string, unknown> | null)?.deviceid,
+      );
+      if (!Number.isInteger(deviceId) || deviceId <= 0) continue;
+      const ticks = await this.prisma.vehicleGpsTick.findMany({
+        where: { imei: st.imei, gpsTime: { gte: since, lte: now } },
+        orderBy: { gpsTime: 'asc' },
+        select: { lat: true, lng: true, gpsTime: true },
+      });
+      for (const g of findBackfillGaps(ticks, 86_400_000)) {
+        if (gaps >= GPS_BACKFILL_NIGHTLY_MAX_GAPS) break;
+        gaps++;
+        const filled = await this.fillGap(
+          token,
+          st.imei,
+          deviceId,
+          g.from,
+          g.to,
+        );
+        if (filled) points += filled.length;
+        else failed++;
+      }
+    }
+    return { gaps, points, failed };
   }
 
   /** Gửi vị trí cả chi nhánh (không gửi raw) tới room vehicles:branch:{id} */

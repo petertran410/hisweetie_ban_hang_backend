@@ -116,4 +116,75 @@ describe('VntrackSessionSource', () => {
       code: '10003',
     });
   });
+
+  it('playback: phân trang bằng gpstime điểm cuối, bỏ điểm biên trùng, dừng khi trang < 1000 điểm', async () => {
+    const B = Date.parse('2026-12-03T06:00:00Z');
+    const pt = (i: number) => `106.6,10.7,${B + i * 1000},10,0`;
+    const page1 = Array.from({ length: 1000 }, (_, i) => pt(i)).join(';');
+    const page2 = Array.from({ length: 5 }, (_, i) => pt(999 + i)).join(';');
+    const calls: URL[] = [];
+    jest.spyOn(global, 'fetch').mockImplementation((input) => {
+      const url = new URL(String(input as string));
+      calls.push(url);
+      const record = calls.length === 1 ? page1 : page2;
+      return Promise.resolve(
+        new Response(`jsonp1(${JSON.stringify({ record })})`, { status: 200 }),
+      );
+    });
+    const src = new VntrackSessionSource();
+    const pts = await src.fetchPlayback(
+      'tok',
+      2213061,
+      new Date(B),
+      new Date(B + 3_600_000),
+    );
+    expect(pts).toHaveLength(1004);
+    expect(pts[1003].gpsTime.getTime()).toBe(B + 1003 * 1000);
+    const q = calls.map((u) => ({
+      method: u.searchParams.get('method'),
+      deviceid: u.searchParams.get('deviceid'),
+      begintime: u.searchParams.get('begintime'),
+      count: u.searchParams.get('count'),
+    }));
+    expect(q).toEqual([
+      {
+        method: 'playback',
+        deviceid: '2213061',
+        begintime: String(B),
+        count: '1000',
+      },
+      {
+        method: 'playback',
+        deviceid: '2213061',
+        begintime: String(B + 999 * 1000),
+        count: '1000',
+      },
+    ]);
+    expect(calls[0].pathname).toBe('/LocationService');
+    expect(calls[0].searchParams.get('endtime')).toBe(String(B + 3_600_000));
+  });
+
+  it('playback: thiếu record (request bị từ chối ngầm) → lỗi api', async () => {
+    mockFetch({ playback: 'jsonp1({"errorcode":0})' });
+    await expect(
+      new VntrackSessionSource().fetchPlayback(
+        'tok',
+        1,
+        new Date(0),
+        new Date(1000),
+      ),
+    ).rejects.toMatchObject({ kind: 'api' });
+  });
+
+  it('playback: có dữ liệu nhưng không đọc được điểm nào → lỗi parse (không im lặng)', async () => {
+    mockFetch({ playback: 'jsonp1({"record":"abc;def"})' });
+    await expect(
+      new VntrackSessionSource().fetchPlayback(
+        'tok',
+        1,
+        new Date(0),
+        new Date(1000),
+      ),
+    ).rejects.toMatchObject({ kind: 'parse' });
+  });
 });

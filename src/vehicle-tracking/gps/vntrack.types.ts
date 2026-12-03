@@ -21,6 +21,16 @@ export interface VntrackDeviceRecord {
   raw: Record<string, unknown>;
 }
 
+/** 1 điểm lịch sử hành trình (LocationService?method=playback) */
+export interface VntrackPlaybackPoint {
+  lat: number;
+  lng: number;
+  gpsTime: Date;
+  /** km/h */
+  speed: number;
+  course: number;
+}
+
 /** 1 tài khoản (nhánh) trong cây VN Track */
 export interface VntrackCustomerNode {
   customerId: number;
@@ -70,6 +80,13 @@ export interface VehiclePositionSource {
     token: string,
     customerId: number,
   ): Promise<VntrackDeviceRecord[]>;
+  /** Lịch sử hành trình 1 thiết bị trong [begin, end] — playback (bù đoạn thiếu) */
+  fetchPlayback(
+    token: string,
+    deviceId: number,
+    begin: Date,
+    end: Date,
+  ): Promise<VntrackPlaybackPoint[]>;
 }
 
 export const VEHICLE_POSITION_SOURCE = Symbol('VEHICLE_POSITION_SOURCE');

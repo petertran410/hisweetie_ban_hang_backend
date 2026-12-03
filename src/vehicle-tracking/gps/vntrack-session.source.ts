@@ -2,10 +2,15 @@ import { Injectable } from '@nestjs/common';
 import { randomUUID } from 'crypto';
 import { parseRetryAfter } from '../../message-intel/providers/backoff';
 import {
+  PLAYBACK_MAX_PAGES,
+  PLAYBACK_PAGE_SIZE,
+} from '../vehicle-tracking.constants';
+import {
   DeviceInfo,
   parseCustomerChildren,
   parseCustomerDetail,
   parseDeviceRecords,
+  parsePlaybackRecord,
   parseVntrackBody,
   requireData,
 } from './vntrack-parse';
@@ -14,6 +19,7 @@ import {
   VntrackCustomerNode,
   VntrackDeviceRecord,
   VntrackError,
+  VntrackPlaybackPoint,
 } from './vntrack.types';
 
 const BASE_URL = 'https://real.gpscenter.xyz';
@@ -141,6 +147,61 @@ export class VntrackSessionSource implements VehiclePositionSource {
     return parseDeviceRecords(body, customerId, info);
   }
 
+  /**
+   * Lịch sử hành trình (LocationService?method=playback, như màn Xem lại / hàm getLostData của app gốc):
+   * mỗi trang ≤ PLAYBACK_PAGE_SIZE điểm, trang sau bắt đầu từ gpstime điểm cuối trang trước (không có
+   * page/offset); trang ít hơn PLAYBACK_PAGE_SIZE là hết. Điểm biên trùng giữa 2 trang được bỏ.
+   */
+  async fetchPlayback(
+    token: string,
+    deviceId: number,
+    begin: Date,
+    end: Date,
+  ): Promise<VntrackPlaybackPoint[]> {
+    const out: VntrackPlaybackPoint[] = [];
+    const seen = new Set<number>();
+    let cursor = begin.getTime();
+    for (let page = 0; page < PLAYBACK_MAX_PAGES; page++) {
+      const body = await this.get(
+        '/LocationService',
+        {
+          method: 'playback',
+          deviceid: deviceId,
+          begintime: cursor,
+          endtime: end.getTime(),
+          maptype: 'google',
+          count: PLAYBACK_PAGE_SIZE,
+          version: 2,
+          lang: 'vi-vn',
+          fromweb: 1,
+          uuid: this.uuidFor(token),
+          timezone: 0,
+          callback: `jsonp${Math.ceil(Math.random() * 1e6)}`,
+        },
+        token,
+        'record',
+      );
+      const { points, count } = parsePlaybackRecord(body.record);
+      // Có dữ liệu mà không đọc được điểm nào → định dạng đổi; báo lỗi (ghi log) thay vì im lặng bù 0 điểm
+      if (count > 0 && !points.length)
+        throw new VntrackError(
+          'parse',
+          'Playback VN Track trả dữ liệu không đọc được (định dạng lạ)',
+        );
+      for (const p of points) {
+        const t = p.gpsTime.getTime();
+        if (t < begin.getTime() || t > end.getTime() || seen.has(t)) continue;
+        seen.add(t);
+        out.push(p);
+      }
+      if (count < PLAYBACK_PAGE_SIZE || !points.length) break;
+      const last = Math.max(...points.map((p) => p.gpsTime.getTime()));
+      if (last <= cursor) break;
+      cursor = last;
+    }
+    return out.sort((a, b) => a.gpsTime.getTime() - b.gpsTime.getTime());
+  }
+
   private location(method: string, customerId: number, token: string) {
     const params: Record<string, string | number> = {
       method,
@@ -167,6 +228,9 @@ export class VntrackSessionSource implements VehiclePositionSource {
     path: string,
     params: Record<string, string | number>,
     token: string,
+    dataKey: 'record' | 'records' = path === '/LocationService'
+      ? 'records'
+      : 'record',
   ): Promise<Record<string, unknown>> {
     const qs = new URLSearchParams();
     for (const [k, v] of Object.entries(params)) qs.set(k, String(v));
@@ -208,9 +272,6 @@ export class VntrackSessionSource implements VehiclePositionSource {
         retryAfter,
       );
     }
-    return requireData(
-      parseVntrackBody(await res.text()),
-      path === '/LocationService' ? 'records' : 'record',
-    );
+    return requireData(parseVntrackBody(await res.text()), dataKey);
   }
 }

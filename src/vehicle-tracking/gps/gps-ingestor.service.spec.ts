@@ -1,7 +1,11 @@
 import { VEHICLE_POSITIONS_EVENT } from '../vehicle-tracking.types';
 import { deleteTicksBefore, GpsIngestorService } from './gps-ingestor.service';
 import { gpsConfig } from './gps-policy';
-import { VntrackDeviceRecord, VntrackError } from './vntrack.types';
+import {
+  VntrackDeviceRecord,
+  VntrackError,
+  VntrackPlaybackPoint,
+} from './vntrack.types';
 
 const NOW = new Date('2026-11-29T05:00:00Z');
 const ROOT = 905991;
@@ -75,6 +79,10 @@ function setup(opts: { leader?: boolean; paused?: boolean } = {}) {
     fetchCustomerTree: jest.fn(),
     fetchDevices: jest.fn(),
     fetchPositions: jest.fn<Promise<VntrackDeviceRecord[]>, [string, number]>(),
+    fetchPlayback: jest.fn<
+      Promise<VntrackPlaybackPoint[]>,
+      [string, number, Date, Date]
+    >(() => Promise.resolve([])),
   };
   const prisma = {
     vehicle: {
@@ -90,7 +98,10 @@ function setup(opts: { leader?: boolean; paused?: boolean } = {}) {
       upsert: jest.fn((a: { where: { imei: string } }) => a),
     },
     vehicleGpsTick: {
-      createMany: jest.fn(() => Promise.resolve({ count: 0 })),
+      createMany: jest.fn((_a: { data: unknown[] }) =>
+        Promise.resolve({ count: 0 }),
+      ),
+      findMany: jest.fn(() => Promise.resolve([] as any[])),
     },
     $transaction: jest.fn((ops: unknown[]) => Promise.resolve(ops)),
     $executeRaw: jest.fn<
@@ -428,5 +439,134 @@ describe('retention', () => {
     } finally {
       process.env = prev;
     }
+  });
+});
+
+describe('GpsIngestorService — bù đoạn GPS thiếu (playback)', () => {
+  const T = NOW.getTime();
+  const pb = (sec: number, lat: number): VntrackPlaybackPoint => ({
+    lat,
+    lng: 106.62,
+    gpsTime: new Date(T - 600_000 + sec * 1000),
+    speed: 20,
+    course: 0,
+  });
+
+  /** A1: điểm trước 10' trước ở ~2,2 km → điểm mới tại 10.77 → đoạn thiếu */
+  function gapSetup() {
+    const t = setup();
+    t.prisma.vehicleGpsState.findMany.mockResolvedValue([
+      {
+        imei: 'A1',
+        vntrackCustomerId: ROOT,
+        gpsTime: new Date(T - 600_000),
+        lat: 10.79,
+        lng: 106.62,
+      },
+    ]);
+    t.source.fetchPositions.mockImplementation((_tok: string, id: number) =>
+      Promise.resolve(id === ROOT ? [rec('A1', ROOT, T)] : []),
+    );
+    return t;
+  }
+
+  it('lúc poll: lấy playback giữa 2 điểm, lưu tick, cho tracker chạy qua điểm bù trước vị trí hiện tại', async () => {
+    const t = gapSetup();
+    const points = [pb(120, 10.785), pb(300, 10.78)];
+    t.source.fetchPlayback.mockResolvedValue(points);
+    expect(await t.svc.runOnce(cfg, NOW)).toBe('ok');
+
+    expect(t.source.fetchPlayback).toHaveBeenCalledWith(
+      'tok',
+      1,
+      new Date(T - 600_000 + 1),
+      new Date(T - 1),
+    );
+    expect(t.prisma.vehicleGpsTick.createMany).toHaveBeenCalledWith({
+      data: points.map((p) => ({
+        imei: 'A1',
+        gpsTime: p.gpsTime,
+        lat: p.lat,
+        lng: p.lng,
+        speed: 20,
+        course: 0,
+        accStatus: null,
+      })),
+      skipDuplicates: true,
+    });
+    const calls = t.tracker.onPositions.mock.calls as unknown as [
+      { lat: number }[],
+      Date,
+    ][];
+    // 2 điểm bù (mỗi điểm thêm 1 lượt vì điểm sau cách ≥ 20s) rồi mới tới vị trí hiện tại
+    expect(calls.map(([ps, now]) => [ps[0].lat, now.getTime()])).toEqual([
+      [10.785, points[0].gpsTime.getTime()],
+      [10.785, points[1].gpsTime.getTime() - 10_000],
+      [10.78, points[1].gpsTime.getTime()],
+      [10.78, T - 10_000],
+      [10.77, T],
+    ]);
+  });
+
+  it('playback lỗi → vẫn poll bình thường, tracker nhận vị trí hiện tại', async () => {
+    const t = gapSetup();
+    t.source.fetchPlayback.mockRejectedValue(
+      new VntrackError('network', 'timeout'),
+    );
+    expect(await t.svc.runOnce(cfg, NOW)).toBe('ok');
+    expect(t.tracker.onPositions).toHaveBeenCalledTimes(1);
+    expect(t.tracker.onPositions).toHaveBeenCalledWith(
+      [expect.objectContaining({ imei: 'A1' })],
+      NOW,
+    );
+  });
+
+  it('xe đứng yên (điểm mới gần điểm cũ) → không gọi playback', async () => {
+    const t = gapSetup();
+    t.prisma.vehicleGpsState.findMany.mockResolvedValue([
+      {
+        imei: 'A1',
+        vntrackCustomerId: ROOT,
+        gpsTime: new Date(T - 3_600_000),
+        lat: 10.7701,
+        lng: 106.62,
+      },
+    ]);
+    await t.svc.runOnce(cfg, NOW);
+    expect(t.source.fetchPlayback).not.toHaveBeenCalled();
+  });
+
+  it('job đêm: quét tick 7 ngày, bù từng đoạn thiếu theo deviceid trong raw', async () => {
+    const t = setup();
+    t.prisma.vehicle.findMany.mockResolvedValue([
+      { id: 11, branchId: 1, gpsImei: 'A1' },
+    ]);
+    t.prisma.vehicleGpsState.findMany.mockResolvedValue([
+      { imei: 'A1', raw: { deviceid: 2213061 } },
+    ]);
+    t.prisma.vehicleGpsTick.findMany.mockResolvedValue([
+      { lat: 10.77, lng: 106.62, gpsTime: new Date(T - 7_200_000) },
+      { lat: 10.81, lng: 106.62, gpsTime: new Date(T - 3_600_000) },
+    ]);
+    t.source.fetchPlayback.mockResolvedValue([pb(0, 10.79)]);
+    expect(await t.svc.backfillHistory(NOW)).toEqual({
+      gaps: 1,
+      points: 1,
+      failed: 0,
+    });
+    expect(t.source.fetchPlayback).toHaveBeenCalledWith(
+      'tok',
+      2213061,
+      new Date(T - 7_200_000 + 1),
+      new Date(T - 3_600_000 - 1),
+    );
+    // không chạy lại tracker cho dữ liệu cũ
+    expect(t.tracker.onPositions).not.toHaveBeenCalled();
+  });
+
+  it('job đêm: không giữ lease → bỏ qua', async () => {
+    const t = setup({ leader: false });
+    expect(await t.svc.backfillHistory(NOW)).toBe('not_leader');
+    expect(t.source.fetchPlayback).not.toHaveBeenCalled();
   });
 });

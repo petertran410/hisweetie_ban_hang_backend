@@ -21,6 +21,21 @@ export const GPS_STOPPED_SPEED_KMH = 5;
 export const GPS_TRAIL_POINTS = 50;
 export const GPS_RETENTION_DAYS_DEFAULT = 180;
 
+// ── Bù đoạn GPS thiếu (LocationService?method=playback) ────────────
+/** Số điểm tối đa mỗi request playback (như app VN Track); trang sau bắt đầu từ gpstime điểm cuối */
+export const PLAYBACK_PAGE_SIZE = 1000;
+/** Chặn vòng lặp phân trang (20 × 1.000 điểm) */
+export const PLAYBACK_MAX_PAGES = 20;
+/** Đoạn thiếu cần bù: 2 điểm liên tiếp cách nhau ≥ 3' và xe dời ≥ 300 m (đứng yên thì thiết bị không gửi điểm) */
+export const GPS_BACKFILL_MIN_GAP_MS = 3 * 60_000;
+export const GPS_BACKFILL_MIN_MOVE_M = 300;
+/** Bù ngay lúc poll: đoạn ≤ 6h, tối đa 5 thiết bị / lượt (không làm chậm vòng poll); dài hơn để job đêm */
+export const GPS_BACKFILL_LIVE_MAX_GAP_MS = 6 * 60 * 60_000;
+export const GPS_BACKFILL_LIVE_MAX_DEVICES = 5;
+/** Job đêm: quét lại N ngày gần nhất, tối đa M đoạn / lần chạy */
+export const GPS_BACKFILL_LOOKBACK_DAYS = 7;
+export const GPS_BACKFILL_NIGHTLY_MAX_GAPS = 300;
+
 // ── Lập kế hoạch (planning/) ────────────────────────────────────────
 /** Hai phương án chênh thời gian ≤ mức này → chọn quãng đường ngắn hơn */
 export const ROUTE_TIE_SECONDS = 2 * 60;

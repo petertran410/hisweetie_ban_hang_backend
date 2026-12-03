@@ -5,6 +5,7 @@ import {
   parseCustomerChildren,
   parseCustomerDetail,
   parseDeviceRecords,
+  parsePlaybackRecord,
   parseVntrackBody,
   requireData,
 } from './vntrack-parse';
@@ -179,5 +180,47 @@ describe('cây tài khoản', () => {
         hasChild: false,
       },
     ]);
+  });
+});
+
+describe('parsePlaybackRecord', () => {
+  const T = Date.parse('2026-12-03T06:27:49Z');
+
+  it('"lng,lat,gpstime(ms),speed,course;…" → điểm; bỏ mục hỏng nhưng vẫn đếm', () => {
+    const r = parsePlaybackRecord(
+      `106.62266,10.77125,${T},32,90;106.63,10.78,${T + 10_000},0,0;bad;106.6,,${T},1,1;`,
+    );
+    expect(r.count).toBe(4);
+    expect(r.points).toEqual([
+      {
+        lng: 106.62266,
+        lat: 10.77125,
+        gpsTime: new Date(T),
+        speed: 32,
+        course: 90,
+      },
+      {
+        lng: 106.63,
+        lat: 10.78,
+        gpsTime: new Date(T + 10_000),
+        speed: 0,
+        course: 0,
+      },
+    ]);
+  });
+
+  it('gpstime dạng giây / chuỗi UTC; lat-lng ngược thì đảo lại; toạ độ 0,0 bỏ', () => {
+    const r = parsePlaybackRecord(
+      `106.6,10.7,${T / 1000},5,5;10.7,106.6,2026-12-03 06:27:49,5,5;0,0,${T},0,0`,
+    );
+    expect(r.points.map((p) => [p.lat, p.lng, p.gpsTime.getTime()])).toEqual([
+      [10.7, 106.6, T],
+      [10.7, 106.6, T],
+    ]);
+  });
+
+  it('rỗng / không phải chuỗi → không có điểm', () => {
+    expect(parsePlaybackRecord('')).toEqual({ points: [], count: 0 });
+    expect(parsePlaybackRecord(undefined)).toEqual({ points: [], count: 0 });
   });
 });
