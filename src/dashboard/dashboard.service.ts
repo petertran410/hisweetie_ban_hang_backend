@@ -3,6 +3,7 @@ import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { utcTs } from '../common/sql-time';
 import {
+  bucketStarts,
   localBucketLabel,
   ratePct,
   toHeatCells,
@@ -13,6 +14,7 @@ export type RangeKey =
   | 'today'
   | 'yesterday'
   | 'week'
+  | 'd30'
   | 'month'
   | 'lastMonth'
   | 'custom';
@@ -72,6 +74,7 @@ export class DashboardService {
    * Tính khoảng thời gian hiện tại + kỳ trước để so sánh delta.
    * today  → từ 00:00 hôm nay; kỳ trước = hôm qua.
    * week   → 7 ngày gần nhất; kỳ trước = 7 ngày liền trước.
+   * d30    → 30 ngày gần nhất (kể cả hôm nay); kỳ trước = 30 ngày liền trước.
    * month  → từ đầu tháng; kỳ trước = tháng trước (cùng số ngày trôi qua).
    */
   private getRangeWindow(range: RangeKey, custom?: CustomRange): RangeWindow {
@@ -109,12 +112,13 @@ export class DashboardService {
       prevStart.setDate(prevStart.getDate() - 1);
       return { start, end, prevStart, prevEnd: start };
     }
-    if (range === 'week') {
+    if (range === 'week' || range === 'd30') {
+      const days = range === 'week' ? 7 : 30;
       const start = new Date(now);
-      start.setDate(start.getDate() - 6);
+      start.setDate(start.getDate() - (days - 1));
       start.setHours(0, 0, 0, 0);
       const prevStart = new Date(start);
-      prevStart.setDate(prevStart.getDate() - 7);
+      prevStart.setDate(prevStart.getDate() - days);
       return { start, end: now, prevStart, prevEnd: start };
     }
     // month — so cùng kỳ MTD: cùng thời lượng đã trôi qua của tháng trước
@@ -142,12 +146,8 @@ export class DashboardService {
         return this.getRangeWindow('week');
       case 'thisMonth':
         return this.getRangeWindow('month');
-      case 'd30': {
-        const start = new Date(now);
-        start.setDate(start.getDate() - 29);
-        start.setHours(0, 0, 0, 0);
-        return { start, end: now };
-      }
+      case 'd30':
+        return this.getRangeWindow('d30');
       case 'thisWeek': {
         // Tuần bắt đầu từ thứ Hai.
         const start = new Date(now);
@@ -191,13 +191,15 @@ export class DashboardService {
    * Loại trừ hóa đơn Đã hủy + Trả hàng. Lọc branch nếu truyền.
    */
   private invoiceWhere(
-    window: { gte: Date; lt?: Date },
+    window: { gte: Date; lt?: Date; lte?: Date },
     branchId?: number,
   ): Prisma.InvoiceWhereInput {
     const where: Prisma.InvoiceWhereInput = {
-      purchaseDate: window.lt
-        ? { gte: window.gte, lt: window.lt }
-        : { gte: window.gte },
+      purchaseDate: window.lte
+        ? { gte: window.gte, lte: window.lte }
+        : window.lt
+          ? { gte: window.gte, lt: window.lt }
+          : { gte: window.gte },
       status: { notIn: REVENUE_EXCLUDE },
     };
     if (branchId) where.branchId = branchId;
@@ -212,7 +214,8 @@ export class DashboardService {
   /**
    * Giá vốn (COGS) ước tính cho các hóa đơn trong khoảng: SUM(quantity × inventory.cost),
    * khớp theo productId + branchId (LEFT JOIN — dòng thiếu giá vốn tính = 0 để không
-   * lệch số dòng so với doanh thu), chỉ chi nhánh đang hoạt động.
+   * lệch số dòng so với doanh thu). Cùng tập hóa đơn với doanh thu (mọi chi nhánh), như
+   * biểu đồ doanh thu / lợi nhuận.
    * InvoiceDetail không lưu giá vốn theo dòng nên đây là số tạm tính theo giá vốn hiện tại.
    */
   private async estimateCogs(
@@ -224,7 +227,6 @@ export class DashboardService {
       SELECT COALESCE(SUM(id.quantity * COALESCE(inv.cost, 0)), 0)::float8 AS cogs
       FROM invoice_details id
       INNER JOIN invoices i ON id."invoiceId" = i.id
-      INNER JOIN branches b ON b.id = i."branchId" AND b."isActive" = true
       LEFT JOIN inventories inv ON inv."productId" = id."productId" AND inv."branchId" = i."branchId"
       WHERE i."purchaseDate" >= ${utcTs(start)}
         AND i."purchaseDate" <= ${utcTs(end)}
@@ -263,7 +265,7 @@ export class DashboardService {
         prevCogs,
       ] = await Promise.all([
         this.prisma.invoice.aggregate({
-          where: this.invoiceWhere({ gte: w.start, lt: w.end }, branchId),
+          where: this.invoiceWhere({ gte: w.start, lte: w.end }, branchId),
           _sum: { grandTotal: true },
         }),
         this.prisma.invoice.aggregate({
@@ -274,7 +276,7 @@ export class DashboardService {
           _sum: { grandTotal: true },
         }),
         this.prisma.invoice.count({
-          where: this.invoiceWhere({ gte: w.start, lt: w.end }, branchId),
+          where: this.invoiceWhere({ gte: w.start, lte: w.end }, branchId),
         }),
         this.prisma.invoice.count({
           where: this.invoiceWhere(
@@ -629,29 +631,38 @@ export class DashboardService {
         ? Prisma.sql`AND ${dimCol} = ${categoryValue}`
         : Prisma.empty;
 
+    // Doanh thu dòng = tiền hóa đơn (grandTotal, như thẻ Doanh thu) chia theo tỷ lệ tiền dòng →
+    // cộng mọi dòng = doanh thu; lợi nhuận = doanh thu dòng − giá vốn (như thẻ Lợi nhuận).
+    const rev = Prisma.sql`(CASE WHEN it.lines_total <> 0 THEN d."totalPrice" * it."grandTotal" / it.lines_total ELSE 0 END)`;
     const orderCol =
       metric === 'qty'
         ? Prisma.sql`SUM(d.quantity)`
         : metric === 'profit'
-          ? Prisma.sql`SUM(d."totalPrice" - d.quantity * COALESCE(inv.cost, 0))`
-          : Prisma.sql`SUM(d."totalPrice")`;
+          ? Prisma.sql`SUM(${rev} - d.quantity * COALESCE(inv.cost, 0))`
+          : Prisma.sql`SUM(${rev})`;
 
     const products = await this.prisma.$queryRaw<any[]>`
+      WITH it AS (
+        SELECT i.id, i."branchId", i."grandTotal", SUM(dd."totalPrice") AS lines_total
+        FROM invoices i JOIN invoice_details dd ON dd."invoiceId" = i.id
+        WHERE i."purchaseDate" >= ${utcTs(w.start)}
+          AND i."purchaseDate" <= ${utcTs(w.end)}
+          AND i.status NOT IN (2, 8)
+          ${branchFilter}
+        GROUP BY i.id
+      )
       SELECT
         d."productId",
         d."productCode",
         d."productName",
         SUM(d.quantity)::float8     AS "totalQuantity",
-        SUM(d."totalPrice")::float8 AS "totalRevenue",
-        SUM(d."totalPrice" - d.quantity * COALESCE(inv.cost, 0))::float8 AS "totalProfit"
+        SUM(${rev})::float8 AS "totalRevenue",
+        SUM(${rev} - d.quantity * COALESCE(inv.cost, 0))::float8 AS "totalProfit"
       FROM invoice_details d
-      INNER JOIN invoices i ON d."invoiceId" = i.id
+      INNER JOIN it ON it.id = d."invoiceId"
       INNER JOIN products p ON p.id = d."productId"
-      LEFT JOIN inventories inv ON inv."productId" = d."productId" AND inv."branchId" = i."branchId"
-      WHERE i."purchaseDate" >= ${utcTs(w.start)}
-        AND i."purchaseDate" <= ${utcTs(w.end)}
-        AND i.status NOT IN (2, 8)
-        ${branchFilter}
+      LEFT JOIN inventories inv ON inv."productId" = d."productId" AND inv."branchId" = it."branchId"
+      WHERE true
         ${catFilter}
       GROUP BY d."productId", d."productCode", d."productName"
       ORDER BY ${orderCol} DESC
@@ -729,11 +740,22 @@ export class DashboardService {
       ).padStart(2, '0')}`;
     };
 
-    return rows.map((r) => {
+    // Đủ mốc của cả kỳ (mốc không có hóa đơn = 0) → trục thời gian không bị nhảy.
+    const byLabel = new Map<string, { revenue: number; profit: number }>();
+    for (const r of rows) {
       const revenue = Number(r.revenue || 0);
-      const profit = revenue - Number(r.cogs || 0);
-      return { label: fmt(r.bucket), revenue, profit };
-    });
+      byLabel.set(fmt(r.bucket), {
+        revenue,
+        profit: revenue - Number(r.cogs || 0),
+      });
+    }
+    const labels = bucketStarts(w.start, w.end, trunc).map(fmt);
+    for (const l of byLabel.keys()) if (!labels.includes(l)) labels.push(l);
+    return labels.map((label) => ({
+      label,
+      revenue: byLabel.get(label)?.revenue ?? 0,
+      profit: byLabel.get(label)?.profit ?? 0,
+    }));
   }
 
   // ───────────────────── Category breakdown (nhóm hàng) ─────────────────────
@@ -755,17 +777,24 @@ export class DashboardService {
           ? Prisma.sql`p."child_name"`
           : Prisma.sql`p."parent_name"`;
 
+    // Doanh thu nhóm = tiền hóa đơn (grandTotal) chia về dòng theo tỷ lệ tiền dòng → tổng các
+    // nhóm = thẻ Doanh thu; dòng không có sản phẩm vào nhóm "Khác".
     const rows = await this.prisma.$queryRaw<any[]>`
+      WITH it AS (
+        SELECT i.id, i."grandTotal", SUM(dd."totalPrice") AS lines_total
+        FROM invoices i JOIN invoice_details dd ON dd."invoiceId" = i.id
+        WHERE i."purchaseDate" >= ${utcTs(w.start)}
+          AND i."purchaseDate" <= ${utcTs(w.end)}
+          AND i.status NOT IN (2, 8)
+          ${branchFilter}
+        GROUP BY i.id
+      )
       SELECT
         COALESCE(NULLIF(${dimCol}, ''), 'Khác') AS name,
-        SUM(d."totalPrice")::float8 AS revenue
+        SUM(CASE WHEN it.lines_total <> 0 THEN d."totalPrice" * it."grandTotal" / it.lines_total ELSE 0 END)::float8 AS revenue
       FROM invoice_details d
-      INNER JOIN invoices i ON d."invoiceId" = i.id
-      INNER JOIN products p ON p.id = d."productId"
-      WHERE i."purchaseDate" >= ${utcTs(w.start)}
-        AND i."purchaseDate" <= ${utcTs(w.end)}
-        AND i.status NOT IN (2, 8)
-        ${branchFilter}
+      INNER JOIN it ON it.id = d."invoiceId"
+      LEFT JOIN products p ON p.id = d."productId"
       GROUP BY COALESCE(NULLIF(${dimCol}, ''), 'Khác')
       ORDER BY revenue DESC
     `;
@@ -847,7 +876,8 @@ export class DashboardService {
       ).padStart(2, '0')}`;
     };
 
-    const labelSet: string[] = [];
+    // Đủ mốc của cả kỳ (mốc không có hóa đơn = 0) như biểu đồ doanh thu / lợi nhuận.
+    const labelSet: string[] = bucketStarts(w.start, w.end, trunc).map(fmt);
     const branchMap = new Map<
       number,
       { id: number; name: string; map: Map<string, number> }
@@ -1458,7 +1488,7 @@ export class DashboardService {
           ${roBranch}
       `,
       this.prisma.invoice.aggregate({
-        where: this.invoiceWhere({ gte: w.start, lt: w.end }, branchId),
+        where: this.invoiceWhere({ gte: w.start, lte: w.end }, branchId),
         _sum: { grandTotal: true },
       }),
       this.prisma.$queryRaw<

@@ -201,6 +201,10 @@ export interface AccountRow {
   debt: number;
   /** Công nợ chung: cộng mọi tài khoản cùng mã gốc. */
   familyDebt: number;
+  /** Doanh thu thuần chung: cộng mọi tài khoản cùng mã gốc. */
+  familyNetRevenue: number;
+  /** Tổng tiền hàng chung: cộng mọi tài khoản cùng mã gốc. */
+  familyAmount: number;
 }
 
 @Injectable()
@@ -1818,17 +1822,28 @@ export class AnalyticsKinhDoanhService {
           : null,
         debt: Math.round(Number(r.debt)),
         familyDebt: 0,
+        familyNetRevenue: 0,
+        familyAmount: 0,
       };
     });
     // Mã gốc xếp theo doanh số của cả nhóm tài khoản (cao → thấp); trong nhóm: chính rồi phụ.
-    const fam = new Map<string, { amount: number; debt: number }>();
+    const fam = new Map<
+      string,
+      { amount: number; debt: number; net: number }
+    >();
     for (const r of list) {
-      const f = fam.get(r.base) ?? { amount: 0, debt: 0 };
+      const f = fam.get(r.base) ?? { amount: 0, debt: 0, net: 0 };
       f.amount += r.amount;
       f.debt += r.debt;
+      f.net += r.netRevenue;
       fam.set(r.base, f);
     }
-    for (const r of list) r.familyDebt = fam.get(r.base)!.debt;
+    for (const r of list) {
+      const f = fam.get(r.base)!;
+      r.familyDebt = f.debt;
+      r.familyNetRevenue = f.net;
+      r.familyAmount = f.amount;
+    }
     const rank = new Map(
       [...fam.entries()]
         .sort((a, b) => b[1].amount - a[1].amount || a[0].localeCompare(b[0]))

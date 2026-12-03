@@ -33,6 +33,7 @@ import {
   DlclMetric,
   PRODUCT_PHASES,
 } from './analytics-khach-hang-dlcl.dto';
+import { KD_NO_REP } from './analytics-kinh-doanh.dto';
 
 // ═══════════════════════════════════════════════════════════════════════════
 // Báo cáo Phân tích › Khách Hàng — các trang ĐLCL Lermao / Mứt Lermao / Boduo /
@@ -234,7 +235,7 @@ export class AnalyticsKhachHangDlclService {
   // Danh sách cho bộ lọc
   // ─────────────────────────────────────────────────────────────────────────
   async getOptions() {
-    const [shared, parents, productNames, productTypes, brands] =
+    const [shared, parents, productNames, productTypes, brands, reps] =
       await Promise.all([
         this.base.getFilterOptions(),
         // Khách cha theo quy tắc gộp của khách đã có hoá đơn.
@@ -248,6 +249,9 @@ export class AnalyticsKhachHangDlclService {
           SELECT DISTINCT name FROM products WHERE name IS NOT NULL AND "isActive" ORDER BY 1`,
         this.productTypes(),
         this.brands(),
+        this.prisma.$queryRaw<{ name: string }[]>`
+          SELECT DISTINCT name FROM analytics_strategic_distributors
+          WHERE program_code = ${REP_PROGRAM} AND is_active AND NOT match_all ORDER BY 1`,
       ]);
     return {
       years: shared.years,
@@ -260,6 +264,8 @@ export class AnalyticsKhachHangDlclService {
       brands,
       productPhases: [...PRODUCT_PHASES],
       productNames: productNames.map((r) => r.name),
+      /** Người đại diện (đại lý ĐLCL Lermao) — bộ lọc Người đại diện của các trang ĐLCL. */
+      representatives: reps.map((r) => r.name),
     };
   }
 
@@ -951,6 +957,18 @@ export class AnalyticsKhachHangDlclService {
     dateCond: Prisma.Sql,
     o: CteOpts,
   ): Promise<Prisma.Sql> {
+    // Bộ lọc Người đại diện: cần bảng dl_rep (khách → người đại diện) dù trang không hiện cột này.
+    const repSel = (q.representatives ?? []).filter(Boolean);
+    const repsOn = !!o.reps || repSel.length > 0;
+    const repNames = repSel.filter((r) => r !== KD_NO_REP);
+    const repAnd = (rep: Prisma.Sql) => {
+      if (!repSel.length) return Prisma.empty;
+      const parts: Prisma.Sql[] = [];
+      if (repNames.length)
+        parts.push(Prisma.sql`${rep} IN (${Prisma.join(repNames)})`);
+      if (repSel.includes(KD_NO_REP)) parts.push(Prisma.sql`${rep} IS NULL`);
+      return Prisma.sql`AND (${Prisma.join(parts, ' OR ')})`;
+    };
     const baseQ = {
       year: q.year,
       months: q.months,
@@ -1047,7 +1065,7 @@ export class AnalyticsKhachHangDlclService {
 
     // Người đại diện: mã khách CHỨA mẫu (như cột đại lý của trang ĐLCL Lermao). Khớp nhiều người
     // → mẫu dài nhất (cụ thể nhất), rồi theo thứ tự: mỗi khách chỉ thuộc 1 người để không cộng trùng.
-    const repCte = o.reps
+    const repCte = repsOn
       ? Prisma.sql`,
       dl_rep AS (
         SELECT DISTINCT ON (c.code) c.code, d.name AS rep
@@ -1080,16 +1098,16 @@ export class AnalyticsKhachHangDlclService {
                ROUND(x.amount)::float8 AS amount
         FROM (
           SELECT t.*, cu.id AS cust_id, cu.parent_name, cu.customer_type, cu.is_vip, cu.region,
-                 cn.name AS customer_name, ${o.reps ? Prisma.sql`r.rep` : Prisma.sql`NULL::text`} AS rep
+                 cn.name AS customer_name, ${repsOn ? Prisma.sql`r.rep` : Prisma.sql`NULL::text`} AS rep
           FROM dl_rt_raw t
           JOIN cust cu ON cu.code = t.customer_code
           LEFT JOIN dl_cname cn ON cn.code = t.customer_code
-          ${o.reps ? Prisma.sql`LEFT JOIN dl_rep r ON r.code = t.customer_code` : Prisma.empty}
+          ${repsOn ? Prisma.sql`LEFT JOIN dl_rep r ON r.code = t.customer_code` : Prisma.empty}
         ) x
         LEFT JOIN prod pr ON pr.code = x.product_code
         LEFT JOIN dl_pname pn ON pn.code = x.product_code
         ${q.productPhase ? Prisma.sql`LEFT JOIN dl_phase ph ON ph.code = x.product_code` : Prisma.empty}
-        WHERE true ${retCustAnd} ${invAnd} ${lineAnd}
+        WHERE true ${retCustAnd} ${invAnd} ${lineAnd} ${repAnd(Prisma.raw('x.rep'))}
       )`
       : Prisma.empty;
 
@@ -1115,10 +1133,10 @@ export class AnalyticsKhachHangDlclService {
         ORDER BY c.code, c.id
       )${repCte},
       inv AS (
-        SELECT x.*, cn.name AS customer_name, ${o.reps ? Prisma.sql`r.rep` : Prisma.sql`NULL::text`} AS rep
+        SELECT x.*, cn.name AS customer_name, ${repsOn ? Prisma.sql`r.rep` : Prisma.sql`NULL::text`} AS rep
         FROM invx x LEFT JOIN dl_cname cn ON cn.code = x.customer_code
-        ${o.reps ? Prisma.sql`LEFT JOIN dl_rep r ON r.code = x.customer_code` : Prisma.empty}
-        WHERE true ${invAnd}
+        ${repsOn ? Prisma.sql`LEFT JOIN dl_rep r ON r.code = x.customer_code` : Prisma.empty}
+        WHERE true ${invAnd} ${repAnd(Prisma.raw('r.rep'))}
       ),
       dl_pname AS (
         -- products.code là UNIQUE → không cần DISTINCT ON; để Postgres tra theo index.
