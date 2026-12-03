@@ -8,6 +8,7 @@ import {
   GPS_STOPPED_SPEED_KMH,
   OFF_ROUTE_M,
   OFF_ROUTE_MIN_TICKS,
+  OUT_OF_ORDER_MIN_STAY_MS,
   STALE_PLAN_HOURS,
 } from '../vehicle-tracking.constants';
 import { distanceToPolylineM, haversineM } from '../geo';
@@ -23,7 +24,8 @@ import type {
 /**
  * Theo dõi chuyến theo GPS (plan v3.1 §5) — hàm thuần, không I/O.
  * Service đọc chuyến từ DB → trackTick() mỗi lần poll → ghi thay đổi + event + gọi planner theo `effects`.
- * Chỉ xét điểm kế tiếp chưa xong; điểm `skipped`, có `flag` hoặc thiếu toạ độ bị bỏ qua.
+ * Xét điểm kế tiếp chưa xong; điểm `skipped`, có `flag` hoặc thiếu toạ độ bị bỏ qua. Xe đứng lâu ở một điểm
+ * khác (đến sai thứ tự) → ghi nhận đã tới điểm đó + effect `reoptimize` (planner tối ưu lại các điểm còn lại).
  */
 
 const MIN = 60_000;
@@ -77,6 +79,10 @@ export interface TrackMemory {
   insideSince: Date | null;
   /** Số tick liên tiếp cách polyline > OFF_ROUTE_M */
   offRouteTicks: number;
+  /** Điểm khác điểm kế tiếp mà xe đang đứng trong geofence (đến sai thứ tự); đổi điểm → đếm lại */
+  jumpStopId: number | null;
+  jumpTicks: number;
+  jumpSince: Date | null;
 }
 
 export interface TrackEvent {
@@ -89,7 +95,14 @@ export interface TrackEvent {
 
 export type TrackEffect =
   | { kind: 'shiftEta'; actualDepartAt: Date }
-  | { kind: 'recomputeEta'; from: LatLng; at: Date };
+  | { kind: 'recomputeEta'; from: LatLng; at: Date }
+  /** Xe đến `stopId` trong khi điểm dự kiến kế tiếp là `expectedStopId` → tối ưu lại các điểm chưa thực hiện */
+  | {
+      kind: 'reoptimize';
+      stopId: number;
+      expectedStopId: number | null;
+      at: Date;
+    };
 
 export type StopPatch = Partial<
   Pick<
@@ -115,6 +128,9 @@ export const emptyMemory = (): TrackMemory => ({
   insideTicks: 0,
   insideSince: null,
   offRouteTicks: 0,
+  jumpStopId: null,
+  jumpTicks: 0,
+  jumpSince: null,
 });
 
 export const dedupeKey = (
@@ -126,15 +142,30 @@ export const dedupeKey = (
 const hasCoords = (s: TrackStop): s is TrackStop & LatLng =>
   s.lat != null && s.lng != null;
 
-/** Điểm kế tiếp chưa xong (pending/arrived), bỏ depot_out, skipped, flag, thiếu toạ độ */
+const onRoute = (s: TrackStop) =>
+  s.kind !== 'depot_out' && !s.flag && hasCoords(s);
+
+/**
+ * Điểm xe đang xử lý: điểm đã tới mà chưa rời (xe đang ở đó, kể cả tới sai thứ tự), không có thì điểm chưa tới
+ * đầu tiên theo seq. Bỏ depot_out, skipped, flag, thiếu toạ độ.
+ */
 export function nextTarget(trip: TrackTrip): TrackStop | null {
+  const route = trip.stops.filter(onRoute);
+  return (
+    route.find((s) => s.status === 'arrived') ??
+    route.find((s) => s.status === 'pending') ??
+    null
+  );
+}
+
+/** Điểm khách / chành dự kiến kế tiếp theo lộ trình hiện hành: điểm chưa tới đầu tiên theo seq */
+export function expectedStop(trip: TrackTrip): TrackStop | null {
   return (
     trip.stops.find(
       (s) =>
-        s.kind !== 'depot_out' &&
-        !s.flag &&
-        hasCoords(s) &&
-        (s.status === 'pending' || s.status === 'arrived'),
+        onRoute(s) &&
+        (s.kind === 'customer' || s.kind === 'carrier') &&
+        s.status === 'pending',
     ) ?? null
   );
 }
@@ -162,6 +193,28 @@ export function stopAfter(
 export function isFresh(pos: TrackPosition, now: Date): boolean {
   const last = pos.heartTime ?? pos.gpsTime;
   return now.getTime() - last.getTime() <= GPS_OFFLINE_AFTER_MS;
+}
+
+/** Điểm khách / chành chưa tới (khác `target`) gần nhất mà xe đang ở trong geofence */
+function nearestOtherPending(
+  trip: TrackTrip,
+  target: TrackStop,
+  pos: LatLng,
+): { stop: TrackStop; distanceM: number } | null {
+  let best: { stop: TrackStop; distanceM: number } | null = null;
+  for (const s of trip.stops) {
+    if (
+      s === target ||
+      s.status !== 'pending' ||
+      (s.kind !== 'customer' && s.kind !== 'carrier') ||
+      !onRoute(s)
+    )
+      continue;
+    const d = haversineM(pos, s as LatLng);
+    if (d <= s.radiusM && (!best || d < best.distanceM))
+      best = { stop: s, distanceM: d };
+  }
+  return best;
 }
 
 const minutesBetween = (a: Date, b: Date) =>
@@ -252,6 +305,8 @@ export function trackTick(
   }
   let targetStatus = target.status;
   let insideTarget = false;
+  /** Đang trong geofence của điểm khác chưa tới (có thể đang giao sai thứ tự) */
+  let atOtherStop = false;
 
   if (pos && fresh) {
     const d = haversineM(pos, target as LatLng);
@@ -316,8 +371,57 @@ export function trackTick(
       }
     }
 
-    // Lệch tuyến: chỉ khi đang trên đường tới điểm (chưa tới, ngoài geofence)
-    if (targetStatus === 'pending' && !insideTarget && trip.route.length >= 2) {
+    // Đến sai thứ tự: đang trên đường tới điểm kế tiếp nhưng đứng yên trong geofence của điểm khác chưa tới
+    if (targetStatus === 'pending' && !insideTarget) {
+      const other = nearestOtherPending(trip, target, pos);
+      atOtherStop = !!other;
+      if (other && pos.speed < GPS_STOPPED_SPEED_KMH) {
+        if (mem.jumpStopId !== other.stop.id) {
+          mem.jumpStopId = other.stop.id;
+          mem.jumpTicks = 0;
+          mem.jumpSince = null;
+        }
+        mem.jumpTicks += 1;
+        mem.jumpSince ??= at;
+        if (
+          mem.jumpTicks >= ARRIVE_MIN_TICKS &&
+          at.getTime() - mem.jumpSince.getTime() >= OUT_OF_ORDER_MIN_STAY_MS
+        ) {
+          const arriveAt = mem.jumpSince;
+          patchStop(other.stop, {
+            status: 'arrived',
+            actualArriveAt: arriveAt,
+          });
+          emit('ARRIVED', other.stop.id, arriveAt, {
+            distanceM: Math.round(other.distanceM),
+            plannedArriveAt: other.stop.plannedArriveAt,
+            outOfOrder: true,
+            expectedStopId: target.id,
+          });
+          result.effects.push({
+            kind: 'reoptimize',
+            stopId: other.stop.id,
+            expectedStopId: target.id,
+            at: arriveAt,
+          });
+          // Điểm vừa tới thành điểm đang xử lý (nextTarget ưu tiên điểm arrived) → bỏ đếm của điểm cũ
+          Object.assign(mem, emptyMemory(), { targetStopId: other.stop.id });
+          return result;
+        }
+      } else if (!other) {
+        mem.jumpStopId = null;
+        mem.jumpTicks = 0;
+        mem.jumpSince = null;
+      }
+    }
+
+    // Lệch tuyến: chỉ khi đang trên đường tới điểm (chưa tới, ngoài geofence; đang ở điểm khác không tính)
+    if (
+      targetStatus === 'pending' &&
+      !insideTarget &&
+      !atOtherStop &&
+      trip.route.length >= 2
+    ) {
       const off = distanceToPolylineM(pos, trip.route);
       mem.offRouteTicks = off > OFF_ROUTE_M ? mem.offRouteTicks + 1 : 0;
       if (
@@ -365,7 +469,7 @@ export function trackTick(
   // Tắt máy dọc đường (không tính lúc đang ở điểm) ≠ mất tín hiệu khi máy nổ
   if (pos) {
     if (pos.accStatus === 0) {
-      if (targetStatus === 'pending' && !insideTarget) {
+      if (targetStatus === 'pending' && !insideTarget && !atOtherStop) {
         emit('ACC_OFF', target.id, at, { lat: pos.lat, lng: pos.lng });
       }
     } else if (!fresh) {
@@ -402,6 +506,7 @@ export function applyDelivered(
   const emitted = new Set(trip.emittedKeys);
   const inv = new Set(invoiceIds);
   const con = new Set(consignmentIds);
+  const expected = expectedStop(trip);
 
   for (const stop of trip.stops) {
     if (stop.kind !== 'customer' && stop.kind !== 'carrier') continue;
@@ -417,6 +522,20 @@ export function applyDelivered(
     if (full && stop.status === 'pending') {
       patch.status = 'arrived';
       if (!stop.actualArriveAt) patch.actualArriveAt = at;
+      // Xác nhận giao ở điểm khác điểm dự kiến kế tiếp khi xe đang chạy → tối ưu lại phần còn lại
+      if (
+        trip.status === 'running' &&
+        expected &&
+        expected.id !== stop.id &&
+        !stop.flag &&
+        hasCoords(stop)
+      )
+        result.effects.push({
+          kind: 'reoptimize',
+          stopId: stop.id,
+          expectedStopId: expected.id,
+          at: patch.actualArriveAt ?? stop.actualArriveAt ?? at,
+        });
     }
     if (Object.keys(patch).length) {
       result.stops.push({ id: stop.id, prevStatus: stop.status, patch });

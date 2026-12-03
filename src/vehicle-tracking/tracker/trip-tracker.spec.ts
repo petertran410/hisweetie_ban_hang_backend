@@ -422,3 +422,108 @@ describe('applyDelivered', () => {
     ).toEqual([]);
   });
 });
+
+describe('trip-tracker — đến sai thứ tự (tối ưu lại lộ trình)', () => {
+  const C2_IN = { lat: C2.lat + 0.0005, lng: C2.lng }; // ~55 m từ C2, trong geofence 200 m
+
+  it("đứng ≥ 3' ở điểm khác điểm dự kiến → ARRIVED điểm đó + reoptimize; điểm dự kiến vẫn chờ", () => {
+    const early = replay(runningTrip(), [
+      tick(10, C2_IN.lat, C2_IN.lng, 0),
+      tick(11, C2_IN.lat, C2_IN.lng, 0),
+      tick(12, C2_IN.lat, C2_IN.lng, 0), // mới 2'
+    ]);
+    expect(early.events).toEqual([]);
+    expect(early.effects).toEqual([]);
+
+    const r = replay(runningTrip(), [
+      tick(10, C2_IN.lat, C2_IN.lng, 0),
+      tick(11, C2_IN.lat, C2_IN.lng, 0),
+      tick(13, C2_IN.lat, C2_IN.lng, 0), // 3'
+    ]);
+    expect(r.events).toHaveLength(1);
+    expect(r.events[0]).toMatchObject({
+      type: 'ARRIVED',
+      stopId: 4,
+      at: at(10),
+      detail: expect.objectContaining({ outOfOrder: true, expectedStopId: 2 }),
+    });
+    expect(r.effects).toEqual([
+      { kind: 'reoptimize', stopId: 4, expectedStopId: 2, at: at(10) },
+    ]);
+    const s4 = r.trip.stops.find((s) => s.id === 4)!;
+    const s2 = r.trip.stops.find((s) => s.id === 2)!;
+    expect(s4).toMatchObject({ status: 'arrived', actualArriveAt: at(10) });
+    // Không tự hoàn thành / bỏ qua điểm nào
+    expect(s4.deliveredAt).toBeNull();
+    expect(s2.status).toBe('pending');
+    expect(r.trip.stops.find((s) => s.id === 3)!.status).toBe('skipped');
+  });
+
+  it('sau khi tới sai thứ tự: điểm đó thành điểm đang xử lý → rời điểm bắt được', () => {
+    const r = replay(runningTrip(), [
+      tick(10, C2_IN.lat, C2_IN.lng, 0),
+      tick(11, C2_IN.lat, C2_IN.lng, 0),
+      tick(13, C2_IN.lat, C2_IN.lng, 0),
+      tick(30, C2.lat, C2.lng - 0.01), // ~1,1 km khỏi C2
+    ]);
+    expect(r.events.map((e) => [e.type, e.stopId])).toEqual([
+      ['ARRIVED', 4],
+      ['DEPARTED', 4],
+    ]);
+    expect(r.trip.stops.find((s) => s.id === 2)!.status).toBe('pending');
+  });
+
+  it('chỉ đi ngang (không đứng yên) điểm khác → không ghi nhận, không tối ưu lại', () => {
+    const r = replay(runningTrip(), [
+      tick(10, C2_IN.lat, C2_IN.lng, 30),
+      tick(12, C2_IN.lat, C2_IN.lng, 25),
+      tick(14, C2_IN.lat, C2_IN.lng, 30),
+      tick(16, C2_IN.lat, C2_IN.lng, 30),
+    ]);
+    expect(r.events).toEqual([]);
+    expect(r.effects).toEqual([]);
+  });
+
+  it('tắt máy khi đang ở điểm khác → không ACC_OFF cho điểm dự kiến', () => {
+    const r = replay(runningTrip(), [tick(10, C2_IN.lat, C2_IN.lng, 0, 0)]);
+    expect(r.events.some((e) => e.type === 'ACC_OFF')).toBe(false);
+  });
+
+  it('tới đúng điểm dự kiến → không tối ưu lại', () => {
+    const r = replay(runningTrip(), [
+      tick(35, 10.8301, 106.7, 0),
+      tick(36, 10.8301, 106.7, 0),
+    ]);
+    expect(r.events.map((e) => [e.type, e.stopId])).toEqual([['ARRIVED', 2]]);
+    expect(r.effects).toEqual([]);
+  });
+
+  it('mỗi điểm chỉ tối ưu lại 1 lần (dedupe theo ARRIVED đã ghi)', () => {
+    const trip = runningTrip({ emittedKeys: [dedupeKey(7, 4, 'ARRIVED')] });
+    trip.stops[3] = {
+      ...trip.stops[3],
+      status: 'arrived',
+      actualArriveAt: at(10),
+    };
+    const r = replay(trip, [tick(20, C2_IN.lat, C2_IN.lng, 0)]);
+    expect(r.effects).toEqual([]);
+  });
+
+  it('báo đơn giao đủ ở điểm không phải điểm dự kiến (chuyến đang chạy) → reoptimize', () => {
+    const r = applyDelivered(runningTrip(), [13], [], at(40));
+    expect(r.stops).toEqual([
+      expect.objectContaining({
+        id: 4,
+        patch: expect.objectContaining({ status: 'arrived' }),
+      }),
+    ]);
+    expect(r.effects).toEqual([
+      { kind: 'reoptimize', stopId: 4, expectedStopId: 2, at: at(40) },
+    ]);
+    // Điểm dự kiến / chuyến chưa chạy → không
+    expect(applyDelivered(runningTrip(), [11, 12], [], at(40)).effects).toEqual(
+      [],
+    );
+    expect(applyDelivered(makeTrip(), [13], [], at(40)).effects).toEqual([]);
+  });
+});

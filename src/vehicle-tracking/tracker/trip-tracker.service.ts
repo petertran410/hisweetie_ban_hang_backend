@@ -302,12 +302,19 @@ export class TripTrackerService {
     }
 
     for (const effect of r.effects) {
-      // Không chờ: recomputeEta gọi TrackAsia (tới 8s) — không chặn vòng poll
+      // Không chờ: recomputeEta / reoptimize gọi TrackAsia (tới 8s) — không chặn vòng poll
       void Promise.resolve()
         .then(() =>
           effect.kind === 'shiftEta'
             ? this.planner.shiftEta(row.id, effect.actualDepartAt)
-            : this.planner.recomputeEta(row.id, effect.from, effect.at),
+            : effect.kind === 'reoptimize'
+              ? this.planner.reoptimize(
+                  row.id,
+                  effect.stopId,
+                  effect.expectedStopId,
+                  effect.at,
+                )
+              : this.planner.recomputeEta(row.id, effect.from, effect.at),
         )
         .catch((error) =>
           this.logger.warn(

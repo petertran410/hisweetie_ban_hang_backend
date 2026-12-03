@@ -165,6 +165,26 @@ export class TripPlannerService {
     }
   }
 
+  /**
+   * Xe đến điểm `stopId` không đúng thứ tự dự kiến (điểm kế tiếp là `expectedStopId`): giữ thứ tự thực tế các
+   * điểm đã thực hiện, tối ưu lại các điểm chưa thực hiện từ điểm vừa đến về kho, cập nhật quãng đường / ETA,
+   * lưu phiên bản lộ trình + sự kiện ROUTE_REORDERED (1 lần cho mỗi điểm đến sai thứ tự).
+   */
+  async reoptimize(
+    tripId: number,
+    stopId: number,
+    expectedStopId: number | null,
+    at: Date,
+  ): Promise<void> {
+    try {
+      await this.serial(`trip:${tripId}`, () =>
+        this.reoptimizeNow(tripId, stopId, expectedStopId, at),
+      );
+    } catch (error) {
+      this.logger.warn(`reoptimize chuyến ${tripId} lỗi: ${errorText(error)}`);
+    }
+  }
+
   /** Lập lại kế hoạch (nút trên trang Tracking) — chờ xong, lỗi ghi plan_status=failed */
   async replan(tripId: number): Promise<void> {
     await this.serial(`trip:${tripId}`, () => this.planNow(tripId));
@@ -810,6 +830,12 @@ export class TripPlannerService {
       }),
     );
     await this.prisma.$transaction(updates);
+    // Lộ trình kế hoạch ban đầu = thứ tự + ETA lúc xe rời kho (giữ lại, không bị ghi đè khi tối ưu lại)
+    await this.ensurePlannedVersion(tripId, await this.allStops(tripId), {
+      routeGeometry: trip.routeGeometry,
+      distanceM: trip.plannedDistanceM,
+      durationS: trip.plannedDurationS,
+    });
     this.emit(tripId, trip.branchId);
   }
 
@@ -869,6 +895,332 @@ export class TripPlannerService {
       }),
     ]);
     this.emit(tripId, trip.branchId);
+  }
+
+  // ── Tối ưu lại khi xe đến sai thứ tự ─────────────────────────────
+
+  private async reoptimizeNow(
+    tripId: number,
+    stopId: number,
+    expectedStopId: number | null,
+    at: Date,
+  ) {
+    const dedupeKey = `${tripId}:${stopId}:ROUTE_REORDERED`;
+    const [trip, done] = await Promise.all([
+      this.prisma.deliveryTrip.findUnique({
+        where: { id: tripId },
+        include: { stops: { orderBy: { seq: 'asc' } } },
+      }),
+      this.prisma.deliveryTripEvent.findUnique({ where: { dedupeKey } }),
+    ]);
+    if (!trip || trip.status !== 'running' || done) return;
+    const trigger = trip.stops.find((s) => s.id === stopId);
+    const depotOut = trip.stops.find((s) => s.kind === 'depot_out');
+    const depotIn = trip.stops.find((s) => s.kind === 'depot_in');
+    if (!trigger || !hasPoint(trigger) || !depotOut || !depotIn) return;
+    const branch = await this.prisma.branch.findUnique({
+      where: { id: trip.branchId },
+      select: { latitude: true, longitude: true },
+    });
+    const depot =
+      branch && hasPoint({ lat: branch.latitude, lng: branch.longitude })
+        ? { lat: branch.latitude!, lng: branch.longitude! }
+        : hasPoint(depotIn)
+          ? { lat: depotIn.lat!, lng: depotIn.lng! }
+          : null;
+    if (!depot) return;
+
+    const route = trip.stops.filter(
+      (s) => !s.flag && (s.kind === 'customer' || s.kind === 'carrier'),
+    );
+    const flagged = trip.stops.filter((s) => s.flag);
+    const executedAt = (s: DeliveryTripStop) =>
+      (s.actualArriveAt ?? s.deliveredAt ?? s.actualDepartAt)?.getTime() ??
+      Infinity;
+    // Điểm đã thực hiện: giữ theo thứ tự thực tế (giờ tới), điểm vừa đến sai thứ tự đứng cuối
+    const executed = [
+      ...route
+        .filter(
+          (s) =>
+            s.id !== trigger.id &&
+            s.status !== 'skipped' &&
+            (s.status !== 'pending' || !!s.actualArriveAt || !!s.deliveredAt),
+        )
+        .sort((a, b) => executedAt(a) - executedAt(b) || a.seq - b.seq),
+      trigger,
+    ];
+    const remaining = route.filter(
+      (s) => !executed.includes(s) && s.status === 'pending' && hasPoint(s),
+    );
+    // Điểm bỏ qua (tay) giữ nguyên, xếp sau các điểm còn phải giao
+    const others = route.filter(
+      (s) => !executed.includes(s) && !remaining.includes(s),
+    );
+    const before = this.versionStops(route);
+    await this.ensurePlannedVersion(tripId, trip.stops, trip);
+
+    const profile = (trip.routingProfile as RoutingProfile) ?? 'car';
+    const factors = await this.peakFactors();
+    // Xe rời điểm vừa đến sau thời gian dừng dự kiến (không sớm hơn lúc tính)
+    const startMs = Math.max(
+      Date.now(),
+      at.getTime() + trigger.dwellMin * 60_000,
+    );
+    const here = { lat: trigger.lat!, lng: trigger.lng! };
+    let ordered = remaining;
+    let optimized = false;
+    const problems: string[] = [];
+    if (remaining.length > 1) {
+      // Nút 0 = điểm vừa đến, 1..k = điểm chưa thực hiện, k+1 = kho về (tuyến mở)
+      const points: LatLng[] = [
+        here,
+        ...remaining.map((s) => ({ lat: s.lat!, lng: s.lng! })),
+        depot,
+      ];
+      try {
+        const matrix = await this.routing.matrix(profile, points);
+        const solved = solveRoute({
+          n: remaining.length,
+          travel: new MatrixTravelTimeProvider(matrix, points, factors),
+          startAtMs: startMs,
+          dwellS: (i) => remaining[i - 1].dwellMin * 60,
+          endNode: remaining.length + 1,
+        });
+        ordered = solved.order.map((i) => remaining[i - 1]);
+        optimized = true;
+      } catch (error) {
+        problems.push(`chưa tối ưu được thứ tự (${errorText(error)})`);
+      }
+    } else optimized = true;
+
+    // Tuyến hiện hành: kho → điểm đã thực hiện (thực tế) → điểm còn lại (tối ưu) → kho
+    const path = [
+      depot,
+      ...[...executed, ...ordered].map((s) => ({ lat: s.lat!, lng: s.lng! })),
+      depot,
+    ];
+    let directions: Awaited<
+      ReturnType<TrackAsiaRoutingClient['directions']>
+    > | null = null;
+    try {
+      directions = await this.routing.directions(profile, path);
+    } catch (error) {
+      problems.push(`chưa tính được đường đi (${errorText(error)})`);
+    }
+    // Chặng từ điểm vừa đến trở đi (→ điểm còn lại → kho) và ETA tương ứng
+    const from = executed.length;
+    const legs = directions?.legs.slice(from) ?? null;
+    const eta = legs
+      ? scheduleRoute({
+          startMs,
+          legs: legs.map((l, i) => ({
+            baseDurationS: l.durationS,
+            fromCore: coreOf(path[from + i]),
+          })),
+          dwellMin: [0, ...ordered.map((s) => s.dwellMin), 0],
+          factors,
+        })
+      : null;
+
+    const seqOf = new Map<number, number>();
+    [...executed, ...ordered, ...others].forEach((s, i) =>
+      seqOf.set(s.id, i + 1),
+    );
+    const routeLen = route.length;
+    const updates: Prisma.PrismaPromise<unknown>[] = [];
+    const setStop = (id: number, data: Prisma.DeliveryTripStopUpdateInput) =>
+      updates.push(
+        this.prisma.deliveryTripStop.update({ where: { id }, data }),
+      );
+    // Điểm đã thực hiện / bỏ qua: chỉ đổi thứ tự, không đụng dữ liệu thực tế
+    for (const s of [...executed, ...others])
+      setStop(s.id, { seq: seqOf.get(s.id)! });
+    ordered.forEach((s, i) =>
+      setStop(s.id, {
+        seq: seqOf.get(s.id)!,
+        ...(legs && eta
+          ? {
+              legDistanceM: Math.round(legs[i].distanceM),
+              legDurationS: Math.round(legs[i].durationS),
+              plannedArriveAt: toDate(eta[i + 1].arriveMs),
+              plannedDepartAt: toDate(eta[i + 1].departMs),
+            }
+          : {}),
+      }),
+    );
+    const back = ordered.length;
+    setStop(depotIn.id, {
+      seq: routeLen + 1,
+      ...(legs && eta
+        ? {
+            legDistanceM: Math.round(legs[back].distanceM),
+            legDurationS: Math.round(legs[back].durationS),
+            plannedArriveAt: toDate(eta[back + 1].arriveMs),
+          }
+        : {}),
+    });
+    flagged.forEach((s, i) => setStop(s.id, { seq: routeLen + 2 + i }));
+
+    const distanceM = directions
+      ? Math.round(directions.legs.reduce((sum, l) => sum + l.distanceM, 0))
+      : null;
+    const tripStart = (trip.actualDepartAt ?? trip.plannedDepartAt).getTime();
+    const durationS = eta
+      ? Math.round((eta[eta.length - 1].arriveMs! - tripStart) / 1000)
+      : null;
+    updates.push(
+      this.prisma.deliveryTrip.update({
+        where: { id: tripId },
+        data: {
+          // Không có đường mới → bỏ polyline cũ (sai thứ tự), bản đồ nối thẳng các điểm theo thứ tự mới
+          routeGeometry: directions?.polyline ?? null,
+          ...(distanceM != null ? { plannedDistanceM: distanceM } : {}),
+          ...(durationS != null ? { plannedDurationS: durationS } : {}),
+          etaUpdatedAt: new Date(),
+          ...(problems.length
+            ? { planError: `Tối ưu lại lộ trình: ${problems.join('; ')}` }
+            : {}),
+        },
+      }),
+    );
+
+    const arriveOf = new Map<number, Date | null>();
+    ordered.forEach((s, i) =>
+      arriveOf.set(s.id, eta ? toDate(eta[i + 1].arriveMs) : s.plannedArriveAt),
+    );
+    const after = this.versionStops(
+      [...executed, ...ordered, ...others].map((s) => ({
+        ...s,
+        seq: seqOf.get(s.id)!,
+        plannedArriveAt: arriveOf.has(s.id)
+          ? arriveOf.get(s.id)!
+          : s.plannedArriveAt,
+      })),
+    );
+    const last = await this.prisma.deliveryTripRouteVersion.findFirst({
+      where: { tripId },
+      orderBy: { version: 'desc' },
+      select: { version: true },
+    });
+    const version = (last?.version ?? 0) + 1;
+    updates.push(
+      this.prisma.deliveryTripRouteVersion.create({
+        data: {
+          tripId,
+          version,
+          kind: 'optimized',
+          triggerStopId: trigger.id,
+          expectedStopId,
+          stops: after as unknown as Prisma.InputJsonValue,
+          routeGeometry: directions?.polyline ?? null,
+          distanceM,
+          durationS,
+        },
+      }),
+    );
+    const [loading, vehicle] = await Promise.all([
+      this.prisma.packingLoading.findUnique({
+        where: { id: trip.packingLoadingId },
+        select: { code: true },
+      }),
+      this.prisma.vehicle.findUnique({
+        where: { id: trip.vehicleId },
+        select: { plate: true },
+      }),
+    ]);
+    const expected = trip.stops.find((s) => s.id === expectedStopId) ?? null;
+    updates.push(
+      this.prisma.deliveryTripEvent.createMany({
+        data: [
+          {
+            tripId,
+            stopId: trigger.id,
+            type: 'ROUTE_REORDERED',
+            at,
+            dedupeKey,
+            detail: {
+              message:
+                'Xe thực hiện điểm không đúng thứ tự dự kiến. Hệ thống đã tự động cập nhật và tối ưu lại lộ trình theo thực tế.',
+              tripCode: loading?.code ?? null,
+              plate: vehicle?.plate ?? null,
+              expectedStopId,
+              expectedStopName: expected?.name ?? null,
+              actualStopId: trigger.id,
+              actualStopName: trigger.name,
+              before,
+              after,
+              version,
+              optimized,
+              distanceM,
+              durationS,
+              ...(problems.length ? { problems } : {}),
+            } as Prisma.InputJsonValue,
+          },
+        ],
+        skipDuplicates: true,
+      }),
+    );
+    await this.prisma.$transaction(updates);
+    this.emit(tripId, trip.branchId);
+  }
+
+  /** Tất cả điểm của chuyến theo seq */
+  private async allStops(tripId: number): Promise<DeliveryTripStop[]> {
+    return this.prisma.deliveryTripStop.findMany({
+      where: { tripId },
+      orderBy: { seq: 'asc' },
+    });
+  }
+
+  /** Điểm khách / chành (không cờ) → dữ liệu lưu trong phiên bản lộ trình */
+  private versionStops(
+    stops: Pick<
+      DeliveryTripStop,
+      'id' | 'seq' | 'kind' | 'name' | 'flag' | 'plannedArriveAt'
+    >[],
+  ) {
+    return stops
+      .filter((s) => !s.flag && (s.kind === 'customer' || s.kind === 'carrier'))
+      .sort((a, b) => a.seq - b.seq)
+      .map((s) => ({
+        stopId: s.id,
+        seq: s.seq,
+        kind: s.kind,
+        name: s.name,
+        plannedArriveAt: s.plannedArriveAt?.toISOString() ?? null,
+      }));
+  }
+
+  /** Lưu lộ trình kế hoạch ban đầu (bản 0) nếu chưa có — không bao giờ ghi đè */
+  private async ensurePlannedVersion(
+    tripId: number,
+    stops: DeliveryTripStop[],
+    route: {
+      routeGeometry: string | null;
+      plannedDistanceM?: number | null;
+      plannedDurationS?: number | null;
+      distanceM?: number | null;
+      durationS?: number | null;
+    },
+  ) {
+    const exists = await this.prisma.deliveryTripRouteVersion.count({
+      where: { tripId },
+    });
+    if (exists) return;
+    await this.prisma.deliveryTripRouteVersion.createMany({
+      data: [
+        {
+          tripId,
+          version: 0,
+          kind: 'planned',
+          stops: this.versionStops(stops) as unknown as Prisma.InputJsonValue,
+          routeGeometry: route.routeGeometry,
+          distanceM: route.distanceM ?? route.plannedDistanceM ?? null,
+          durationS: route.durationS ?? route.plannedDurationS ?? null,
+        },
+      ],
+      skipDuplicates: true,
+    });
   }
 
   // ── Tiện ích ─────────────────────────────────────────────────────

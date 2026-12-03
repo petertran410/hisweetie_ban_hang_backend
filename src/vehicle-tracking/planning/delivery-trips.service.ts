@@ -256,9 +256,28 @@ export class DeliveryTripsService {
       include: {
         stops: { orderBy: { seq: 'asc' } },
         events: { orderBy: { at: 'asc' } },
+        routeVersions: {
+          orderBy: { version: 'asc' },
+          select: {
+            id: true,
+            version: true,
+            kind: true,
+            triggerStopId: true,
+            expectedStopId: true,
+            stops: true,
+            distanceM: true,
+            durationS: true,
+            createdAt: true,
+          },
+        },
       },
     });
     if (!trip) throw new NotFoundException('Không tìm thấy chuyến');
+    // Thứ tự kế hoạch ban đầu (bản 0, lúc xuất kho) — khác seq hiện tại khi đã tối ưu lại theo thực tế
+    const plannedSeq = new Map<number, number>();
+    const planned = trip.routeVersions.find((v) => v.version === 0);
+    for (const v of (planned?.stops as { stopId: number; seq: number }[]) ?? [])
+      plannedSeq.set(v.stopId, v.seq);
     const refs = await this.refs([trip]);
     const invoiceIds = trip.stops.flatMap((s) => s.invoiceIds);
     const consignmentIds = trip.stops.flatMap((s) => s.consignmentIds);
@@ -352,6 +371,7 @@ export class DeliveryTripsService {
       stops: trip.stops.map((s) => ({
         id: s.id,
         seq: s.seq,
+        plannedSeq: plannedSeq.get(s.id) ?? null,
         seqSource: s.seqSource,
         kind: s.kind,
         name: s.name,
@@ -401,6 +421,11 @@ export class DeliveryTripsService {
         type: e.type,
         at: e.at.toISOString(),
         detail: (e.detail as Record<string, unknown> | null) ?? null,
+      })),
+      /** Lộ trình kế hoạch ban đầu (bản 0) + các lần tự tối ưu lại */
+      routeVersions: trip.routeVersions.map((v) => ({
+        ...v,
+        createdAt: v.createdAt.toISOString(),
       })),
     };
   }
