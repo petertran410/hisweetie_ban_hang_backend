@@ -19,7 +19,7 @@ import { AnalyticsBusinessQueryDto } from '../dto';
 export const KD_NO_REP = '__none__';
 
 /** Chọn nhiều theo tên: giữ nguyên từng giá trị (không tách dấu phẩy — tên có thể chứa dấu phẩy). */
-const toNameList = ({ value }: { value: unknown }) => {
+export const toNameList = ({ value }: { value: unknown }) => {
   if (value === undefined || value === null || value === '') return undefined;
   const arr: unknown[] = Array.isArray(value) ? value : [value];
   const out = arr

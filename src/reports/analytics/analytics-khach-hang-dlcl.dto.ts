@@ -13,6 +13,7 @@ import {
   Min,
 } from 'class-validator';
 import { ANALYTICS_AXES, AnalyticsAxis } from '../dto';
+import { toNameList } from './analytics-kinh-doanh.dto';
 
 // Query chung các trang Phân tích › Khách Hàng: ĐLCL Lermao / Mứt Lermao / Boduo /
 // Phượng Hoàng, Biên Thương Mại, Chi Tiết, Xuất Data (thay các slicer Power BI).
@@ -122,6 +123,12 @@ export class AnalyticsDlclQueryDto {
   @IsOptional()
   @IsString()
   productName?: string;
+
+  /** Người đại diện (đại lý ĐLCL Lermao) của khách; '__none__' = khách chưa có người đại diện. */
+  @IsOptional()
+  @Transform(toNameList)
+  @IsString({ each: true })
+  representatives?: string[];
 
   /** Bảng khách × hàng: mở rộng 1 hàng cấp 1 (khách cha) → chỉ trả hàng con của khách đó. */
   @IsOptional()
