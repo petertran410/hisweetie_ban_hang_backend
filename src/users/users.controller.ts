@@ -26,6 +26,7 @@ import {
   isUserSuperAdmin,
 } from '../auth/owner-protection';
 import { SecurityAuditService } from '../audit-logs/security-audit.service';
+import { LarkAvatarSyncService } from './lark-avatar-sync.service';
 
 function assertNotSelfPermissionEdit(req: any, targetUserId: number): void {
   const actor = req.user;
@@ -44,8 +45,16 @@ export class UsersController {
   constructor(
     private usersService: UsersService,
     private prisma: PrismaService,
+    private larkAvatars: LarkAvatarSyncService,
     @Optional() private securityAudit?: SecurityAuditService,
   ) {}
+
+  @Post('lark-avatars/sync')
+  @RequirePermissions('users:update')
+  @ApiOperation({ summary: 'Đồng bộ avatar người dùng từ tài khoản Lark' })
+  syncLarkAvatars() {
+    return this.larkAvatars.syncAll();
+  }
 
   @Get()
   @RequirePermissions('users:view')
@@ -225,6 +234,7 @@ export class UsersController {
     if (data.roleIds !== undefined) {
       await this.auditOwnerChange(parseInt(id), wasOwner, req.user);
     }
+    if (data.larkUserId) await this.larkAvatars.syncUser(parseInt(id));
     return updated;
   }
 

@@ -907,7 +907,11 @@ export class DeliveryTripsService {
     const [loadings, vehicles, drivers, carriers] = await Promise.all([
       this.prisma.packingLoading.findMany({
         where: { id: { in: uniq(trips.map((t) => t.packingLoadingId)) } },
-        select: { id: true, code: true },
+        select: {
+          id: true,
+          code: true,
+          creator: { select: { name: true, avatar: true } },
+        },
       }),
       this.prisma.vehicle.findMany({
         where: { id: { in: uniq(trips.map((t) => t.vehicleId)) } },
@@ -941,7 +945,7 @@ export class DeliveryTripsService {
       }),
     ]);
     return {
-      loading: new Map(loadings.map((l) => [l.id, l.code])),
+      loading: new Map(loadings.map((l) => [l.id, l])),
       vehicle: new Map(vehicles.map((v) => [v.id, v])),
       driver: new Map(drivers.map((d) => [d.id, d.name])),
       carrier: new Map<number, CarrierFees>(carriers.map((c) => [c.id, c])),
@@ -956,10 +960,15 @@ export class DeliveryTripsService {
   ) {
     const vehicle = refs.vehicle.get(trip.vehicleId);
     const fees = entryFees(vehicle?.vehicleType, stops, refs.carrier);
+    const loading = refs.loading.get(trip.packingLoadingId);
     return {
       id: trip.id,
       packingLoadingId: trip.packingLoadingId,
-      packingLoadingCode: refs.loading.get(trip.packingLoadingId) ?? '',
+      packingLoadingCode: loading?.code ?? '',
+      /** Người tạo phiếu loading (avatar thay icon xe ở thẻ đội xe) */
+      loadingCreator: loading
+        ? { name: loading.creator.name, avatar: loading.creator.avatar }
+        : null,
       branchId: trip.branchId,
       vehicle: {
         id: trip.vehicleId,
