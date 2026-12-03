@@ -7,8 +7,10 @@ import {
   IsInt,
   IsNumber,
   IsOptional,
+  IsString,
   Matches,
   Max,
+  MaxLength,
   Min,
 } from 'class-validator';
 
@@ -50,6 +52,14 @@ export class StopLocationDto {
   @Min(-180)
   @Max(180)
   lng: number;
+}
+
+/** POST /delivery-trips/:id/force-complete — ép hoàn thành chuyến */
+export class ForceCompleteTripDto {
+  @IsOptional()
+  @IsString()
+  @MaxLength(500)
+  note?: string;
 }
 
 export class SkipStopDto {

@@ -17,6 +17,7 @@ import {
   CARRIER_RADIUS_M,
   DEFAULT_DWELL_MIN,
 } from '../vehicle-tracking.constants';
+import { dedupeKey } from '../tracker/trip-tracker';
 import { normalizeAddressKey } from './stop-builder';
 import { TripPlannerService } from './trip-planner.service';
 
@@ -707,6 +708,57 @@ export class DeliveryTripsService {
       );
     await this.planner.replan(id);
     await this.audit('DELIVERY_TRIP_REPLAN', trip, actor, 'Lập lại kế hoạch');
+    return this.detail(id);
+  }
+
+  /**
+   * Ép hoàn thành chuyến planned / running (GPS mất, xe đã về mà tracker không đóng được…): done, giờ về = lúc
+   * bấm. Điểm dừng giữ nguyên. Ghi TRIP_DONE (reason forced) + audit log
+   */
+  async forceComplete(id: number, note: string | undefined, actor: Actor) {
+    const trip = await this.getTrip(id);
+    this.assertEditable(trip);
+    const now = new Date();
+    const updated = await this.prisma.$transaction(async (tx) => {
+      // Điều kiện status cũ: tracker có thể vừa đổi trạng thái chuyến cùng lúc
+      const { count } = await tx.deliveryTrip.updateMany({
+        where: { id, status: trip.status },
+        data: { status: 'done', actualReturnAt: now },
+      });
+      if (!count) return false;
+      await tx.deliveryTripEvent.createMany({
+        data: [
+          {
+            tripId: id,
+            stopId: null,
+            type: 'TRIP_DONE',
+            at: now,
+            detail: {
+              reason: 'forced',
+              note: note || null,
+              userId: actor?.id ?? null,
+              userName: actor?.name || actor?.email || null,
+              prevStatus: trip.status,
+            },
+            dedupeKey: dedupeKey(id, null, 'TRIP_DONE'),
+          },
+        ],
+        skipDuplicates: true,
+      });
+      return true;
+    });
+    if (!updated)
+      throw new BadRequestException(
+        'Trạng thái chuyến vừa thay đổi, tải lại rồi thử lại',
+      );
+    this.planner.emit(id, trip.branchId);
+    await this.audit(
+      'DELIVERY_TRIP_FORCE_COMPLETE',
+      trip,
+      actor,
+      'Ép hoàn thành',
+      { prevStatus: trip.status, note: note || null },
+    );
     return this.detail(id);
   }
 
