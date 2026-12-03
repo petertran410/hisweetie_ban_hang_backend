@@ -254,6 +254,7 @@ export class DashboardController {
   @Get('top-buyers')
   @ApiOperation({ summary: 'Top customers by invoice revenue in a time range' })
   @ApiQuery({ name: 'limit', required: false, type: Number })
+  @ApiQuery({ name: 'metric', required: false, description: 'rev | profit' })
   @ApiQuery({ name: 'range', required: false })
   @ApiQuery({ name: 'branchId', required: false, type: Number })
   @ApiQuery({
@@ -272,12 +273,14 @@ export class DashboardController {
     @Query('branchId', new ParseIntPipe({ optional: true })) branchId?: number,
     @Query('from') from?: string,
     @Query('to') to?: string,
+    @Query('metric') metric?: string,
   ) {
     return this.dashboardService.getTopBuyers(
       Math.min(limit || 10, 50),
       range || 'month',
       branchId,
       this.parseCustom(range, from, to),
+      metric === 'profit' ? 'profit' : 'rev',
     );
   }
 
