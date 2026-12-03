@@ -15,6 +15,8 @@ import {
 } from '../vehicle-tracking.types';
 import {
   applyDelivered,
+  closeForNextTrip,
+  lastDepotArrival,
   pickTrackedTrips,
   trackTick,
   type TrackMemory,
@@ -25,6 +27,8 @@ import {
 const ACTIVE_STATUSES: TripStatus[] = ['planned', 'running'];
 /** Bỏ trạng thái phụ của chuyến không được xét lại trong khoảng này */
 const MEMORY_TTL_MS = 6 * 60 * 60_000;
+/** Chuyến đã xong trong khoảng này vẫn nhận báo đơn nhập trễ (ghi giờ giao) */
+const DONE_DELIVERED_WINDOW_MS = 24 * 60 * 60_000;
 
 const TRIP_INCLUDE = {
   stops: { orderBy: { seq: 'asc' } },
@@ -85,6 +89,9 @@ export class TripTrackerService {
       for (const [vehicleId, group] of groups) {
         const pos = byVehicle.get(vehicleId) ?? null;
         const { full, timeOnly } = pickTrackedTrips(group, now);
+        const done = new Set<number>();
+        let departed: { row: TripRow; at: Date } | null = null;
+        const hasRunning = group.some((t) => t.status === 'running');
         for (const row of [...full, ...timeOnly]) {
           const trip = this.toTrackTrip(row, depots.get(row.branchId));
           const r = trackTick(
@@ -92,13 +99,31 @@ export class TripTrackerService {
             full.includes(row) ? pos : null,
             now,
             this.memory.get(row.id)?.mem,
+            { afterRunningTrip: hasRunning },
           );
           this.memory.set(row.id, { mem: r.memory, seenAt: now.getTime() });
           if (r.trip?.status === 'done') {
+            done.add(row.id);
             this.memory.delete(row.id);
             this.routeCache.delete(row.id);
           }
+          if (row.status === 'planned' && r.trip?.status === 'running') {
+            departed = { row, at: r.trip.actualDepartAt ?? now };
+          }
           await this.persist(row, r);
+        }
+        // Chuyến mới rời kho → chuyến running cũ của cùng xe đã kết thúc (mất GPS lúc giao / báo đơn nhập trễ)
+        if (departed && pos) {
+          for (const row of group) {
+            if (row.status !== 'running' || done.has(row.id)) continue;
+            await this.closeForNext(
+              row,
+              departed.row.id,
+              departed.at,
+              pos.imei,
+              depots.get(row.branchId),
+            );
+          }
         }
       }
       this.pruneMemory(now);
@@ -125,7 +150,16 @@ export class TripTrackerService {
       }
       const trips = await this.prisma.deliveryTrip.findMany({
         where: {
-          status: { in: ACTIVE_STATUSES },
+          OR: [
+            { status: { in: ACTIVE_STATUSES } },
+            // Báo đơn nhập trễ sau khi chuyến đã xong vẫn ghi giờ giao
+            {
+              status: 'done',
+              actualReturnAt: {
+                gte: new Date(at.getTime() - DONE_DELIVERED_WINDOW_MS),
+              },
+            },
+          ],
           stops: { some: { OR: stopMatch } },
         },
         include: TRIP_INCLUDE,
@@ -188,6 +222,46 @@ export class TripTrackerService {
     } catch (error) {
       this.logger.warn(`onDelivered lỗi: ${(error as Error).message ?? error}`);
     }
+  }
+
+  /**
+   * Đóng chuyến running `row` khi chuyến `nextTripId` của cùng xe rời kho lúc `departAt`. Giờ về = lần cuối xe vào
+   * geofence kho (GPS từ lúc chuyến cũ rời kho tới lúc chuyến mới rời kho); không thấy thì lấy `departAt`
+   */
+  private async closeForNext(
+    row: TripRow,
+    nextTripId: number,
+    departAt: Date,
+    imei: string,
+    depot?: LatLng,
+  ): Promise<void> {
+    const trip = this.toTrackTrip(row, depot);
+    const depotIn = trip.stops.find((s) => s.kind === 'depot_in');
+    let returnAt: Date | null = null;
+    if (depotIn?.lat != null && depotIn.lng != null) {
+      const ticks = await this.prisma.vehicleGpsTick.findMany({
+        where: {
+          imei,
+          gpsTime: {
+            gte: row.actualDepartAt ?? row.plannedDepartAt,
+            lte: departAt,
+          },
+        },
+        orderBy: { gpsTime: 'asc' },
+        select: { lat: true, lng: true, gpsTime: true },
+      });
+      returnAt = lastDepotArrival(
+        ticks,
+        { lat: depotIn.lat, lng: depotIn.lng },
+        depotIn.radiusM,
+      );
+    }
+    this.memory.delete(row.id);
+    this.routeCache.delete(row.id);
+    await this.persist(
+      row,
+      closeForNextTrip(trip, returnAt ?? departAt, nextTripId),
+    );
   }
 
   /**

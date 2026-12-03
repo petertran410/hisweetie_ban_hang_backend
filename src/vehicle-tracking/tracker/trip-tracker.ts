@@ -83,6 +83,8 @@ export interface TrackMemory {
   jumpStopId: number | null;
   jumpTicks: number;
   jumpSince: Date | null;
+  /** Chuyến planned: đã thấy xe trong geofence kho (chuyến mới khi xe còn chuyến running — xem trackTick) */
+  seenInDepot: boolean;
 }
 
 export interface TrackEvent {
@@ -131,6 +133,7 @@ export const emptyMemory = (): TrackMemory => ({
   jumpStopId: null,
   jumpTicks: 0,
   jumpSince: null,
+  seenInDepot: false,
 });
 
 export const dedupeKey = (
@@ -222,12 +225,15 @@ const minutesBetween = (a: Date, b: Date) =>
 
 /**
  * Xử lý 1 tick cho 1 chuyến. `pos = null` → chỉ xét điều kiện theo giờ (STALE_PLAN, DELAY, DWELL).
+ * `afterRunningTrip`: xe còn chuyến running khác — chuyến planned chỉ rời kho sau khi đã thấy xe trong kho (phiếu
+ * loading lập lúc xe còn đang giao chuyến trước không làm chuyến mới "rời kho" ngay, đóng nhầm chuyến trước).
  */
 export function trackTick(
   trip: TrackTrip,
   pos: TrackPosition | null,
   now: Date,
   memory: TrackMemory = emptyMemory(),
+  opts: { afterRunningTrip?: boolean } = {},
 ): TrackResult {
   const mem: TrackMemory = { ...memory };
   const result: TrackResult = {
@@ -279,12 +285,21 @@ export function trackTick(
       return result;
     }
     const d = haversineM(pos, depotOut);
-    if (d <= depotOut.radiusM) return result;
+    if (d <= depotOut.radiusM) mem.seenInDepot = true;
+    if (opts.afterRunningTrip && !mem.seenInDepot) return result;
+    // Điểm giao nằm trong geofence kho (khách sát kho): xe giao xong quay về mà không ra khỏi geofence kho →
+    // coi như rời kho khi đã vào geofence điểm đó và gần điểm đó hơn kho
+    const atStop =
+      d <= depotOut.radiusM ? nearestOtherPending(trip, depotOut, pos) : null;
+    if (d <= depotOut.radiusM && !(atStop && atStop.distanceM < d)) {
+      return result;
+    }
     // Ra khỏi geofence kho lần đầu → running, dời ETA (giữ ETA gốc trong detail)
     result.trip = { status: 'running', actualDepartAt: at };
     patchStop(depotOut, { status: 'departed', actualDepartAt: at });
     emit('DEPARTED_DEPOT', depotOut.id, at, {
       distanceM: Math.round(d),
+      ...(atStop ? { reason: 'at_stop', stopId: atStop.stop.id } : {}),
       plannedDepartAt: trip.plannedDepartAt,
       originalEta: trip.stops.map((s) => ({
         stopId: s.id,
@@ -485,7 +500,7 @@ export function trackTick(
 /**
  * Báo đơn giao hàng (PackingSlip) cho hoá đơn / ký gửi → `deliveredAt` + DELIVERED.
  * `deliveredInvoiceIds/ConsignmentIds` = mọi id đã có báo đơn (gồm cả lần này) — đủ hết của điểm và điểm
- * còn `pending` thì coi như đã tới (`arrived`, actualArriveAt nếu null).
+ * còn `pending` thì coi như đã tới (`arrived`, actualArriveAt nếu null). Chuyến đã xong: chỉ ghi `deliveredAt`.
  */
 export function applyDelivered(
   trip: TrackTrip,
@@ -502,7 +517,12 @@ export function applyDelivered(
     effects: [],
     memory: emptyMemory(),
   };
-  if (trip.status !== 'planned' && trip.status !== 'running') return result;
+  if (
+    trip.status !== 'planned' &&
+    trip.status !== 'running' &&
+    trip.status !== 'done'
+  )
+    return result;
   const emitted = new Set(trip.emittedKeys);
   const inv = new Set(invoiceIds);
   const con = new Set(consignmentIds);
@@ -519,7 +539,8 @@ export function applyDelivered(
       stop.consignmentIds.every((id) => deliveredConsignmentIds.has(id));
     const patch: StopPatch = {};
     if (!stop.deliveredAt) patch.deliveredAt = at;
-    if (full && stop.status === 'pending') {
+    // Chuyến đã xong (báo đơn nhập trễ): chỉ ghi giờ giao, không đổi trạng thái điểm
+    if (full && stop.status === 'pending' && trip.status !== 'done') {
       patch.status = 'arrived';
       if (!stop.actualArriveAt) patch.actualArriveAt = at;
       // Xác nhận giao ở điểm khác điểm dự kiến kế tiếp khi xe đang chạy → tối ưu lại phần còn lại
@@ -627,26 +648,90 @@ export function replay(
 }
 
 /**
- * Chọn chuyến theo dõi đầy đủ cho 1 xe: mọi chuyến running; không có running → chuyến planned mới nhất đã tới
- * giờ đi − 60' (chuyến planned cũ bị bỏ quên không chặn chuyến mới). Chuyến còn lại chỉ xét theo giờ.
+ * Chọn chuyến theo dõi đầy đủ cho 1 xe: mọi chuyến running + chuyến planned mới nhất đã tới giờ đi − 60' (chuyến
+ * planned cũ bị bỏ quên không chặn chuyến mới). Có chuyến running thì chỉ lấy chuyến planned lập sau lúc chuyến
+ * running cuối rời kho — chuyến cũ kẹt (mất GPS lúc giao, báo đơn nhập trễ) không chặn chuyến mới; chuyến mới rời
+ * kho thì service đóng chuyến cũ (closeForNextTrip). Chuyến còn lại chỉ xét theo giờ.
  */
 export function pickTrackedTrips<
-  T extends { id: number; status: string; plannedDepartAt: Date },
+  T extends {
+    id: number;
+    status: string;
+    plannedDepartAt: Date;
+    actualDepartAt?: Date | null;
+  },
 >(trips: T[], now: Date): { full: T[]; timeOnly: T[] } {
   const running = trips.filter((t) => t.status === 'running');
-  if (running.length) {
-    return {
-      full: running,
-      timeOnly: trips.filter((t) => !running.includes(t)),
-    };
-  }
+  const runningSince = Math.max(
+    -Infinity,
+    ...running.map((t) => (t.actualDepartAt ?? t.plannedDepartAt).getTime()),
+  );
   const due = trips
     .filter(
       (t) =>
         t.status === 'planned' &&
-        t.plannedDepartAt.getTime() - DEPART_DEPOT_LEAD_MS <= now.getTime(),
+        t.plannedDepartAt.getTime() - DEPART_DEPOT_LEAD_MS <= now.getTime() &&
+        t.plannedDepartAt.getTime() > runningSince,
     )
     .sort((a, b) => b.plannedDepartAt.getTime() - a.plannedDepartAt.getTime());
-  const full = due.slice(0, 1);
+  const full = [...running, ...due.slice(0, 1)];
   return { full, timeOnly: trips.filter((t) => !full.includes(t)) };
+}
+
+/**
+ * Giờ xe vào geofence kho lần cuối (tick đầu của đợt ở trong kho cuối cùng) trong chuỗi tick theo thời gian
+ * tăng dần; không có tick nào trong kho → null
+ */
+export function lastDepotArrival(
+  ticks: (LatLng & { gpsTime: Date })[],
+  depot: LatLng,
+  radiusM: number,
+): Date | null {
+  let enteredAt: Date | null = null;
+  let inside = false;
+  for (const t of ticks) {
+    const now = haversineM(t, depot) <= radiusM;
+    if (now && !inside) enteredAt = t.gpsTime;
+    inside = now;
+  }
+  return enteredAt;
+}
+
+/**
+ * Chuyến mới của cùng xe rời kho khi chuyến này còn running → chuyến này đã kết thúc: done, về kho lúc
+ * `returnAt`. Điểm chưa tới giữ nguyên (báo đơn nhập sau vẫn ghi deliveredAt — applyDelivered)
+ */
+export function closeForNextTrip(
+  trip: TrackTrip,
+  returnAt: Date,
+  nextTripId: number,
+): TrackResult {
+  const result: TrackResult = {
+    trip: null,
+    stops: [],
+    events: [],
+    effects: [],
+    memory: emptyMemory(),
+  };
+  if (trip.status !== 'running') return result;
+  result.trip = { status: 'done', actualReturnAt: returnAt };
+  const depotIn = trip.stops.find((s) => s.kind === 'depot_in');
+  if (depotIn && depotIn.status === 'pending') {
+    result.stops.push({
+      id: depotIn.id,
+      prevStatus: depotIn.status,
+      patch: { status: 'arrived', actualArriveAt: returnAt },
+    });
+  }
+  const key = dedupeKey(trip.id, null, 'TRIP_DONE');
+  if (!trip.emittedKeys.includes(key)) {
+    result.events.push({
+      type: 'TRIP_DONE',
+      stopId: null,
+      at: returnAt,
+      detail: { reason: 'next_trip', nextTripId },
+      dedupeKey: key,
+    });
+  }
+  return result;
 }
