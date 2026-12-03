@@ -19,6 +19,7 @@ import { LarkSecurityNotificationService } from './services/lark-security-notifi
 import { LarkInvoiceQuantityNotificationService } from './services/lark-invoice-quantity-notification.service';
 import { LarkOrderPriceNotificationService } from './services/lark-order-price-notification.service';
 import { LarkCustomerNotificationService } from './services/lark-customer-notification.service';
+import { LarkLoadingPackagesNotificationService } from './services/lark-loading-packages-notification.service';
 
 @Module({
   imports: [ConfigModule, PrismaModule],
@@ -31,6 +32,7 @@ import { LarkCustomerNotificationService } from './services/lark-customer-notifi
     LarkInvoiceQuantityNotificationService,
     LarkOrderPriceNotificationService,
     LarkLoadingNotificationService,
+    LarkLoadingPackagesNotificationService,
     LarkUserDirectoryService,
     LarkCustomerBaseService,
     LarkCustomerSyncService,
@@ -49,6 +51,7 @@ import { LarkCustomerNotificationService } from './services/lark-customer-notifi
     LarkInvoiceQuantityNotificationService,
     LarkOrderPriceNotificationService,
     LarkLoadingNotificationService,
+    LarkLoadingPackagesNotificationService,
     LarkCustomerSyncService,
     LarkProductSyncService,
     LarkDebtNotificationService,

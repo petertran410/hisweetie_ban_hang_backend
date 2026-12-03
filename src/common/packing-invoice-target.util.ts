@@ -74,6 +74,17 @@ export async function resolveActivePackingInvoiceIds(
   tx: any,
   invoiceIds: number[],
 ): Promise<number[]> {
+  return (await resolveActivePackingInvoiceTargets(tx, invoiceIds)).ids;
+}
+
+/**
+ * Như resolveActivePackingInvoiceIds, kèm `targetOf`: id gửi lên → id hóa đơn thực sự gắn vào phiếu
+ * (để chuyển dữ liệu theo từng hóa đơn — vd số kiện — sang bản còn hiệu lực).
+ */
+export async function resolveActivePackingInvoiceTargets(
+  tx: any,
+  invoiceIds: number[],
+): Promise<{ ids: number[]; targetOf: Map<number, number> }> {
   const orderedIds: number[] = [];
   const seen = new Set<number>();
   for (const id of invoiceIds) {
@@ -81,7 +92,7 @@ export async function resolveActivePackingInvoiceIds(
     seen.add(id);
     orderedIds.push(id);
   }
-  if (orderedIds.length === 0) return [];
+  if (orderedIds.length === 0) return { ids: [], targetOf: new Map() };
 
   await tx.$queryRaw`
     SELECT id FROM invoices
@@ -132,8 +143,14 @@ export async function resolveActivePackingInvoiceIds(
     }
   }
 
-  return collapsePackingInvoiceTargets(
-    orderedIds.map((id) => byId.get(id)!),
-    family,
+  const targetOf = new Map(
+    orderedIds.map((id) => [id, pickLivePackingInvoice(byId.get(id)!, family).id]),
   );
+  return {
+    ids: collapsePackingInvoiceTargets(
+      orderedIds.map((id) => byId.get(id)!),
+      family,
+    ),
+    targetOf,
+  };
 }

@@ -4071,6 +4071,8 @@ model PackingLoadingInvoice {
   invoiceId        Int?
   createdAt        DateTime       @default(now())
   consignmentId    Int?
+  /// Số kiện của hoá đơn / phiếu ký gửi này trên phiếu loading (phiếu trước 04/12/2026 để trống)
+  numberOfPackages Int?           @map("number_of_packages")
   consignment      Consignment?   @relation(fields: [consignmentId], references: [id])
   invoice          Invoice?       @relation(fields: [invoiceId], references: [id])
   packingLoading   PackingLoading @relation(fields: [packingLoadingId], references: [id], onDelete: Cascade)
