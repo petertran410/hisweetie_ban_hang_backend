@@ -2437,6 +2437,7 @@ export class TransfersService {
       tradeMarkIds,
       excludeTradeMarkIds,
       alertFilter,
+      availabilityFilter,
       page = 1,
       limit = 25,
       sortBy = 'suggestedQuantity',
@@ -2839,11 +2840,22 @@ export class TransfersService {
       };
     });
 
-    // 11. Lọc Client/Filter bổ sung (alertFilter)
+    // 11. Lọc bổ sung trên chỉ số đã tính (alertFilter, availabilityFilter)
+    // — phải chạy TRƯỚC khi đếm total và cắt trang.
     let filtered = allCalculatedItems;
 
     if (alertFilter && alertFilter !== 'ALL') {
       filtered = filtered.filter((i) => i.computed.alert === alertFilter);
+    }
+
+    if (availabilityFilter === 'under') {
+      filtered = filtered.filter(
+        (i) => i.stockHN < i.computed.suggestedQuantity,
+      );
+    } else if (availabilityFilter === 'met') {
+      filtered = filtered.filter(
+        (i) => i.stockHN >= i.computed.suggestedQuantity,
+      );
     }
 
     // 12. Sắp xếp (Sorting)

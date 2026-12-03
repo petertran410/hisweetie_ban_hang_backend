@@ -1,7 +1,7 @@
 import { PassThrough } from 'stream';
 import { Prisma } from '@prisma/client';
 import * as ExcelJS from 'exceljs';
-import { CashFlowsService } from './cashflows.service';
+import { CashFlowsService, invoiceInfoLines } from './cashflows.service';
 
 describe('CashFlowsService.findAll', () => {
   const prisma = {
@@ -222,6 +222,56 @@ describe('CashFlowsService.findAll', () => {
     expect(openingCall[0].where.amount).toEqual(range);
   });
 
+  it('kèm thông tin xuất hóa đơn của khách / NCC là người nộp nhận', async () => {
+    prisma.cashFlow.findMany.mockResolvedValue([
+      { id: 1, code: 'TT001', partnerType: 'C', partnerId: 5 },
+      { id: 2, code: 'PC002', partnerType: 'S', partnerId: 8 },
+      { id: 3, code: 'PC003', partnerType: null, partnerId: null },
+    ]);
+    const customer = {
+      id: 5,
+      code: 'KH5',
+      name: 'Khách 5',
+      type: 1,
+      organization: 'Công ty A',
+      invoiceBuyerName: null,
+      taxCode: '0101',
+      invoiceCccdCmnd: null,
+      invoiceAddress: '1 Lê Lợi',
+      invoiceEmail: 'a@a.vn',
+    };
+    const supplier = {
+      id: 8,
+      code: 'NCC8',
+      name: 'NCC 8',
+      organization: 'Công ty B',
+      taxCode: '0202',
+    };
+    prisma.customer.findMany.mockResolvedValue([customer]);
+    prisma.supplier.findMany.mockResolvedValue([supplier]);
+
+    const result = await service.findAll({ pageSize: 15, currentItem: 0 });
+
+    const customerSelect = prisma.customer.findMany.mock.calls[0][0].select;
+    expect(customerSelect).toMatchObject({
+      type: true,
+      organization: true,
+      invoiceBuyerName: true,
+      taxCode: true,
+      invoiceCccdCmnd: true,
+      invoiceAddress: true,
+      invoiceEmail: true,
+    });
+    expect(prisma.supplier.findMany.mock.calls[0][0].select).toMatchObject({
+      organization: true,
+      taxCode: true,
+    });
+    expect(result.data[0].customer).toEqual(customer);
+    expect(result.data[1].supplier).toEqual(supplier);
+    expect(result.data[2].customer).toBeNull();
+    expect(result.data[2].supplier).toBeNull();
+  });
+
   it.each([
     ['chỉ có "từ"', { minAmount: 200000 }, { gte: 200000 }],
     ['chỉ có "đến"', { maxAmount: 300000 }, { lte: 300000 }],
@@ -398,6 +448,150 @@ describe('CashFlowsService → mã phiếu liên quan (relatedCodes)', () => {
     expect(sheet.getRow(2).getCell(col).value).toBe('HD100\nHD101\nDH100');
     expect(sheet.getRow(2).getCell(col).alignment?.wrapText).toBe(true);
     expect(sheet.getRow(3).getCell(col).value).toBe('PN1\nPN2');
+  });
+});
+
+describe('invoiceInfoLines → thông tin xuất hóa đơn', () => {
+  const base = {
+    organization: null,
+    invoiceBuyerName: null,
+    taxCode: null,
+    invoiceCccdCmnd: null,
+    invoiceAddress: null,
+    invoiceEmail: null,
+  };
+
+  it('khách tổ chức: tên công ty rồi người mua, MST, địa chỉ, email', () => {
+    expect(
+      invoiceInfoLines('C', {
+        ...base,
+        type: 1,
+        organization: 'Công ty A',
+        invoiceBuyerName: 'Chị B',
+        taxCode: '0101',
+        invoiceCccdCmnd: '079', // tổ chức không hiện CCCD
+        invoiceAddress: ' 1 Lê Lợi ',
+        invoiceEmail: 'a@a.vn',
+      }),
+    ).toEqual([
+      'Công ty A',
+      'Người mua: Chị B',
+      'MST: 0101',
+      'Địa chỉ: 1 Lê Lợi',
+      'Email: a@a.vn',
+    ]);
+  });
+
+  it('khách cá nhân: tên người mua rồi MST, CCCD…; bỏ trường trống', () => {
+    expect(
+      invoiceInfoLines('C', {
+        ...base,
+        type: 0,
+        organization: 'Không hiện',
+        invoiceBuyerName: 'Anh C',
+        invoiceCccdCmnd: '079123',
+        invoiceEmail: '  ',
+      }),
+    ).toEqual(['Anh C', 'CCCD: 079123']);
+  });
+
+  it('NCC: tên công ty + MST; đối tượng khác hoặc thiếu bản ghi → rỗng', () => {
+    expect(
+      invoiceInfoLines('S', undefined, {
+        organization: 'Công ty D',
+        taxCode: '0303',
+      }),
+    ).toEqual(['Công ty D', 'MST: 0303']);
+    expect(invoiceInfoLines('C', undefined)).toEqual([]);
+    expect(invoiceInfoLines(null, { ...base, type: 1, taxCode: '1' })).toEqual(
+      [],
+    );
+  });
+});
+
+describe('CashFlowsService.exportOverview → cột Thông tin xuất hóa đơn', () => {
+  const findMany = () => jest.fn().mockResolvedValue([]);
+  const prisma = {
+    cashFlow: { findMany: findMany() },
+    returnOrder: { findMany: findMany() },
+    customer: { findMany: findMany() },
+    supplier: { findMany: findMany() },
+    payableAllocation: { findMany: findMany() },
+    $queryRaw: findMany(),
+  };
+  const service = new CashFlowsService(prisma as any, {} as any);
+
+  it('mỗi trường một dòng trong ô, ngay sau "Mã KH/NCC"', async () => {
+    const day = new Date('2026-12-01T00:00:00.000Z');
+    const row = (
+      id: number,
+      partnerType: string | null,
+      partnerId: number | null,
+    ) => ({
+      id,
+      code: `PT00${id}`,
+      transDate: day,
+      createdAt: day,
+      isReceipt: true,
+      amount: 100,
+      method: 'cash',
+      partnerType,
+      partnerId,
+    });
+    prisma.cashFlow.findMany.mockResolvedValue([
+      row(1, 'C', 5),
+      row(2, 'S', 8),
+      row(3, null, null),
+    ]);
+    prisma.customer.findMany.mockResolvedValue([
+      {
+        id: 5,
+        code: 'KH5',
+        type: 1,
+        organization: 'Công ty A',
+        invoiceBuyerName: null,
+        taxCode: '0101',
+        invoiceCccdCmnd: null,
+        invoiceAddress: '1 Lê Lợi',
+        invoiceEmail: null,
+      },
+    ]);
+    prisma.supplier.findMany.mockResolvedValue([
+      { id: 8, code: 'NCC8', organization: 'Công ty B', taxCode: '0202' },
+    ]);
+
+    const chunks: Buffer[] = [];
+    const res = new PassThrough();
+    res.on('data', (chunk: Buffer) => chunks.push(chunk));
+    const done = new Promise((resolve) => res.on('end', resolve));
+    await service.exportOverview({}, res as any, {
+      canViewOtherStaffData: true,
+    });
+    await done;
+
+    const workbook = new ExcelJS.Workbook();
+    await workbook.xlsx.load(Buffer.concat(chunks) as any);
+    const sheet = workbook.getWorksheet('Sổ quỹ tổng quan')!;
+    const headers = (sheet.getRow(1).values as unknown[]).slice(1);
+    const col = headers.indexOf('Thông tin xuất hóa đơn') + 1;
+    const cell = (r: number) => sheet.getRow(r).getCell(col);
+
+    expect(headers.indexOf('Thông tin xuất hóa đơn')).toBe(
+      headers.indexOf('Mã KH/NCC') + 1,
+    );
+    expect(prisma.customer.findMany.mock.calls[0][0].select).toMatchObject({
+      type: true,
+      taxCode: true,
+      invoiceAddress: true,
+    });
+    expect(cell(2).value).toBe('Công ty A\nMST: 0101\nĐịa chỉ: 1 Lê Lợi');
+    expect(cell(2).alignment?.wrapText).toBe(true);
+    expect(cell(3).value).toBe('Công ty B\nMST: 0202');
+    expect([null, '']).toContain(cell(4).value);
+    // Mã KH/NCC vẫn đúng sau khi đổi sang map theo bản ghi.
+    const codeCol = headers.indexOf('Mã KH/NCC') + 1;
+    expect(sheet.getRow(2).getCell(codeCol).value).toBe('KH5');
+    expect(sheet.getRow(3).getCell(codeCol).value).toBe('NCC8');
   });
 });
 

@@ -60,6 +60,19 @@ const VIP_GROUP_NAME = 'Khách VIP Cty';
 const CUSTOMER_TYPE_GROUPS = ['Khách chuỗi', 'Khách lẻ', 'Khách buôn'];
 /** Giá trị đại diện cho "trống" khi đếm khách (DISTINCTCOUNT của DAX tính BLANK là 1 giá trị). */
 const BLANK_KEY = '__blank__';
+
+/** Người bán (users.id) luôn bị loại khỏi mọi báo cáo Phân tích. */
+export const EXCLUDED_SELLER_IDS = [2];
+/** Điều kiện "người bán không bị loại" cho cột users.id (NULL = không có người bán → giữ). */
+export function notExcludedSeller(col: Prisma.Sql): Prisma.Sql {
+  return Prisma.sql`(${col} IS NULL OR ${col} NOT IN (${Prisma.join(EXCLUDED_SELLER_IDS)}))`;
+}
+/** Team của nhân viên không thuộc team sale nào (sổ bán hàng, Quản Trị). */
+export const OTHER_TEAM_NAME = '6.Khác';
+/** Phiếu trả được trừ: đã nhận hàng trả (2 = Nhập hàng trả, 4 = Hoàn thành). */
+export const RETURN_COUNTED_STATUS = [2, 4];
+/** Giá vốn hàng trả: bỏ tồn kho chi nhánh có mã KiotViet 631163 (Văn phòng Hà Nội). */
+const RETURN_COST_EXCLUDED_BRANCH_KIOT_ID = '631163';
 /**
  * Đánh dấu trong SQL: câu có dấu này chạy với enable_nestloop = off (chỉ trong
  * transaction của câu đó). baseCtes luôn gắn dấu này.
@@ -677,9 +690,18 @@ export class AnalyticsReportsService implements OnApplicationBootstrap {
   async baseCtes(
     q: AnalyticsBusinessQueryDto,
     dateCond: Prisma.Sql,
-    /** extraCustomers: câu SELECT mã khách cần thêm vào CTE cust (vd khách chỉ có phiếu trả). */
-    opts: { kpiRules?: boolean; extraCustomers?: Prisma.Sql } = {},
+    /**
+     * extraCustomers: câu SELECT mã khách cần thêm vào CTE cust (vd khách chỉ có phiếu trả).
+     * ledger: dùng "sổ bán hàng" chung (xem ledgerCtes) — returns: thêm CTE phiếu trả.
+     */
+    opts: {
+      kpiRules?: boolean;
+      extraCustomers?: Prisma.Sql;
+      ledger?: boolean;
+      returns?: boolean;
+    } = {},
   ): Promise<Prisma.Sql> {
+    if (opts.ledger) return this.ledgerCtes(q, dateCond, opts);
     const lake = await this.dataLakeReady();
     const kpi = opts.kpiRules ? await this.kpiRules() : KPI_RULES_OFF;
     const teamCond = q.saleTeamId
@@ -821,6 +843,334 @@ export class AnalyticsReportsService implements OnApplicationBootstrap {
   }
 
   /**
+   * "Sổ bán hàng" chung của nhóm Kinh Doanh (Tổng Quan, Sản Phẩm, Khách Hàng, Lợi Nhuận, ĐLCL…).
+   * Cùng tên CTE với baseCtes (prod, seller, inv_all, inv_rng, inv_raw, cust, invx, line_raw,
+   * line) và giữ các cột cũ — chỉ thêm cột — nên nơi gọi chỉ cần bật { ledger: true }.
+   * Khác cách cũ:
+   *  • Không bỏ hoá đơn: mọi người bán (trừ EXCLUDED_SELLER_IDS); nhân viên không thuộc team
+   *    sale → team 0 "6.Khác". Từ 01/11/2026 hoá đơn khớp quy tắc KPI tính cho dòng KPI (team
+   *    của nhân viên gắn dòng); không khớp → người bán + team của họ. Giữ hoá đơn không có khách.
+   *  • Phạm vi là bộ lọc: q.productTypes (loại hàng), q.excludeInternal (mặc định bật: bỏ
+   *    khách / nhân viên trong analytics_management_exclusions), q.channel, q.saleTeamId (0 = Khác).
+   *  • Tiền hoá đơn (invx.total) = tổng tiền các dòng hàng còn hoạt động thuộc phạm vi loại hàng
+   *    (ROUND từng dòng, trước giảm giá hoá đơn); hoá đơn không còn dòng nào trong phạm vi bị bỏ.
+   *  • Dòng hàng có thêm: gross (sl × giá), line_disc (giảm giá dòng), disc_alloc (giảm giá hoá
+   *    đơn chia theo tiền dòng), cost (giá vốn lúc bán từ thẻ kho; thiếu thì giá vốn hiện tại =
+   *    MAX tồn kho các chi nhánh), team / người bán / kênh.
+   *  • returns: ret_raw / ret_line = dòng phiếu trả đã nhận hàng (RETURN_COUNTED_STATUS), ngày =
+   *    ngày nhận hàng trả (thiếu thì ngày tạo); dòng gắn hoá đơn chỉ tính khi hoá đơn đó có
+   *    trong sổ (inv_all), team / kênh / nội bộ theo hoá đơn gốc (không có → người tạo phiếu).
+   */
+  private async ledgerCtes(
+    q: AnalyticsBusinessQueryDto,
+    dateCond: Prisma.Sql,
+    opts: { extraCustomers?: Prisma.Sql; returns?: boolean },
+  ): Promise<Prisma.Sql> {
+    const lake = await this.dataLakeReady();
+    const kpi = await this.kpiRules();
+    const kpiOn = kpiRulesOn(kpi);
+    const today = todayVn();
+    const ok = (col: Prisma.Sql) =>
+      Prisma.sql`(lower(COALESCE(${col}, '')) <> lower('Đã hủy'))`;
+    const other = OTHER_TEAM_NAME;
+
+    // Lọc hoá đơn (và phiếu trả) theo team / kênh / nội bộ — sau khi đã xác định team.
+    const invConds: Prisma.Sql[] = [];
+    if (q.saleTeamId !== undefined && q.saleTeamId !== null)
+      invConds.push(Prisma.sql`x.team_id = ${q.saleTeamId}`);
+    if (q.channel) invConds.push(Prisma.sql`x.channel = ${q.channel}`);
+    if (q.excludeInternal !== false)
+      invConds.push(Prisma.sql`NOT x.is_internal`);
+    const invAnd = invConds.length
+      ? Prisma.sql`AND ${Prisma.join(invConds, ' AND ')}`
+      : Prisma.empty;
+
+    const custConds: Prisma.Sql[] = [];
+    if (q.parentName)
+      custConds.push(Prisma.sql`cu.parent_name = ${q.parentName}`);
+    if (q.region) custConds.push(Prisma.sql`cu.region = ${q.region}`);
+    if (q.customerGroupId) {
+      custConds.push(Prisma.sql`EXISTS (SELECT 1 FROM customer_group_details g
+        WHERE g."customerId" = cu.id AND g."customerGroupId" = ${q.customerGroupId})`);
+    }
+    const custAnd = custConds.length
+      ? Prisma.sql`AND ${Prisma.join(custConds, ' AND ')}`
+      : Prisma.empty;
+
+    // Phạm vi loại hàng (pr = prod).
+    const types = (q.productTypes ?? []).filter(Boolean);
+    const scope = types.length
+      ? Prisma.sql`lower(COALESCE(pr.product_type, '')) IN (${Prisma.join(
+          types.map((t) => Prisma.sql`lower(${t})`),
+        )})`
+      : Prisma.sql`true`;
+
+    const prodConds: Prisma.Sql[] = [];
+    if (q.productGroup)
+      prodConds.push(Prisma.sql`pr.group2026 = ${q.productGroup}`);
+    if (q.visualProductGroup)
+      prodConds.push(Prisma.sql`pr.visual_group = ${q.visualProductGroup}`);
+    const prodWhere = prodConds.length
+      ? Prisma.sql`WHERE ${Prisma.join(prodConds, ' AND ')}`
+      : Prisma.empty;
+
+    // Từ 01/11/2026: dòng KPI khớp hoá đơn (kpi_own) quyết định người / team được tính.
+    const kpiCtes = kpiOn ? Prisma.sql`${kpiOwnerCtes(kpi)},` : Prisma.empty;
+    const kpiJoin = kpiOn
+      ? Prisma.sql`LEFT JOIN kpi_own ko ON ko.invoice_id = i.id
+        LEFT JOIN kpi_unit ku ON ku.id = ko.unit_id`
+      : Prisma.empty;
+    const teamCols = kpiOn
+      ? Prisma.sql`
+          CASE WHEN ku.id IS NOT NULL THEN COALESCE(ku.team_id, 0) ELSE COALESCE(s.team_id, 0) END AS team_id,
+          CASE WHEN ku.id IS NOT NULL THEN COALESCE(ku.team_name, ${other}) ELSE COALESCE(s.team_name, ${other}) END AS team_name,
+          COALESCE(ku.name, s.owner_name) AS owner_name`
+      : Prisma.sql`
+          COALESCE(s.team_id, 0) AS team_id, COALESCE(s.team_name, ${other}) AS team_name,
+          s.owner_name`;
+
+    const oldInvoices = lake
+      ? Prisma.sql`
+        UNION ALL
+        SELECT NULL::int AS id, o.code, (o."purchaseDate" + interval '7 hour')::date AS d,
+               ROUND(COALESCE(o.total, 0))::float8 AS total, ${ok(Prisma.sql`o."statusValue"`)} AS ok,
+               c.code AS customer_code, false AS is_new,
+               COALESCE(s.team_id, 0), COALESCE(s.team_name, ${other}), s.owner_name,
+               COALESCE(o.discount, 0)::float8, COALESCE(ch.group_source, 'Other'),
+               (COALESCE(s.is_internal, false) OR ec.code IS NOT NULL)
+        FROM data_lake.invoice o
+        LEFT JOIN seller_kiot s ON s.kiot_viet_id::text = o."soldById"
+        LEFT JOIN customers c ON c.code = o."customerCode"
+        LEFT JOIN lg_excl_cust ec ON ec.code = c.code
+        LEFT JOIN chan ch ON ch.id = COALESCE(o."saleChannelId", 1)
+        WHERE o.status <> 2 AND ${ACTIVE_CUSTOMER}
+          AND COALESCE(o."soldById", '') NOT IN (
+            SELECT u.kiot_viet_id::text FROM users u
+            WHERE u.id IN (${Prisma.join(EXCLUDED_SELLER_IDS)}) AND u.kiot_viet_id IS NOT NULL)`
+      : Prisma.empty;
+    const oldLines = lake
+      ? Prisma.sql`
+        UNION ALL
+        SELECT false, NULL::int, x.code, p.id, od."productCode",
+               COALESCE(od.quantity, 0)::float8, COALESCE(od.price, 0)::float8, COALESCE(od.discount, 0)::float8
+        FROM data_lake.invoice_detail od
+        JOIN inv_rng x ON NOT x.is_new AND x.code = od."invoiceCode"
+        LEFT JOIN products p ON p.code = od."productCode"
+        WHERE ${ACTIVE_PRODUCT}`
+      : Prisma.empty;
+
+    const retDate = Prisma.sql`(COALESCE(ro."confirmedAt", ro."createdAt") + interval '7 hour')::date`;
+    const returns = opts.returns
+      ? Prisma.sql`
+      ret_raw AS MATERIALIZED (
+        SELECT x.* FROM (
+          SELECT ro.id AS return_id, ro.code AS return_code, ${retDate} AS d,
+                 COALESCE(c.code, ia.customer_code) AS customer_code,
+                 COALESCE(p.code, rd."productCode") AS product_code,
+                 COALESCE(rd."confirmedQuantity", 0)::float8 AS quantity,
+                 COALESCE(rd."returnPrice", 0)::float8 AS price,
+                 COALESCE(rd."invoiceId", ro."invoiceId") AS link_id, ia.id AS invoice_id,
+                 COALESCE(ia.team_id, rs.team_id, 0) AS team_id,
+                 COALESCE(ia.team_name, rs.team_name, ${other}) AS team_name,
+                 COALESCE(ia.owner_name, rs.owner_name) AS owner_name,
+                 COALESCE(ia.channel, 'Direct Selling') AS channel,
+                 (COALESCE(ia.is_internal, rs.is_internal, false) OR ec.code IS NOT NULL) AS is_internal
+          FROM return_orders ro
+          JOIN return_order_details rd ON rd."returnOrderId" = ro.id
+          LEFT JOIN customers c ON c.id = ro."customerId"
+          LEFT JOIN products p ON p.id = rd."productId"
+          LEFT JOIN inv_all ia ON ia.is_new AND ia.id = COALESCE(rd."invoiceId", ro."invoiceId")
+          LEFT JOIN seller rs ON rs.user_id = ro."createdBy"
+          LEFT JOIN lg_excl_cust ec ON ec.code = COALESCE(c.code, ia.customer_code)
+          WHERE ro.status IN (${Prisma.join(RETURN_COUNTED_STATUS)})
+            AND ${ACTIVE_CUSTOMER} AND ${ACTIVE_PRODUCT}
+        ) x
+        WHERE (x.link_id IS NULL OR x.invoice_id IS NOT NULL)
+          AND x.d >= ${CALENDAR_START}::date AND x.d <= ${today}::date AND ${dateCond} ${invAnd}
+      ),`
+      : Prisma.empty;
+
+    const custSrc = [
+      Prisma.sql`SELECT customer_code FROM inv_raw WHERE customer_code IS NOT NULL`,
+      ...(opts.returns
+        ? [
+            Prisma.sql`SELECT customer_code FROM ret_raw WHERE customer_code IS NOT NULL`,
+          ]
+        : []),
+      ...(opts.extraCustomers ? [opts.extraCustomers] : []),
+    ];
+    const retLine = opts.returns
+      ? Prisma.sql`,
+      ret_line AS (
+        SELECT x.return_id, x.return_code, x.d, x.customer_code, x.product_code, x.invoice_id,
+               x.team_id, x.team_name, x.owner_name, x.channel,
+               ROUND(x.quantity)::float8 AS quantity, ROUND(x.price)::float8 AS price,
+               ROUND(x.quantity * x.price)::float8 AS amount,
+               ROUND(x.quantity) * COALESCE(pc.return_cost_price, 0) AS cost,
+               cu.parent_name, cu.customer_type, cu.is_vip, cu.region,
+               pr.product_type, pr.brand, pr.category, pr.group2026, pr.visual_group
+        FROM ret_raw x
+        LEFT JOIN cust cu ON cu.code = x.customer_code
+        LEFT JOIN prod pr ON pr.code = x.product_code
+        LEFT JOIN lg_pcost pc ON pc.code = x.product_code
+        WHERE ${scope} ${custAnd}
+      )`
+      : Prisma.empty;
+
+    // Luôn tắt nested loop cho câu dựng trên sổ (xem NESTLOOP_OFF_MARK).
+    const mark = Prisma.raw(NESTLOOP_OFF_MARK);
+
+    return Prisma.sql`
+      ${mark}
+      ${this.prodCte()},
+      ${kpiCtes}
+      lg_excl AS (
+        SELECT kind, code FROM analytics_management_exclusions WHERE is_active
+      ),
+      lg_excl_cust AS (SELECT DISTINCT code FROM lg_excl WHERE kind = 'customer'),
+      ${this.saleChannelCte()},
+      seller AS (
+        SELECT DISTINCT ON (u.id) u.id AS user_id, u.kiot_viet_id,
+               t.id AS team_id, t.name AS team_name, u.name AS owner_name,
+               (u.id::text IN (SELECT code FROM lg_excl WHERE kind = 'seller')) AS is_internal
+        FROM users u
+        LEFT JOIN analytics_sale_team_members m ON m.user_id = u.id
+        LEFT JOIN analytics_sale_teams t ON t.id = m.team_id AND t.is_sale
+        WHERE ${notExcludedSeller(Prisma.raw('u.id'))}
+        ORDER BY u.id, (t.id IS NULL), t.id
+      ),
+      seller_kiot AS (
+        SELECT DISTINCT ON (kiot_viet_id) * FROM seller
+        WHERE kiot_viet_id IS NOT NULL ORDER BY kiot_viet_id, user_id
+      ),
+      inv_all AS (
+        SELECT i.id, i.code, (i."purchaseDate" + interval '7 hour')::date AS d,
+               ROUND(COALESCE(i."totalAmount", 0))::float8 AS total, ${ok(Prisma.sql`i."statusValue"`)} AS ok,
+               c.code AS customer_code, true AS is_new,
+               ${teamCols},
+               COALESCE(i.discount, 0)::float8 AS discount,
+               COALESCE(ch.group_source, 'Other') AS channel,
+               (COALESCE(s.is_internal, false) OR ec.code IS NOT NULL) AS is_internal
+        FROM invoices i
+        LEFT JOIN seller s ON s.user_id = i."soldById"
+        LEFT JOIN customers c ON c.id = i."customerId"
+        LEFT JOIN lg_excl_cust ec ON ec.code = c.code
+        LEFT JOIN chan ch ON ch.id = COALESCE(i."saleChannelId", 1)
+        ${kpiJoin}
+        WHERE i.status <> 2 AND ${ACTIVE_CUSTOMER} AND ${notExcludedSeller(Prisma.raw('i."soldById"'))}
+        ${oldInvoices}
+      ),
+      inv_rng AS (
+        SELECT * FROM inv_all x
+        WHERE x.d >= ${CALENDAR_START}::date AND x.d <= ${today}::date AND ${dateCond} ${invAnd}
+      ),
+      lg_line0 AS (
+        SELECT true AS is_new, x.id AS invoice_id, x.code, d."productId" AS product_id,
+               p.code AS product_code,
+               COALESCE(d.quantity, 0)::float8 AS quantity, COALESCE(d.price, 0)::float8 AS price,
+               COALESCE(d.discount, 0)::float8 AS discount
+        FROM invoice_details d
+        JOIN inv_rng x ON x.is_new AND x.id = d."invoiceId"
+        LEFT JOIN products p ON p.id = d."productId"
+        WHERE ${ACTIVE_PRODUCT}
+        ${oldLines}
+      ),
+      lg_line1 AS MATERIALIZED (
+        SELECT l.*, ROUND(l.quantity * l.price - l.quantity * l.discount)::float8 AS sub_total,
+               ${scope} AS in_scope
+        FROM lg_line0 l
+        LEFT JOIN prod pr ON pr.code = l.product_code
+      ),
+      lg_tot AS (
+        SELECT is_new, code, SUM(sub_total) AS total_all,
+               SUM(sub_total) FILTER (WHERE in_scope) AS total_scope,
+               COUNT(*) FILTER (WHERE in_scope) AS n_scope
+        FROM lg_line1 GROUP BY is_new, code
+      ),
+      inv_raw AS (
+        SELECT x.id, x.code, x.d, COALESCE(t.total_scope, 0)::float8 AS total, x.ok,
+               x.customer_code, x.is_new, x.team_id, x.team_name, x.owner_name,
+               x.discount, x.channel, x.is_internal, COALESCE(t.total_all, 0)::float8 AS lines_total
+        FROM inv_rng x
+        JOIN lg_tot t ON t.is_new = x.is_new AND t.code = x.code
+        WHERE t.n_scope > 0
+      ),
+      ${returns}
+      ${this.custCte(Prisma.sql`c.code IN (${Prisma.join(custSrc, ' UNION ')})`)},
+      invx AS (
+        SELECT x.*, cu.parent_name, cu.customer_type, cu.is_vip, cu.region
+        FROM inv_raw x
+        LEFT JOIN cust cu ON cu.code = x.customer_code
+        WHERE true ${custAnd}
+      ),
+      lg_cost AS (
+        SELECT g."refId" AS invoice_id, g."productId" AS product_id,
+               SUM(-g.quantity * g."costPrice") / NULLIF(SUM(-g.quantity), 0) AS unit_cost
+        FROM inventory_logs g
+        WHERE g."refType" = 'invoice' AND g."costPrice" > 0 AND g.quantity < 0
+          AND g."refId" IN (SELECT id FROM invx WHERE is_new)
+        GROUP BY g."refId", g."productId"
+      ),
+      ${this.productCostCte('lg_pcost')},
+      line_raw AS (
+        SELECT x.code, x.d, x.ok, x.customer_code, x.parent_name, x.customer_type, x.is_vip,
+               l.product_code, l.quantity, l.sub_total,
+               ROUND(l.quantity * l.price)::float8 AS gross,
+               ROUND(l.quantity * l.discount)::float8 AS line_disc,
+               (CASE WHEN x.lines_total > 0 THEN x.discount * l.sub_total / x.lines_total ELSE 0 END)::float8 AS disc_alloc,
+               (ROUND(l.quantity) * COALESCE(lc.unit_cost, pc.cost_price, 0))::float8 AS cost,
+               x.id AS invoice_id, x.is_new, x.team_id, x.team_name, x.owner_name, x.channel, x.region
+        FROM lg_line1 l
+        JOIN invx x ON x.is_new = l.is_new AND x.code = l.code
+        LEFT JOIN lg_cost lc ON lc.invoice_id = l.invoice_id AND lc.product_id = l.product_id
+        LEFT JOIN lg_pcost pc ON pc.code = l.product_code
+        WHERE l.in_scope
+      ),
+      line AS (
+        SELECT l.code, l.d, l.ok, l.customer_code, l.parent_name, l.customer_type, l.is_vip,
+               ROUND(l.quantity)::float8 AS quantity, l.sub_total,
+               pr.product_type, pr.brand, pr.category, pr.group2026, pr.visual_group,
+               l.product_code, l.gross, l.line_disc, l.disc_alloc, l.cost,
+               l.team_id, l.team_name, l.owner_name, l.channel, l.region
+        FROM line_raw l
+        LEFT JOIN prod pr ON pr.code = l.product_code
+        ${prodWhere}
+      )${retLine}`;
+  }
+
+  /** dim_sale_channel: kênh bán POS → nhóm Direct Selling / Online / Other (theo tên kênh). */
+  saleChannelCte(): Prisma.Sql {
+    return Prisma.sql`
+      chan AS (
+        SELECT sc.id,
+          CASE
+            WHEN sc.id = 1 OR lower(sc.name) = lower('Bán trực tiếp') THEN 'Direct Selling'
+            WHEN lower(sc.name) ~ '(shopee|tiktok|facebook|lazada|instagram|website)' THEN 'Online'
+            ELSE 'Other'
+          END AS group_source
+        FROM sale_channels sc
+      )`;
+  }
+
+  /**
+   * Giá vốn hiện tại theo mã hàng: cost_price = MAX giá vốn tồn kho các chi nhánh;
+   * return_cost_price = như trên nhưng bỏ chi nhánh RETURN_COST_EXCLUDED_BRANCH_KIOT_ID.
+   */
+  productCostCte(name: string): Prisma.Sql {
+    return Prisma.sql`
+      ${Prisma.raw(name)} AS (
+        SELECT p.code, MAX(iv.cost)::float8 AS cost_price,
+               MAX(iv.cost) FILTER (
+                 WHERE COALESCE(b.kiot_viet_id::text, '') <> ${RETURN_COST_EXCLUDED_BRANCH_KIOT_ID}
+               )::float8 AS return_cost_price
+        FROM inventories iv
+        JOIN products p ON p.id = iv."productId"
+        LEFT JOIN branches b ON b.id = iv."branchId"
+        GROUP BY p.code
+      )`;
+  }
+
+  /**
    * CTE inact_new / inact_old: theo từng hoá đơn của CTE `rng` (cột id, code, is_new) —
    * tiền + số dòng của sản phẩm ngừng hoạt động và tổng số dòng hàng.
    */
@@ -953,7 +1303,7 @@ export class AnalyticsReportsService implements OnApplicationBootstrap {
     }
     const rows = await this.q<(AggRow & { src: string; win: string })[]>(
       Prisma.sql`
-      WITH ${await this.baseCtes(q, anyDate, { kpiRules: true })}
+      WITH ${await this.baseCtes(q, anyDate, { ledger: true })}
       ${Prisma.join(parts, ' UNION ALL ')}`,
     );
     const pickRows = (src: string, win: string) =>

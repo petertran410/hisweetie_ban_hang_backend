@@ -92,6 +92,76 @@ export interface CashFlowRelatedCode {
   code: string;
 }
 
+/** Trường xuất hóa đơn của khách / NCC (cột "Thông tin xuất hóa đơn"). */
+const CUSTOMER_INVOICE_INFO_SELECT = {
+  type: true,
+  organization: true,
+  invoiceBuyerName: true,
+  taxCode: true,
+  invoiceCccdCmnd: true,
+  invoiceAddress: true,
+  invoiceEmail: true,
+} as const;
+const SUPPLIER_INVOICE_INFO_SELECT = {
+  organization: true,
+  taxCode: true,
+} as const;
+
+type CustomerInvoiceInfo = {
+  type: number;
+  organization: string | null;
+  invoiceBuyerName: string | null;
+  taxCode: string | null;
+  invoiceCccdCmnd: string | null;
+  invoiceAddress: string | null;
+  invoiceEmail: string | null;
+};
+type SupplierInvoiceInfo = {
+  organization: string | null;
+  taxCode: string | null;
+};
+
+/**
+ * Thông tin xuất hóa đơn của người nộp/nhận, mỗi phần tử 1 dòng — cùng luật với
+ * cột trên bảng sổ quỹ (`InvoiceInfoCell`) và thẻ "Thông tin xuất hóa đơn" của
+ * khách (tổ chức: tên công ty; cá nhân: tên người mua) / NCC. Bỏ trường trống;
+ * đối tượng khác → [].
+ */
+export function invoiceInfoLines(
+  partnerType: string | null | undefined,
+  customer?: CustomerInvoiceInfo | null,
+  supplier?: SupplierInvoiceInfo | null,
+): string[] {
+  let title: string | null = null;
+  let details: Array<[string, string | null]> = [];
+  if (partnerType === 'C' && customer) {
+    const isOrg = Number(customer.type) === 1;
+    title = isOrg ? customer.organization : customer.invoiceBuyerName;
+    details = isOrg
+      ? [
+          ['Người mua', customer.invoiceBuyerName],
+          ['MST', customer.taxCode],
+          ['Địa chỉ', customer.invoiceAddress],
+          ['Email', customer.invoiceEmail],
+        ]
+      : [
+          ['MST', customer.taxCode],
+          ['CCCD', customer.invoiceCccdCmnd],
+          ['Địa chỉ', customer.invoiceAddress],
+          ['Email', customer.invoiceEmail],
+        ];
+  } else if (partnerType === 'S' && supplier) {
+    title = supplier.organization;
+    details = [['MST', supplier.taxCode]];
+  }
+  return [
+    ...(title?.trim() ? [title.trim()] : []),
+    ...details.flatMap(([label, value]) =>
+      value?.trim() ? [`${label}: ${value.trim()}`] : [],
+    ),
+  ];
+}
+
 @Injectable()
 export class CashFlowsService {
   constructor(
@@ -1011,16 +1081,27 @@ export class CashFlowsService {
     ];
 
     const [customers, suppliers, debtOffsetGroups, relatedCodesMap] = await Promise.all([
+      // Kèm thông tin xuất hóa đơn của người nộp/nhận (cột "Thông tin xuất HĐ").
       customerIds.length
         ? this.prisma.customer.findMany({
             where: { id: { in: customerIds } },
-            select: { id: true, code: true, name: true },
+            select: {
+              id: true,
+              code: true,
+              name: true,
+              ...CUSTOMER_INVOICE_INFO_SELECT,
+            },
           })
         : Promise.resolve([]),
       supplierIds.length
         ? this.prisma.supplier.findMany({
             where: { id: { in: supplierIds } },
-            select: { id: true, code: true, name: true },
+            select: {
+              id: true,
+              code: true,
+              name: true,
+              ...SUPPLIER_INVOICE_INFO_SELECT,
+            },
           })
         : Promise.resolve([]),
       cashFlowIds.length
@@ -3679,6 +3760,7 @@ export class CashFlowsService {
       { header: 'Nhóm thu/chi', key: 'cashFlowGroupName', width: 20 },
       { header: 'Người nộp/nhận', key: 'partnerName', width: 22 },
       { header: 'Mã KH/NCC', key: 'partnerCode', width: 16 },
+      { header: 'Thông tin xuất hóa đơn', key: 'invoiceInfo', width: 40 },
       { header: 'Số điện thoại', key: 'contactNumber', width: 14 },
       { header: 'Giá trị', key: 'amount', width: 16 },
       { header: 'Hình thức TT', key: 'method', width: 14 },
@@ -3752,33 +3834,32 @@ export class CashFlowsService {
         customerIds.length
           ? this.prisma.customer.findMany({
               where: { id: { in: customerIds } },
-              select: { id: true, code: true },
+              select: { id: true, code: true, ...CUSTOMER_INVOICE_INFO_SELECT },
             })
           : Promise.resolve([]),
         supplierIds.length
           ? this.prisma.supplier.findMany({
               where: { id: { in: supplierIds } },
-              select: { id: true, code: true },
+              select: { id: true, code: true, ...SUPPLIER_INVOICE_INFO_SELECT },
             })
           : Promise.resolve([]),
         this.getRelatedCodesByCashFlow(batch),
       ]);
 
-      const customerCodeMap = new Map(
-        customers.map((c) => [c.id, c.code] as const),
-      );
-      const supplierCodeMap = new Map(
-        suppliers.map((s) => [s.id, s.code] as const),
-      );
+      const customerMap = new Map(customers.map((c) => [c.id, c] as const));
+      const supplierMap = new Map(suppliers.map((s) => [s.id, s] as const));
 
       for (const cf of batch) {
         stt++;
-        const partnerCode =
+        const customer =
           cf.partnerType === 'C' && cf.partnerId
-            ? (customerCodeMap.get(cf.partnerId) ?? '')
-            : cf.partnerType === 'S' && cf.partnerId
-              ? (supplierCodeMap.get(cf.partnerId) ?? '')
-              : '';
+            ? customerMap.get(cf.partnerId)
+            : undefined;
+        const supplier =
+          cf.partnerType === 'S' && cf.partnerId
+            ? supplierMap.get(cf.partnerId)
+            : undefined;
+        const partnerCode = customer?.code ?? supplier?.code ?? '';
         const row = sheet.addRow({
           stt,
           branchName: cf.branch?.name ?? '',
@@ -3793,6 +3874,12 @@ export class CashFlowsService {
           cashFlowGroupName: cf.cashFlowGroup?.name ?? '',
           partnerName: cf.partnerName ?? '',
           partnerCode,
+          // Mỗi trường một dòng trong ô, giống cột trên bảng.
+          invoiceInfo: invoiceInfoLines(
+            cf.partnerType,
+            customer,
+            supplier,
+          ).join('\n'),
           contactNumber: cf.contactNumber ?? '',
           amount: Number(cf.amount),
           method: cf.method ?? '',
@@ -3803,10 +3890,9 @@ export class CashFlowsService {
           statusValue: cf.statusValue ?? '',
           creatorName: cf.creator?.name ?? '',
         });
-        row.getCell('relatedCodes').alignment = {
-          wrapText: true,
-          vertical: 'top',
-        };
+        for (const key of ['relatedCodes', 'invoiceInfo']) {
+          row.getCell(key).alignment = { wrapText: true, vertical: 'top' };
+        }
         row.commit();
       }
 

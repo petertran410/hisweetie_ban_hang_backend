@@ -65,6 +65,8 @@ export const KD_CUSTOMER_SECTIONS = [
   'repeat',
   'churn',
   'demand',
+  /** Theo dõi nhóm khách: doanh số · lợi nhuận · công nợ theo tài khoản của 1 nhóm khách. */
+  'accounts',
 ] as const;
 export type KdCustomerSection = (typeof KD_CUSTOMER_SECTIONS)[number];
 
@@ -223,21 +225,6 @@ export class KdVisualTargetUpdateDto {
   @Type(() => Number)
   @Min(0)
   kpiValue!: number;
-}
-
-export class KdCustomerKeyDto {
-  @IsString()
-  @IsNotEmpty()
-  customerCode!: string;
-
-  @IsOptional()
-  @IsBoolean()
-  isVip?: boolean;
-}
-
-export class KdCustomerKeyUpdateDto {
-  @IsBoolean()
-  isVip!: boolean;
 }
 
 export class KdJamFlavorDto {

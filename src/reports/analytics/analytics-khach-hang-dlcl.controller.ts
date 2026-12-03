@@ -76,14 +76,6 @@ export class AnalyticsKhachHangDlclController {
     return this.service.getBienThuongMai(q);
   }
 
-  @Get('chi-tiet')
-  @ApiOperation({
-    summary: 'Chi Tiết: theo nhóm khách, xu hướng, khách × hàng × tháng/tuần',
-  })
-  getChiTiet(@Query() q: AnalyticsDlclQueryDto) {
-    return this.service.getChiTiet(q);
-  }
-
   @Get('xuat-data')
   @ApiOperation({
     summary: 'Xuất Data (> 12 tháng): khách cha × hàng × năm-tháng',

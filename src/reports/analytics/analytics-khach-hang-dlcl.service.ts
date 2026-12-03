@@ -10,6 +10,8 @@ import {
   rangeDaysJoin,
   ACTIVE_CUSTOMER,
   ACTIVE_PRODUCT,
+  notExcludedSeller,
+  RETURN_COUNTED_STATUS,
 } from '../analytics-reports.service';
 import { AnalyticsAxis, AnalyticsBusinessQueryDto } from '../dto';
 import {
@@ -74,10 +76,10 @@ const DETAIL_COLUMNS = [
   'free',
   'parentName',
   'representative',
+  /** Giảm giá hóa đơn chia về dòng hàng theo tỷ lệ tiền hàng (cộng các dòng = giảm giá của hóa đơn). */
+  'invoiceDiscount',
 ] as const;
 const INTERNAL_PROGRAM = 'internal';
-/** Phiếu trả đã nhận hàng (STOCK_RECEIVED, COMPLETED) — như Báo cáo Khách hàng. */
-const RETURN_COUNTED_STATUS = [2, 4];
 /** Danh sách đại lý của chương trình này cũng là bảng người đại diện (gộp khách). */
 const REP_PROGRAM = 'lermao';
 
@@ -290,19 +292,19 @@ export class AnalyticsKhachHangDlclService {
     // (CONTAINSSTRING của DAX: mã khách CHỨA chuỗi, không phân biệt hoa thường).
     // Sản lượng cộng dồn được nên cộng theo đại lý không sai số.
     const ctes = await this.ctes(q, this.base.periodCond(p), { program });
-    const rows = await this.prisma.$queryRaw<
+    const rows = await this.base.q<
       {
         code: string;
         category: string | null;
         product: string | null;
         v: number;
       }[]
-    >`
+    >(Prisma.sql`
       WITH ${ctes}
       SELECT COALESCE(x.customer_code, '') AS code, x.category, x.product_name AS product,
              COALESCE(SUM(x.quantity), 0)::float8 AS v
       FROM ln x
-      GROUP BY 1, 2, 3`;
+      GROUP BY 1, 2, 3`);
 
     const matchers = selected.map((d) => {
       const pats = d.customerCodes
@@ -386,7 +388,7 @@ export class AnalyticsKhachHangDlclService {
       const ctes = await this.ctes(q, this.base.periodCond(p), opts);
       return {
         ...this.periodInfo(p, q),
-        ...(await this.rowInvoices(ctes, p, 'repParent', q.invoicesOf)),
+        ...(await this.rowInvoices(ctes, p, 'repParent', q.invoicesOf, true)),
       };
     }
     const pf = this.productFiltered(q, opts);
@@ -477,7 +479,7 @@ export class AnalyticsKhachHangDlclService {
       const ctes = await this.ctes(q, this.base.periodCond(p), opts);
       return {
         ...this.periodInfo(p, q),
-        ...(await this.rowInvoices(ctes, p, 'repCustomer', q.invoicesOf)),
+        ...(await this.rowInvoices(ctes, p, 'repCustomer', q.invoicesOf, true)),
       };
     }
     const pf = this.productFiltered(q, opts);
@@ -567,7 +569,7 @@ export class AnalyticsKhachHangDlclService {
       const ctes = await this.ctes(q, this.base.periodCond(p), opts);
       return {
         ...this.periodInfo(p, q),
-        ...(await this.rowInvoices(ctes, p, 'repParent', q.invoicesOf)),
+        ...(await this.rowInvoices(ctes, p, 'repParent', q.invoicesOf, true)),
       };
     }
     const pf = this.productFiltered(q, opts);
@@ -676,104 +678,6 @@ export class AnalyticsKhachHangDlclService {
         line,
         rows: [0, 1],
         measures: ['amount', 'general', 'diff', 'margin'],
-      }),
-    };
-  }
-
-  // ─────────────────────────────────────────────────────────────────────────
-  // Chi Tiết: bảng theo nhóm khách, xu hướng so cùng kỳ, tổng hợp khách × hàng × tháng/tuần
-  // ─────────────────────────────────────────────────────────────────────────
-  async getChiTiet(q: AnalyticsDlclQueryDto) {
-    const p = this.periodOf(q);
-    const axis: AnalyticsAxis = q.axis ?? 'month';
-    const mode = q.columns ?? 'month';
-    if (!p)
-      return {
-        ...this.periodInfo(p, q),
-        axis,
-        mode,
-        byType: null,
-        trend: [],
-        pivot: null,
-      };
-    const metric = q.metric ?? 'amount';
-    const pf = this.productFiltered(q, {});
-    const month = this.monthGrid(q.year, p);
-    const grid = mode === 'week' ? this.weekGrid(q.year, p) : month;
-    const measures: PivotMeasure[] =
-      mode === 'week' ? ['value'] : ['value', 'mom'];
-    const allBuckets =
-      mode === 'week' ? [...grid.buckets, ...month.buckets] : grid.buckets;
-    const ctes = await this.ctes(q, this.bucketSql(allBuckets).cond, {});
-    const need = needFor(metric);
-    // Mở rộng 1 khách cha: chỉ trả các hàng con (sản phẩm) của khách đó.
-    if (q.expand !== undefined) {
-      return {
-        children: await this.expandParent(
-          ctes,
-          grid,
-          metric,
-          pf,
-          measures,
-          q.expand,
-        ),
-      };
-    }
-    const sameYear = this.base.sameYearRanges(p, q.year, axis);
-    const periodB = this.periodBuckets(month);
-    const src = pf || metric === 'quantity' ? 'line' : 'inv';
-    const [[line, inv, trend, typeInv, typeLine], newCustomers, prevTrend] =
-      await Promise.all([
-        this.cubes(ctes, [
-          { src: 'line', dims: ['parent', null], buckets: grid.buckets, need },
-          { src: 'inv', dims: ['parent', null], buckets: grid.buckets, need },
-          { src, dims: [axis], buckets: periodB, need },
-          {
-            src: 'inv',
-            dims: ['ctype'],
-            buckets: periodB,
-            need: { orders: true, customers: true },
-          },
-          { src: 'line', dims: ['ctype'], buckets: periodB, need: {} },
-        ]),
-        this.newCustomersByType(ctes, p),
-        // switch_dynamics_metrics_sameYear: mỗi điểm trục có khoảng ngày "năm trước" riêng.
-        this.ctes(q, this.base.rangeSql(sameYear).cond, {}).then((c) =>
-          this.cubes(c, [
-            {
-              src,
-              dims: [],
-              buckets: sameYear.map((r) => ({
-                k: String(r.k),
-                from: r.from,
-                to: r.to,
-              })),
-              need,
-            },
-          ]),
-        ),
-      ]);
-    const prevTot = prevTrend[0].get(this.totalKey(prevTrend[0]));
-    return {
-      ...this.periodInfo(p, q),
-      axis,
-      mode,
-      productFiltered: pf,
-      byType: this.customerTypeTable(typeInv, typeLine, newCustomers),
-      trend: this.axisPoints(p, q.year, axis, metric, trend).map((t) => {
-        const prev = prevTot?.get(t.key);
-        return { ...t, previous: prev ? prev[metric] : null };
-      }),
-      pivot: this.pivot({
-        columns: grid.columns,
-        prevOf: grid.prevOf,
-        metric,
-        productFiltered: pf,
-        line,
-        inv,
-        rows: [0, 1],
-        measures,
-        lazy: true,
       }),
     };
   }
@@ -1058,6 +962,7 @@ export class AnalyticsKhachHangDlclService {
     const retDate = Prisma.sql`(COALESCE(ro."confirmedAt", ro."createdAt") + interval '7 hour')::date`;
     const retStatus = Prisma.join(RETURN_COUNTED_STATUS);
     const base = await this.base.baseCtes(baseQ, dateCond, {
+      ledger: true,
       extraCustomers: o.returns
         ? Prisma.sql`SELECT x.code FROM (
             SELECT c.code, ${retDate} AS d FROM return_orders ro JOIN customers c ON c.id = ro."customerId"
@@ -1192,6 +1097,7 @@ export class AnalyticsKhachHangDlclService {
       ? Prisma.sql`
         UNION ALL
         SELECT x.code, x.d, x.ok, x.total, x.customer_code, x.customer_name, x.parent_name, x.customer_type, x.is_vip, x.rep,
+               x.discount, x.lines_total,
                od."productCode" AS product_code,
                COALESCE(od.quantity, 0)::float8, COALESCE(od.price, 0)::float8, COALESCE(od.discount, 0)::float8,
                (COALESCE(od.quantity, 0) * COALESCE(od.price, 0) - COALESCE(od.quantity, 0) * COALESCE(od.discount, 0))::float8
@@ -1221,6 +1127,7 @@ export class AnalyticsKhachHangDlclService {
       )${q.productPhase ? Prisma.sql`, ${this.phaseCtes(lake)}` : Prisma.empty},
       dl_raw AS (
         SELECT x.code, x.d, x.ok, x.total, x.customer_code, x.customer_name, x.parent_name, x.customer_type, x.is_vip, x.rep,
+               x.discount AS inv_discount, x.lines_total,
                p.code AS product_code,
                COALESCE(d.quantity, 0)::float8 AS quantity, COALESCE(d.price, 0)::float8 AS price,
                COALESCE(d.discount, 0)::float8 AS discount,
@@ -1237,7 +1144,9 @@ export class AnalyticsKhachHangDlclService {
                pr.product_type, pr.brand, pr.category,
                ROUND(l.quantity)::float8 AS quantity, ROUND(l.price)::float8 AS price,
                ROUND(l.discount)::float8 AS discount, ROUND(l.sub_total)::float8 AS sub_total,
-               (ROUND(l.quantity) * COALESCE(pn.base_price, 0))::float8 AS general_amount
+               (ROUND(l.quantity) * COALESCE(pn.base_price, 0))::float8 AS general_amount,
+               -- Giảm giá hóa đơn chia theo tiền hàng (lines_total = mọi dòng của hóa đơn, như sổ bán hàng).
+               (CASE WHEN l.lines_total > 0 THEN l.inv_discount * ROUND(l.sub_total) / l.lines_total ELSE 0 END)::float8 AS disc_alloc
         FROM dl_raw l
         LEFT JOIN prod pr ON pr.code = l.product_code
         LEFT JOIN dl_pname pn ON pn.code = l.product_code
@@ -1262,9 +1171,10 @@ export class AnalyticsKhachHangDlclService {
           AND od."productCode" NOT IN (SELECT code FROM products WHERE NOT "isActive")`
       : Prisma.empty;
     return Prisma.sql`
+      -- Khách nội bộ: Cấu hình › Loại trừ nội bộ (cùng danh sách với sổ bán hàng).
       dl_internal AS (
-        SELECT DISTINCT unnest(customer_codes) AS code FROM analytics_strategic_distributors
-        WHERE program_code = ${INTERNAL_PROGRAM} AND is_active
+        SELECT DISTINCT code FROM analytics_management_exclusions
+        WHERE is_active AND kind = 'customer'
       ),
       dl_first AS (
         SELECT product_code, MIN(d) AS first_d FROM (
@@ -1273,7 +1183,7 @@ export class AnalyticsKhachHangDlclService {
           JOIN invoices i ON i.id = dd."invoiceId"
           JOIN products p ON p.id = dd."productId" AND p."isActive"
           JOIN customers c ON c.id = i."customerId" AND c."isActive"
-          WHERE i.status <> 2 AND i."soldById" IS DISTINCT FROM 2
+          WHERE i.status <> 2 AND ${notExcludedSeller(Prisma.raw('i."soldById"'))}
             AND NOT EXISTS (SELECT 1 FROM dl_internal di WHERE di.code = c.code)
           ${old}
         ) s GROUP BY product_code
@@ -1696,7 +1606,7 @@ export class AnalyticsKhachHangDlclService {
       nc_all AS (
         SELECT c.code AS customer_code, (i."purchaseDate" + interval '7 hour')::date AS d
         FROM invoices i LEFT JOIN customers c ON c.id = i."customerId"
-        WHERE i.status <> 2 AND i."soldById" IS DISTINCT FROM 2 AND ${ACTIVE_CUSTOMER}
+        WHERE i.status <> 2 AND ${notExcludedSeller(Prisma.raw('i."soldById"'))} AND ${ACTIVE_CUSTOMER}
         ${oldAll}
       ),
       nc_cust AS (
@@ -1771,13 +1681,16 @@ export class AnalyticsKhachHangDlclService {
     p: CurrentPeriod,
     dim: DimName,
     label: string,
+    /** true: ctes có CTE rt (returns) → trả thêm phiếu trả của hàng. */
+    returns = false,
   ) {
     const key = DIM_SQL[dim];
     const match =
       label === BLANK
         ? Prisma.sql`${key} IS NULL`
         : Prisma.sql`${key} = ${label}`;
-    const rows = await this.base.q<Record<string, unknown>[]>(Prisma.sql`
+    const [rows, rets] = await Promise.all([
+      this.base.q<Record<string, unknown>[]>(Prisma.sql`
       WITH ${ctes}
       SELECT x.d::text AS d, x.code, x.customer_code, x.customer_name, x.rep,
              COALESCE(SUM(x.quantity), 0)::float8 AS quantity,
@@ -1787,20 +1700,36 @@ export class AnalyticsKhachHangDlclService {
       WHERE ${this.base.periodCond(p)} AND ${match}
       GROUP BY 1, 2, 3, 4, 5
       ORDER BY 1 DESC, 2 DESC
-      LIMIT ${ROW_INVOICE_LIMIT}`);
+      LIMIT ${ROW_INVOICE_LIMIT}`),
+      // Phiếu trả của hàng (trang có returns): cùng bộ lọc với cột Số lượng trả hàng.
+      returns
+        ? this.base.q<Record<string, unknown>[]>(Prisma.sql`
+      WITH ${ctes}
+      SELECT x.d::text AS d, x.return_code AS code, x.customer_code, x.customer_name, x.rep,
+             COALESCE(SUM(x.quantity), 0)::float8 AS quantity,
+             COALESCE(SUM(x.amount), 0)::float8 AS amount
+      FROM rt x
+      WHERE ${this.base.periodCond(p)} AND ${match}
+      GROUP BY 1, 2, 3, 4, 5
+      ORDER BY 1 DESC, 2 DESC
+      LIMIT ${ROW_INVOICE_LIMIT}`)
+        : Promise.resolve([] as Record<string, unknown>[]),
+    ]);
     const count = rows.length ? Number(rows[0].n) : 0;
+    const doc = (r: Record<string, unknown>) => ({
+      date: String(r.d),
+      code: String(r.code),
+      customerCode: (r.customer_code as string | null) ?? null,
+      customerName: (r.customer_name as string | null) ?? null,
+      representative: (r.rep as string | null) ?? null,
+      quantity: Number(r.quantity),
+      amount: r.amount === null ? null : Number(r.amount),
+    });
     return {
       count,
       truncated: count > rows.length,
-      invoices: rows.map((r) => ({
-        date: String(r.d),
-        code: String(r.code),
-        customerCode: (r.customer_code as string | null) ?? null,
-        customerName: (r.customer_name as string | null) ?? null,
-        representative: (r.rep as string | null) ?? null,
-        quantity: Number(r.quantity),
-        amount: r.amount === null ? null : Number(r.amount),
-      })),
+      invoices: rows.map(doc),
+      returns: rets.map(doc),
     };
   }
 
@@ -1841,6 +1770,7 @@ export class AnalyticsKhachHangDlclService {
              x.price, x.discount, (x.inv_total = 0) AS free, x.parent_name, x.rep,
              COALESCE(SUM(x.quantity), 0)::float8 AS quantity,
              SUM(x.sub_total) FILTER (WHERE x.ok)::float8 AS amount,
+             SUM(x.disc_alloc) FILTER (WHERE x.ok)::float8 AS inv_disc,
              COUNT(*) OVER ()::int AS n
       FROM ln x
       WHERE ${this.base.periodCond(p)}
@@ -1867,6 +1797,7 @@ export class AnalyticsKhachHangDlclService {
         !!r.free,
         (r.parent_name as string | null) ?? null,
         (r.rep as string | null) ?? null,
+        r.inv_disc === null ? null : Number(r.inv_disc),
       ]),
     };
   }

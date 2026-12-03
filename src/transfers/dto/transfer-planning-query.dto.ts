@@ -79,6 +79,11 @@ export class TransferPlanningQueryDto {
   @IsIn(['ALL', 'DARK_RED', 'RED', 'YELLOW', 'GREEN'])
   alertFilter?: 'ALL' | 'DARK_RED' | 'RED' | 'YELLOW' | 'GREEN';
 
+  // Đề xuất khả dụng: under = tồn HN < SL đề xuất, met = tồn HN ≥ SL đề xuất.
+  @IsOptional()
+  @IsIn(['under', 'met'])
+  availabilityFilter?: 'under' | 'met';
+
   @IsOptional()
   @Type(() => Number)
   @IsInt()
