@@ -15,6 +15,20 @@ import {
 } from 'class-validator';
 import { AnalyticsBusinessQueryDto } from '../dto';
 
+/** Chọn nhiều theo tên: giữ nguyên từng giá trị (không tách dấu phẩy — tên có thể chứa dấu phẩy). */
+const toNameList = ({ value }: { value: unknown }) => {
+  if (value === undefined || value === null || value === '') return undefined;
+  const arr: unknown[] = Array.isArray(value) ? value : [value];
+  const out = arr
+    .filter(
+      (v): v is string | number =>
+        typeof v === 'string' || typeof v === 'number',
+    )
+    .map((v) => String(v).trim())
+    .filter(Boolean);
+  return out.length ? out : undefined;
+};
+
 const toStrArray = ({ value }: { value: unknown }) => {
   if (value === undefined || value === null || value === '') return [];
   const arr: unknown[] = Array.isArray(value)
@@ -122,6 +136,22 @@ export class KdQueryDto extends AnalyticsBusinessQueryDto {
   @IsOptional()
   @IsString()
   productCode?: string;
+
+  /** Chọn nhiều (Kinh Doanh › Khách Hàng): thương hiệu / danh mục / mã hàng — áp cùng lúc với bản 1 giá trị. */
+  @IsOptional()
+  @Transform(toNameList)
+  @IsString({ each: true })
+  brands?: string[];
+
+  @IsOptional()
+  @Transform(toNameList)
+  @IsString({ each: true })
+  categories?: string[];
+
+  @IsOptional()
+  @Transform(toNameList)
+  @IsString({ each: true })
+  productCodes?: string[];
 
   @IsOptional()
   @IsIn(KD_SPECIAL_GROUPS)

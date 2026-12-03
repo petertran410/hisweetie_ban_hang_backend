@@ -12,6 +12,7 @@ import {
   rangeDaysJoin,
 } from '../analytics-reports.service';
 import { kpiTargetCond } from './analytics-kpi-rules';
+import { REP_PROGRAM } from './analytics-khach-hang-dlcl.service';
 import {
   CurrentPeriod,
   IsoDate,
@@ -182,6 +183,8 @@ const baseCode = (col: string) =>
 export interface AccountRow {
   code: string;
   name: string;
+  /** Người đại diện (đại lý ĐLCL Lermao có mẫu mã khớp mã khách); null = không có. */
+  representative: string | null;
   /** Mã gốc: tài khoản chính và tài khoản phụ cùng mã gốc nằm liền nhau. */
   base: string;
   /** Tài khoản thuộc nhóm khách đang chọn (không: tài khoản cùng mã gốc ngoài nhóm). */
@@ -235,7 +238,10 @@ export class AnalyticsKinhDoanhService {
       q.productType ||
       q.brand ||
       q.category ||
-      q.productCode
+      q.productCode ||
+      q.brands?.length ||
+      q.categories?.length ||
+      q.productCodes?.length
     );
   }
 
@@ -384,6 +390,12 @@ export class AnalyticsKinhDoanhService {
     if (q.brand) conds.push(Prisma.sql`pr.brand = ${q.brand}`);
     if (q.category) conds.push(Prisma.sql`pr.category = ${q.category}`);
     if (q.productCode) conds.push(Prisma.sql`${codeExpr} = ${q.productCode}`);
+    if (q.brands?.length)
+      conds.push(Prisma.sql`pr.brand IN (${Prisma.join(q.brands)})`);
+    if (q.categories?.length)
+      conds.push(Prisma.sql`pr.category IN (${Prisma.join(q.categories)})`);
+    if (q.productCodes?.length)
+      conds.push(Prisma.sql`${codeExpr} IN (${Prisma.join(q.productCodes)})`);
     const scopeProd = q.scope ? SCOPE_PRODUCT[q.scope] : undefined;
     if (scopeProd) conds.push(Prisma.raw(scopeProd));
     return conds.length
@@ -1707,14 +1719,25 @@ export class AnalyticsKinhDoanhService {
         WHERE r.customer_code IN (SELECT code FROM ac)
           ${this.prodConds(q, Prisma.raw('r.product_code'))}
         GROUP BY 1
+      ),
+      -- Người đại diện: như cột Người đại diện của trang ĐLCL — mã khách CHỨA mẫu của đại lý; khớp
+      -- nhiều đại lý → mẫu dài nhất, rồi theo thứ tự (KH005032 khớp cả KH005032.1).
+      ac_rep AS (
+        SELECT DISTINCT ON (a.code) a.code, d.name AS rep
+        FROM analytics_strategic_distributors d
+        CROSS JOIN LATERAL unnest(d.customer_codes) pat
+        JOIN ac a ON btrim(pat) <> '' AND strpos(lower(a.code), lower(btrim(pat))) > 0
+        WHERE d.program_code = ${REP_PROGRAM} AND d.is_active AND NOT d.match_all
+        ORDER BY a.code, length(btrim(pat)) DESC, d.sort_order, d.id
       )
-      SELECT a.code, a.name, a.base, a.in_group, a.debt,
+      SELECT a.code, a.name, a.base, a.in_group, a.debt, rp.rep,
              COALESCE(s.amount, 0)::float8 AS amount, COALESCE(s.disc, 0)::float8 AS disc,
              COALESCE(s.cost, 0)::float8 AS cost,
              COALESCE(r.amount, 0)::float8 AS ret_amount, COALESCE(r.cost, 0)::float8 AS ret_cost
       FROM ac a
       LEFT JOIN ac_sale s ON s.code = a.code
       LEFT JOIN ac_ret r ON r.code = a.code
+      LEFT JOIN ac_rep rp ON rp.code = a.code
       WHERE a.base IN (SELECT base FROM ac_base)
         -- Tài khoản đã ngừng hoạt động chỉ hiện khi còn nợ hoặc có số trong kỳ.
         AND (a.in_group OR a.active OR a.debt <> 0 OR s.code IS NOT NULL OR r.code IS NOT NULL)
@@ -1730,6 +1753,7 @@ export class AnalyticsKinhDoanhService {
       return {
         code: String(r.code),
         name: String(r.name),
+        representative: (r.rep as string | null) ?? null,
         base: String(r.base),
         inGroup: !!r.in_group,
         amount,
@@ -1778,7 +1802,7 @@ export class AnalyticsKinhDoanhService {
       ...this.sameYearKRanges(p, q),
     ];
     // switch_dynamics_metrics_all_brand bỏ lọc thương hiệu → chỉ cần truy vấn riêng khi đang lọc thương hiệu.
-    const provSeparate = !!q.brand;
+    const provSeparate = !!q.brand || !!q.brands?.length;
     const metricSets = [
       [],
       ['month'],
@@ -1795,7 +1819,11 @@ export class AnalyticsKinhDoanhService {
       ['category'],
       ['customer_type'],
     ];
-    const qAllBrand = { ...q, brand: undefined } as KdQueryDto;
+    const qAllBrand = {
+      ...q,
+      brand: undefined,
+      brands: undefined,
+    } as KdQueryDto;
     // 2 câu chạy song song: (1) các số cần kỳ so sánh / năm trước (khoảng ngày dài),
     // (2) các biểu đồ chỉ trong kỳ hiện tại (CTE nhỏ hơn).
     const [[inv, X], [M0, line], prov] = await Promise.all([

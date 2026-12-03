@@ -81,7 +81,7 @@ const DETAIL_COLUMNS = [
 ] as const;
 const INTERNAL_PROGRAM = 'internal';
 /** Danh sách đại lý của chương trình này cũng là bảng người đại diện (gộp khách). */
-const REP_PROGRAM = 'lermao';
+export const REP_PROGRAM = 'lermao';
 
 type MV = {
   amount: number;
