@@ -13,12 +13,9 @@ import { AuditLogsService } from '../../audit-logs/audit-logs.service';
 import { branchRegion } from '../../carriers/carriers.service';
 import { CARRIER_BRIEF_SELECT } from '../../carriers/delivery-choice';
 import { outsideRegionCore } from './area';
-import {
-  CARRIER_RADIUS_M,
-  DEFAULT_DWELL_MIN,
-} from '../vehicle-tracking.constants';
+import { CARRIER_RADIUS_M } from '../vehicle-tracking.constants';
 import { dedupeKey } from '../tracker/trip-tracker';
-import { normalizeAddressKey } from './stop-builder';
+import { dwellFor, normalizeAddressKey } from './stop-builder';
 import { TripPlannerService } from './trip-planner.service';
 
 const VN_OFFSET_MS = 7 * 3_600_000;
@@ -666,14 +663,17 @@ export class DeliveryTripsService {
       },
     });
     if (same) {
+      const invoiceIds = [...new Set([...same.invoiceIds, ...stop.invoiceIds])];
+      const consignmentIds = [
+        ...new Set([...same.consignmentIds, ...stop.consignmentIds]),
+      ];
       await this.prisma.$transaction([
         this.prisma.deliveryTripStop.update({
           where: { id: same.id },
           data: {
-            invoiceIds: [...new Set([...same.invoiceIds, ...stop.invoiceIds])],
-            consignmentIds: [
-              ...new Set([...same.consignmentIds, ...stop.consignmentIds]),
-            ],
+            invoiceIds,
+            consignmentIds,
+            dwellMin: dwellFor(invoiceIds.length + consignmentIds.length),
           },
         }),
         this.prisma.deliveryTripStop.delete({ where: { id: stop.id } }),
@@ -693,7 +693,7 @@ export class DeliveryTripsService {
         lat: hasCoords ? carrier.latitude : null,
         lng: hasCoords ? carrier.longitude : null,
         radiusM: CARRIER_RADIUS_M,
-        dwellMin: DEFAULT_DWELL_MIN,
+        dwellMin: dwellFor(stop.invoiceIds.length + stop.consignmentIds.length),
         geocodeStatus: hasCoords ? 'ok' : 'missing',
         flag: hasCoords ? null : 'no_coords',
       },

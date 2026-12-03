@@ -43,9 +43,9 @@ export const ROUTE_TIE_SECONDS = 2 * 60;
 export const ROUTE_EXACT_MAX_STOPS = 10;
 export const ROUTE_HEURISTIC_BUDGET_MS = 200;
 /** Thời gian dừng trả hàng mỗi điểm (phút) — cộng vào ETA điểm kế tiếp */
-export const DEFAULT_DWELL_MIN = 10;
-/** Điểm gộp nhiều bên nhận (nhiều chành cùng bến / nhiều khách chung địa chỉ): mỗi bên thêm cộng ngần này phút */
-export const EXTRA_PARTY_DWELL_MIN = 5;
+export const DEFAULT_DWELL_MIN = 15;
+/** Mỗi đơn (hoá đơn / ký gửi) thêm cùng điểm cộng ngần này phút */
+export const EXTRA_ORDER_DWELL_MIN = 10;
 /** Điểm dừng cùng loại cách nhau ≤ mức này (mét) → gộp thành 1 điểm (nhiều khách chung 1 địa chỉ / 1 bến) */
 export const STOP_MERGE_RADIUS_M = 30;
 export const CUSTOMER_RADIUS_M = 200;
