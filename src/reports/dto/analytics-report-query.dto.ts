@@ -24,6 +24,39 @@ const toIntArray = ({ value }: { value: unknown }) => {
   return arr.map((v) => Number(v)).filter((n) => Number.isInteger(n));
 };
 
+/** "a,b" | ["a","b"] → ["a","b"] (bỏ rỗng); không có giá trị → undefined. */
+export const toStringArray = ({ value }: { value: unknown }) => {
+  if (value === undefined || value === null || value === '') return undefined;
+  const arr: unknown[] = Array.isArray(value)
+    ? value
+    : typeof value === 'string'
+      ? value.split(',')
+      : [];
+  const out = arr
+    .filter(
+      (v): v is string | number =>
+        typeof v === 'string' || typeof v === 'number',
+    )
+    .map((v) => String(v).trim())
+    .filter(Boolean);
+  return out.length ? out : undefined;
+};
+
+/** "true" / "1" / true → true; "false" / "0" → false; không có giá trị → undefined. */
+export const toBool = ({ value }: { value: unknown }) => {
+  if (value === undefined || value === null || value === '') return undefined;
+  if (typeof value === 'boolean') return value;
+  return value === 'true' || value === '1' || value === 1;
+};
+
+/** Nhóm kênh bán (dim_sale_channel của Quản Trị). */
+export const SALE_CHANNEL_GROUPS = [
+  'Direct Selling',
+  'Online',
+  'Other',
+] as const;
+export type SaleChannelGroup = (typeof SALE_CHANNEL_GROUPS)[number];
+
 export class AnalyticsBusinessQueryDto {
   @Type(() => Number)
   @IsInt()
@@ -68,6 +101,24 @@ export class AnalyticsBusinessQueryDto {
   @IsOptional()
   @IsString()
   region?: string;
+
+  // ── Phạm vi của "sổ bán hàng" (baseCtes ledger) ──
+  /** Chỉ tính các loại hàng (ngành hàng) này; bỏ trống = mọi loại hàng. */
+  @IsOptional()
+  @Transform(toStringArray)
+  @IsString({ each: true })
+  productTypes?: string[];
+
+  /** Bỏ khách / nhân viên trong danh sách loại trừ nội bộ (mặc định: bỏ). */
+  @IsOptional()
+  @Transform(toBool)
+  @IsBoolean()
+  excludeInternal?: boolean;
+
+  /** Kênh bán: Direct Selling / Online / Other. */
+  @IsOptional()
+  @IsIn(SALE_CHANNEL_GROUPS)
+  channel?: SaleChannelGroup;
 }
 
 // ===== Cấu hình =====

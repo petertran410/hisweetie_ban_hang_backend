@@ -23,7 +23,6 @@ import {
   KhSalePicUpdateDto,
   KhSaleRepRuleDto,
   KhSaleRepRuleUpdateDto,
-  KhachHangDemandQueryDto,
   KhachHangQueryDto,
   KhachHangWeeklyQueryDto,
 } from './analytics-khach-hang.dto';
@@ -48,12 +47,6 @@ export class AnalyticsKhachHangController {
     return this.service.getFilterOptions();
   }
 
-  /** Trang Tất Cả. */
-  @Get('tong-quan')
-  getOverview(@Query() query: KhachHangQueryDto) {
-    return this.service.getOverview(query);
-  }
-
   /** Trang VIP: khách thuộc nhóm có chữ "VIP" — % WoW + bảng theo tuần. */
   @Get('vip')
   getVip(@Query() query: KhachHangWeeklyQueryDto) {
@@ -76,18 +69,6 @@ export class AnalyticsKhachHangController {
   @Get('khach-quay-lai')
   getRepeat(@Query() query: KhachHangQueryDto) {
     return this.service.getRepeat(query);
-  }
-
-  /** Trang Churn Customer. */
-  @Get('khach-roi-bo')
-  getChurn(@Query() query: KhachHangQueryDto) {
-    return this.service.getChurn(query);
-  }
-
-  /** Trang Demand. */
-  @Get('demand')
-  getDemand(@Query() query: KhachHangDemandQueryDto) {
-    return this.service.getDemand(query);
   }
 
   // ===== Cấu hình (quyền reports:analytics_config) =====

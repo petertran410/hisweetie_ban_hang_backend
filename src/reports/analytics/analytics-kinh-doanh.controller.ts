@@ -18,8 +18,6 @@ import { ReportsPermissionGuard } from '../reports-permission.guard';
 import { AnalyticsKinhDoanhService } from './analytics-kinh-doanh.service';
 import {
   KdChurnQueryDto,
-  KdCustomerKeyDto,
-  KdCustomerKeyUpdateDto,
   KdCustomerQueryDto,
   KdJamFlavorDto,
   KdJamFlavorUpdateDto,
@@ -130,33 +128,6 @@ export class AnalyticsKinhDoanhController {
   @ReportPermission({ key: 'reports:analytics_config' })
   deleteVisualTarget(@Param('id', ParseIntPipe) id: number) {
     return this.service.deleteVisualTarget(id);
-  }
-
-  @Get('config/customer-keys')
-  @ReportPermission({ key: 'reports:analytics_config' })
-  listCustomerKeys() {
-    return this.service.listCustomerKeys();
-  }
-
-  @Post('config/customer-keys')
-  @ReportPermission({ key: 'reports:analytics_config' })
-  createCustomerKey(@Body() dto: KdCustomerKeyDto) {
-    return this.service.createCustomerKey(dto);
-  }
-
-  @Patch('config/customer-keys/:id')
-  @ReportPermission({ key: 'reports:analytics_config' })
-  updateCustomerKey(
-    @Param('id', ParseIntPipe) id: number,
-    @Body() dto: KdCustomerKeyUpdateDto,
-  ) {
-    return this.service.updateCustomerKey(id, dto);
-  }
-
-  @Delete('config/customer-keys/:id')
-  @ReportPermission({ key: 'reports:analytics_config' })
-  deleteCustomerKey(@Param('id', ParseIntPipe) id: number) {
-    return this.service.deleteCustomerKey(id);
   }
 
   @Get('config/jam-flavors')
