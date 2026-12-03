@@ -23,7 +23,10 @@ import {
   MaxLength,
   Min,
 } from 'class-validator';
-import { RequirePermissions } from '../../auth/decorators/permissions.decorator';
+import {
+  RequireAnyPermission,
+  RequirePermissions,
+} from '../../auth/decorators/permissions.decorator';
 import { requestHasPermission } from '../../auth/request-permissions';
 import {
   AiComposeService,
@@ -185,15 +188,21 @@ export class AiComposeController {
     return this.daily.sendPreview({ id, name });
   }
 
-  /** Báo cáo chat cuối ngày đã gửi Lark / đã lưu: danh sách các bản, và nội dung một bản (theo id). */
+  /**
+   * Báo cáo chat cuối ngày đã gửi Lark / đã lưu: danh sách các bản, và nội dung một bản (theo id).
+   * Chỉ xem: quyền "Xem báo cáo Smax chat" (reports:smax) hoặc dùng Trợ lý AI.
+   * `@RequirePermissions()` rỗng để bỏ quyền smax_chat:send của cả controller (guard kiểm cả hai).
+   */
   @Get('daily-report/saved')
-  @RequirePermissions('ai_assistant:use')
+  @RequirePermissions()
+  @RequireAnyPermission('reports:smax', 'ai_assistant:use')
   dailySavedReports() {
     return this.daily.savedReports();
   }
 
   @Get('daily-report/saved/:id')
-  @RequirePermissions('ai_assistant:use')
+  @RequirePermissions()
+  @RequireAnyPermission('reports:smax', 'ai_assistant:use')
   async dailySaved(@Param('id', ParseIntPipe) id: number) {
     return (await this.daily.savedReport(id)) ?? { at: null, sent: false, by: null, report: null };
   }
