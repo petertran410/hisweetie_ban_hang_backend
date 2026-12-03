@@ -2,6 +2,7 @@ import { Injectable, Logger } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { RealtimeService } from '../../realtime/realtime.service';
+import { INVOICE_STATUS } from '../../invoices/dto/invoice-status.constants';
 import { decodePolyline } from '../geo';
 import { TripPlannerService } from '../planning/trip-planner.service';
 import {
@@ -155,10 +156,19 @@ export class TripTrackerService {
         },
       });
 
+      // Hoá đơn đã huỷ không bao giờ có báo đơn → coi như xong, không giữ điểm ở trạng thái chưa giao đủ
+      const cancelled = await this.prisma.invoice.findMany({
+        where: {
+          id: { in: [...allInvoiceIds] },
+          status: INVOICE_STATUS.CANCELLED,
+        },
+        select: { id: true },
+      });
+
       for (const row of trips) {
         // Chỉ tính báo đơn tạo từ lúc chuyến bắt đầu (bỏ lần giao cũ của hoá đơn giao nhiều đợt)
         const since = row.plannedDepartAt.getTime();
-        const inv = new Set(invoiceIds);
+        const inv = new Set([...invoiceIds, ...cancelled.map((c) => c.id)]);
         const con = new Set(consignmentIds);
         for (const d of delivered) {
           if (d.packingSlip.createdAt.getTime() < since) continue;

@@ -764,6 +764,19 @@ export class PackingSlipsService {
       void this.pushSellersDelivered(id, userId, invoiceIdsBefore);
     }
 
+    // Tracking: sửa danh sách hoá đơn / ký gửi → đánh dấu điểm dừng đã giao như lúc tạo (không chờ, không ném lỗi)
+    if (dto.invoiceIds || dto.consignmentIds) {
+      void this.tripTracker.onDelivered(
+        updated.invoices
+          .map((i) => i.invoiceId)
+          .filter((invId): invId is number => invId != null),
+        updated.invoices
+          .map((i) => i.consignmentId)
+          .filter((conId): conId is number => conId != null),
+        new Date(),
+      );
+    }
+
     return updated;
   }
 

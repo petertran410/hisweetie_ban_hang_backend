@@ -77,6 +77,7 @@ function setup() {
     deliveryTripStop: { updateMany: jest.fn((a: unknown) => a) },
     deliveryTripEvent: { createMany: jest.fn((a: unknown) => a) },
     packingSlipInvoice: { findMany: jest.fn().mockResolvedValue([]) },
+    invoice: { findMany: jest.fn().mockResolvedValue([]) },
     branch: { findMany: jest.fn().mockResolvedValue([]) },
     $transaction: jest.fn<Promise<unknown[]>, [Op[]]>().mockResolvedValue([]),
   };
@@ -232,6 +233,40 @@ describe('TripTrackerService', () => {
       data: { deliveredAt: at(40), status: 'arrived', actualArriveAt: at(40) },
     });
     expect(ops[1].data?.[0]).toMatchObject({ type: 'DELIVERED', stopId: 2 });
+  });
+
+  it('onDelivered: hoá đơn còn lại của điểm đã huỷ → vẫn tính giao đủ', async () => {
+    const { prisma, service } = setup();
+    const row = { ...tripRow(), status: 'running' };
+    prisma.deliveryTrip.findMany.mockResolvedValue([row]);
+    prisma.invoice.findMany.mockResolvedValue([{ id: 11 }]);
+    await service.onDelivered([12], [], at(40));
+    expect(prisma.invoice.findMany.mock.calls[0][0].where).toEqual({
+      id: { in: [11, 12] },
+      status: 2,
+    });
+    const ops = prisma.$transaction.mock.calls[0][0];
+    expect(ops[0]).toEqual({
+      where: { id: 2, status: 'pending' },
+      data: { deliveredAt: at(40), status: 'arrived', actualArriveAt: at(40) },
+    });
+    expect(ops[1].data?.[0]).toMatchObject({
+      type: 'DELIVERED',
+      stopId: 2,
+      detail: { invoiceIds: [12], full: true },
+    });
+  });
+
+  it('onDelivered: hoá đơn còn lại chưa giao, chưa huỷ → chỉ ghi giờ giao, chưa tới', async () => {
+    const { prisma, service } = setup();
+    const row = { ...tripRow(), status: 'running' };
+    prisma.deliveryTrip.findMany.mockResolvedValue([row]);
+    await service.onDelivered([12], [], at(40));
+    const ops = prisma.$transaction.mock.calls[0][0];
+    expect(ops[0]).toEqual({
+      where: { id: 2, status: 'pending' },
+      data: { deliveredAt: at(40) },
+    });
   });
 
   it('onDelivered: rỗng → không truy vấn', async () => {
