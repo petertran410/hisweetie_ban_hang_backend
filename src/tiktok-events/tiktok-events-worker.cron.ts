@@ -3,6 +3,11 @@ import { Cron, CronExpression } from '@nestjs/schedule';
 import { TiktokEventsOutboxService } from './tiktok-events-outbox.service';
 import { TiktokEventsApiService } from './tiktok-events-api.service';
 import { TIKTOK_ERROR_CLASSIFICATION } from './tiktok-events-payload';
+import {
+  runExclusive,
+  LOCK_TTL_LONG,
+  LOCK_TTL_SHORT,
+} from '../redis/redis.service';
 
 const MAX_CONCURRENCY = 5;
 
@@ -16,6 +21,12 @@ export class TiktokEventsWorkerCron {
   ) {}
 
   @Cron(CronExpression.EVERY_MINUTE)
+  processBatchScheduled() {
+    return runExclusive('tiktok-events-relay', LOCK_TTL_SHORT, () =>
+      this.processBatch(),
+    );
+  }
+
   async processBatch(): Promise<void> {
     const startTime = Date.now();
 
@@ -52,6 +63,12 @@ export class TiktokEventsWorkerCron {
   }
 
   @Cron('30 3 * * *')
+  cleanupOldRecordsScheduled() {
+    return runExclusive('tiktok-events-cleanup', LOCK_TTL_LONG, () =>
+      this.cleanupOldRecords(),
+    );
+  }
+
   async cleanupOldRecords(): Promise<void> {
     try {
       await this.outboxService.cleanupOldRecords();

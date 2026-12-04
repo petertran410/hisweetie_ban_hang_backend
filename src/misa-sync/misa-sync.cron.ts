@@ -3,6 +3,7 @@ import { SchedulerRegistry } from '@nestjs/schedule';
 import { CronJob } from 'cron';
 import { PrismaService } from '../prisma/prisma.service';
 import { MisaDictionaryService } from './misa-dictionary.service';
+import { runExclusive, LOCK_TTL_LONG } from '../redis/redis.service';
 
 const CRON_NAME = 'misaDictionaryCron';
 const CRON_EXPR = '0 */6 * * *';
@@ -63,7 +64,7 @@ export class MisaSyncCron implements OnModuleInit {
       return;
     }
     const job = new CronJob(CRON_EXPR, () => {
-      void this.handleDictionarySync();
+      void runExclusive(CRON_NAME, LOCK_TTL_LONG, () => this.handleDictionarySync());
     });
     this.schedulerRegistry.addCronJob(CRON_NAME, job);
     job.start();

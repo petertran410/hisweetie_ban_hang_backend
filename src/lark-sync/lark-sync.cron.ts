@@ -3,6 +3,7 @@ import { SchedulerRegistry } from '@nestjs/schedule';
 import { CronJob } from 'cron';
 import { PrismaService } from '../prisma/prisma.service';
 import { LarkProductSyncService } from './services/lark-product-sync.service';
+import { runExclusive, LOCK_TTL_SHORT } from '../redis/redis.service';
 
 const CRON_NAME = 'larkProductRetry';
 const CRON_EXPR = '*/5 * * * *';
@@ -65,7 +66,9 @@ export class LarkSyncCron implements OnModuleInit {
       return;
     }
     const job = new CronJob(CRON_EXPR, () => {
-      void this.handleProductRetrySync();
+      void runExclusive(CRON_NAME, LOCK_TTL_SHORT, () =>
+        this.handleProductRetrySync(),
+      );
     });
     this.schedulerRegistry.addCronJob(CRON_NAME, job);
     job.start();

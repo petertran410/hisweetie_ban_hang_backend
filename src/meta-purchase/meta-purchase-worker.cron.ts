@@ -3,6 +3,11 @@ import { Cron, CronExpression } from '@nestjs/schedule';
 import { MetaPurchaseOutboxService } from './meta-purchase-outbox.service';
 import { MetaConversionsApiService } from './meta-conversions-api.service';
 import { META_ERROR_CLASSIFICATION, META_OUTBOX_STATUS } from './meta-purchase-payload';
+import {
+  runExclusive,
+  LOCK_TTL_LONG,
+  LOCK_TTL_SHORT,
+} from '../redis/redis.service';
 
 const MAX_CONCURRENCY = 5;
 
@@ -16,6 +21,12 @@ export class MetaPurchaseWorkerCron {
   ) {}
 
   @Cron(CronExpression.EVERY_MINUTE)
+  processBatchScheduled() {
+    return runExclusive('meta-purchase-relay', LOCK_TTL_SHORT, () =>
+      this.processBatch(),
+    );
+  }
+
   async processBatch(): Promise<void> {
     const startTime = Date.now();
 
@@ -53,6 +64,12 @@ export class MetaPurchaseWorkerCron {
   }
 
   @Cron('20 3 * * *')
+  cleanupOldRecordsScheduled() {
+    return runExclusive('meta-purchase-cleanup', LOCK_TTL_LONG, () =>
+      this.cleanupOldRecords(),
+    );
+  }
+
   async cleanupOldRecords(): Promise<void> {
     try {
       await this.outboxService.cleanupOldRecords();

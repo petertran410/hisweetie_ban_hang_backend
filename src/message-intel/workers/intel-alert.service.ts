@@ -9,6 +9,7 @@ import { utcTs } from '../sql-time';
 import { alertSettings, intelConfig, vnDay } from '../message-intel.config';
 import { contentOf, loadBurstTexts } from '../context/context-builder';
 import { INTENTS, TOPICS } from '../taxonomy/taxonomy-v1';
+import { runExclusive, LOCK_TTL_SHORT } from '../../redis/redis.service';
 
 /** Chỉ cảnh báo tin mới (không cảnh báo tin cũ do backfill phân loại lại). */
 const FRESH_MS = 2 * 3_600_000;
@@ -231,6 +232,12 @@ export class IntelAlertService {
   ) {}
 
   @Interval(60_000)
+  tickScheduled() {
+    return runExclusive('message-intel-alert', LOCK_TTL_SHORT, () =>
+      this.tick(),
+    );
+  }
+
   async tick() {
     if (!intelConfig().enabled || this.running) return;
     this.running = true;

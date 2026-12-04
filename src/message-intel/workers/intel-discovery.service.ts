@@ -11,6 +11,11 @@ import {
   decide,
   groupByMsgPid,
 } from '../rules/rule-engine';
+import {
+  runExclusive,
+  LOCK_TTL_LONG,
+  LOCK_TTL_SHORT,
+} from '../../redis/redis.service';
 
 /** Số dòng smax_messages mỗi lượt quét. */
 export const SCAN_BATCH = 500;
@@ -41,6 +46,12 @@ export class IntelDiscoveryService {
   ) {}
 
   @Interval(60_000)
+  tickScheduled() {
+    return runExclusive('message-intel-discovery', LOCK_TTL_SHORT, () =>
+      this.tick(),
+    );
+  }
+
   async tick() {
     if (!intelConfig().enabled || this.running) return;
     this.running = true;
@@ -126,6 +137,12 @@ export class IntelDiscoveryService {
 
   /** 02:30 hằng đêm: tin 3 ngày gần đây (sau khi bật phiên bản) chưa có job → tạo bù. */
   @Cron('30 2 * * *', { timeZone: 'Asia/Ho_Chi_Minh' })
+  reconcileScheduled() {
+    return runExclusive('message-intel-reconcile', LOCK_TTL_LONG, () =>
+      this.reconcile(),
+    );
+  }
+
   async reconcile(now = new Date()) {
     if (!intelConfig().enabled) return 0;
     const version = await this.intel.activeVersion();

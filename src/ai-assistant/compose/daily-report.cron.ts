@@ -1,6 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { Cron } from '@nestjs/schedule';
 import { DailyReportService } from './daily-report.service';
+import { runExclusive, LOCK_TTL_LONG } from '../../redis/redis.service';
 
 /**
  * 17:01 hằng ngày gửi báo cáo chat cuối ngày vào nhóm Lark. Chỉ chạy khi
@@ -14,6 +15,10 @@ export class DailyReportCron {
   constructor(private readonly report: DailyReportService) {}
 
   @Cron('1 17 * * *', { timeZone: 'Asia/Ho_Chi_Minh' })
+  handleScheduled() {
+    return runExclusive('ai-daily-report', LOCK_TTL_LONG, () => this.handle());
+  }
+
   async handle() {
     if (process.env.AI_DAILY_REPORT_ENABLED !== 'true' || this.running) return;
     this.running = true;

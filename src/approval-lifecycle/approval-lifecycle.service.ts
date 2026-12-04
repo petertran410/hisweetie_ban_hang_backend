@@ -65,6 +65,11 @@ import {
   type FinanceAuditParams,
   type FinanceAuditSnapshot,
 } from '../finance-audit';
+import {
+  runExclusive,
+  LOCK_TTL_LONG,
+  LOCK_TTL_SHORT,
+} from '../redis/redis.service';
 
 type ApprovalEvent = {
   approval_code?: string;
@@ -1385,6 +1390,12 @@ export class ApprovalLifecycleService implements OnApplicationBootstrap {
 
   /** Chốt chặn đơn lỡ webhook: mỗi giờ quét đơn 4 form tạo trong 3 ngày gần nhất. */
   @Cron('17 * * * *')
+  syncRecentLarkInstancesScheduled() {
+    return runExclusive('approval-lark-resync', LOCK_TTL_LONG, () =>
+      this.syncRecentLarkInstances(),
+    );
+  }
+
   async syncRecentLarkInstances() {
     const to = new Date();
     const from = new Date(to.getTime() - 3 * 86400000);
@@ -1482,6 +1493,12 @@ export class ApprovalLifecycleService implements OnApplicationBootstrap {
   }
 
   @Cron('*/10 * * * *')
+  reconcilePendingScheduled() {
+    return runExclusive('approval-reconcile', LOCK_TTL_SHORT, () =>
+      this.reconcilePending(),
+    );
+  }
+
   async reconcilePending() {
     const requests = await this.prisma.approvalRequest.findMany({
       where: {

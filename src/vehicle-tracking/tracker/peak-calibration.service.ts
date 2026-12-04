@@ -13,6 +13,7 @@ import {
   type LegStop,
   type PeakArea,
 } from './peak-calibration';
+import { runExclusive, LOCK_TTL_LONG } from '../../redis/redis.service';
 
 /** Khu vực chặng theo điểm đi — cùng cách planner tính ETA (isCoreArea theo toạ độ) */
 export const legAreaOf = (from: LegStop): PeakArea =>
@@ -30,6 +31,12 @@ export class PeakCalibrationService {
   constructor(private readonly prisma: PrismaService) {}
 
   @Cron('0 3 * * 1', { timeZone: 'Asia/Ho_Chi_Minh' })
+  weeklyScheduled() {
+    return runExclusive('vehicle-peak-calibration', LOCK_TTL_LONG, () =>
+      this.weekly(),
+    );
+  }
+
   async weekly() {
     if (process.env.VEHICLE_TRACKING_ENABLED !== 'true') return;
     try {

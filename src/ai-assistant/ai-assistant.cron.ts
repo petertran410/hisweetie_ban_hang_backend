@@ -1,6 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { Cron } from '@nestjs/schedule';
 import { AiChatService } from './ai-chat.service';
+import { runExclusive, LOCK_TTL_LONG } from '../redis/redis.service';
 
 /** 6 giờ một lần: xoá hội thoại trợ lý AI quá thời hạn lưu (AI_CHAT_RETENTION_DAYS). */
 @Injectable()
@@ -11,6 +12,10 @@ export class AiAssistantCron {
   constructor(private readonly chat: AiChatService) {}
 
   @Cron('17 */6 * * *', { timeZone: 'Asia/Ho_Chi_Minh' })
+  purgeScheduled() {
+    return runExclusive('ai-chat-purge', LOCK_TTL_LONG, () => this.purge());
+  }
+
   async purge() {
     if (this.running || !this.chat.config.enabled) return;
     this.running = true;

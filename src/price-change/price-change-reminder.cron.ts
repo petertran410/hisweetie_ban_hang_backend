@@ -9,6 +9,7 @@ import {
 } from './price-change.constants';
 import { PriceChangeConfigService } from './price-change-config.service';
 import { PriceChangeNotifyService } from './price-change-notify.service';
+import { runExclusive, LOCK_TTL_LONG } from '../redis/redis.service';
 
 const TZ = 'Asia/Ho_Chi_Minh';
 
@@ -33,6 +34,12 @@ export class PriceChangeReminderCron {
   ) {}
 
   @Cron('0 17 * * *', { name: 'price-change-reminder-17h', timeZone: TZ })
+  remindAt17Scheduled() {
+    return runExclusive('price-change-reminder-17h', LOCK_TTL_LONG, () =>
+      this.remindAt17(),
+    );
+  }
+
   async remindAt17() {
     await this.runStages(REMINDER_STAGES);
   }
