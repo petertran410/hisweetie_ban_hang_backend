@@ -114,18 +114,20 @@ export class LarkLoadingPackagesNotificationService {
       this.config.get<string>('FRONTEND_URL') || 'http://localhost:3050';
     const link = (path: string, code: string) =>
       `[${code}](${base}${path}?Code=${encodeURIComponent(code)})`;
-    const diff = m.slipPackages - m.loadingTotal;
-
     const lines = [
       `**Chi nhánh:** ${branchName ?? ''}`,
       `**Báo đơn giao hàng:** ${link('/don-hang/bao-don', m.slipCode)} (${action === 'create' ? 'tạo mới' : 'vừa sửa'})`,
       `**Người ${action === 'create' ? 'tạo' : 'sửa'}:** ${actorName ?? ''} · ${this.formatDateTime(new Date())}`,
-      `**Số kiện giao hàng:** ${m.slipPackages} · **Số kiện loading:** ${m.loadingTotal} · **Chênh lệch:** <font color='${diff < 0 ? 'red' : 'orange'}'>**${diff > 0 ? '+' : ''}${diff}**</font>`,
     ];
-    const docLines = m.docs.map(
-      (d) =>
-        `• ${link(d.kind === 'invoice' ? '/don-hang/hoa-don' : '/don-hang/ky-gui', d.code)}: ${d.packages} kiện (loading ${link('/don-hang/bao-don', d.loadingCode)})`,
-    );
+    // Chỉ các chứng từ lệch; số kiện giao tô đỏ (ít hơn loading) / cam (nhiều hơn)
+    const rows = m.docs.map((d) => ({
+      doc: link(
+        d.kind === 'invoice' ? '/don-hang/hoa-don' : '/don-hang/ky-gui',
+        d.code,
+      ),
+      loading: `${d.loadingPackages} (${link('/don-hang/bao-don', d.loadingCode)})`,
+      delivery: `<font color='${d.deliveryPackages < d.loadingPackages ? 'red' : 'orange'}'>**${d.deliveryPackages}**</font>`,
+    }));
 
     return {
       config: { wide_screen_mode: true },
@@ -138,13 +140,25 @@ export class LarkLoadingPackagesNotificationService {
       },
       elements: [
         { tag: 'div', text: { tag: 'lark_md', content: lines.join('\n') } },
-        { tag: 'hr' },
         {
-          tag: 'div',
-          text: {
-            tag: 'lark_md',
-            content: `**Số kiện đã loading:**\n${docLines.join('\n')}`,
-          },
+          tag: 'table',
+          page_size: 10,
+          row_height: 'low',
+          header_style: { bold: true, background_style: 'grey' },
+          columns: [
+            {
+              name: 'doc',
+              display_name: 'Hoá đơn / Ký gửi',
+              data_type: 'lark_md',
+            },
+            { name: 'loading', display_name: 'Loading', data_type: 'lark_md' },
+            {
+              name: 'delivery',
+              display_name: 'Giao hàng',
+              data_type: 'lark_md',
+            },
+          ],
+          rows,
         },
         {
           tag: 'note',
@@ -152,7 +166,7 @@ export class LarkLoadingPackagesNotificationService {
             {
               tag: 'lark_md',
               content:
-                "Chênh lệch = số kiện giao hàng − số kiện loading: <font color='red'>đỏ</font> là giao ít hơn, <font color='orange'>cam</font> là giao nhiều hơn.",
+                "Chỉ liệt kê hoá đơn / ký gửi lệch. Số kiện giao hàng <font color='red'>đỏ</font> là ít hơn loading, <font color='orange'>cam</font> là nhiều hơn.",
             },
           ],
         },

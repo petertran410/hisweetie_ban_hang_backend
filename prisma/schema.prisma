@@ -3936,14 +3936,16 @@ model PackingSlip {
 }
 
 model PackingSlipInvoice {
-  id            Int          @id @default(autoincrement())
-  packingSlipId Int
-  invoiceId     Int?
-  createdAt     DateTime     @default(now())
-  consignmentId Int?
-  consignment   Consignment? @relation(fields: [consignmentId], references: [id])
-  invoice       Invoice?     @relation(fields: [invoiceId], references: [id])
-  packingSlip   PackingSlip  @relation(fields: [packingSlipId], references: [id], onDelete: Cascade)
+  id               Int          @id @default(autoincrement())
+  packingSlipId    Int
+  invoiceId        Int?
+  createdAt        DateTime     @default(now())
+  consignmentId    Int?
+  /// Số kiện giao của chứng từ này; null = báo đơn cũ (chỉ có tổng số kiện)
+  numberOfPackages Int?
+  consignment      Consignment? @relation(fields: [consignmentId], references: [id])
+  invoice          Invoice?     @relation(fields: [invoiceId], references: [id])
+  packingSlip      PackingSlip  @relation(fields: [packingSlipId], references: [id], onDelete: Cascade)
 
   @@unique([packingSlipId, invoiceId])
   @@unique([packingSlipId, consignmentId])

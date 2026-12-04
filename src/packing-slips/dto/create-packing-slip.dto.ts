@@ -8,6 +8,7 @@ import {
   ValidateNested,
 } from 'class-validator';
 import { Type } from 'class-transformer';
+import { LoadingDocPackagesDto } from '../../packing-loadings/dto/create-packing-loading.dto';
 
 export class PackingSlipExpenseFileDto {
   @IsString()
@@ -42,6 +43,13 @@ export class CreatePackingSlipDto {
 
   @IsInt()
   numberOfPackages: number;
+
+  /** Số kiện từng hoá đơn / phiếu ký gửi — có thì numberOfPackages = tổng */
+  @IsOptional()
+  @IsArray()
+  @ValidateNested({ each: true })
+  @Type(() => LoadingDocPackagesDto)
+  packages?: LoadingDocPackagesDto[];
 
   @IsString()
   paymentMethod: string;

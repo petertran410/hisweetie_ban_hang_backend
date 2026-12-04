@@ -9,7 +9,6 @@ import {
   CreatePackingLoadingDto,
   UpdatePackingLoadingDto,
   PackingLoadingQueryDto,
-  LoadingDocPackagesDto,
 } from './dto';
 import { AuditLogsService } from '../audit-logs/audit-logs.service';
 import {
@@ -34,6 +33,10 @@ import {
 } from '../common/inventory-log.util';
 import { assertCanDeliverForCustomers } from '../common/debt-delivery.util';
 import { resolveActivePackingInvoiceTargets } from '../common/packing-invoice-target.util';
+import {
+  docPackages,
+  packagesTotal,
+} from '../common/packing-doc-packages.util';
 import { buildColdCargoWarning } from '../common/cold-cargo.util';
 import { USER_PUBLIC_SELECT } from '../common/user-select.util';
 import { CARRIER_BRIEF_SELECT } from '../carriers/delivery-choice';
@@ -45,38 +48,6 @@ export const LOADING_VEHICLE_SELECT = {
   plate: true,
   vehicleType: true,
 } as const;
-
-/**
- * Số kiện từng chứng từ gửi lên theo id dòng sẽ ghi: hoá đơn đã huỷ → cộng vào bản còn hiệu lực (targetOf).
- * Không gửi `packages` → null (giữ cách cũ: chỉ có tổng số kiện).
- */
-export function docPackages(
-  packages: LoadingDocPackagesDto[] | undefined,
-  targetOf: Map<number, number>,
-): { invoice: Map<number, number>; consignment: Map<number, number> } | null {
-  if (!packages) return null;
-  const invoice = new Map<number, number>();
-  const consignment = new Map<number, number>();
-  for (const p of packages) {
-    if (p.invoiceId != null) {
-      const target = targetOf.get(p.invoiceId) ?? p.invoiceId;
-      invoice.set(target, (invoice.get(target) ?? 0) + p.numberOfPackages);
-    } else if (p.consignmentId != null)
-      consignment.set(p.consignmentId, p.numberOfPackages);
-  }
-  return { invoice, consignment };
-}
-
-/** Tổng số kiện phiếu = cộng số kiện từng chứng từ; chứng từ nào thiếu → lỗi */
-export function packagesTotal(
-  rows: { numberOfPackages: number | null }[],
-): number {
-  if (rows.some((r) => r.numberOfPackages == null || r.numberOfPackages < 1))
-    throw new BadRequestException(
-      'Nhập số kiện cho từng hoá đơn / phiếu ký gửi',
-    );
-  return rows.reduce((sum, r) => sum + r.numberOfPackages!, 0);
-}
 
 /**
  * Chứng từ (khoá `invoice:id` / `consignment:id`) đã có báo đơn giao hàng còn hiệu lực —
