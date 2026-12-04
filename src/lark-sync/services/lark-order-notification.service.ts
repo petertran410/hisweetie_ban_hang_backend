@@ -4,6 +4,7 @@ import * as lark from '@larksuiteoapi/node-sdk';
 import { PrismaService } from '../../prisma/prisma.service';
 import { LARK_CLIENT } from '../lark-client.provider';
 import { ORDER_STATUS } from '../../orders/dto/order-status.constants';
+import { carrierLine } from '../../carriers/carrier-line';
 
 type LarkMentionUser = {
   id: number;
@@ -334,12 +335,7 @@ export class LarkOrderNotificationService {
    */
   private formatDelivery(order: any): string {
     if (order.deliveryMode === 'carrier') {
-      const c = order.deliveryCarrier;
-      const line = c
-        ? [c.name, c.yard, c.pickupAddress, c.phone && `SĐT ${c.phone}`]
-            .filter((p: string | null | undefined) => p?.trim())
-            .join(' · ')
-        : '';
+      const line = carrierLine(order.deliveryCarrier);
       return `**Chành xe:** ${line || '(chưa chọn chành)'}`;
     }
     if (order.deliveryMode === 'direct') {

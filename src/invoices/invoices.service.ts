@@ -1643,13 +1643,73 @@ export class InvoicesService {
       Number(invoice.paidAmount),
     );
 
+    const details = await this.attachLineCostPrice(invoice);
+
     return {
       ...invoice,
+      details,
       returnOrderAmount: returnSummary.returnOrderAmount,
       cashRefundAmount: returnSummary.cashRefundAmount,
       debtOffsetAmount: returnSummary.debtOffsetAmount,
       remainingAmount: returnSummary.remainingAmount,
     };
+  }
+
+  /**
+   * Gắn `costPrice` (giá vốn 1 đơn vị gốc, lúc bán) cho từng dòng HĐ.
+   * FE chỉ hiển thị khi user có quyền invoices:view_cost_price.
+   *
+   * Cách tính giống báo cáo Lợi nhuận (lg_cost): bình quân costPrice của thẻ
+   * kho SALE của HĐ (quantity < 0, costPrice > 0). Không có thẻ kho có giá
+   * (HĐ cũ, giá vốn 0đ lúc bán) → giá vốn hiện tại ở chi nhánh HĐ, rồi tới
+   * giá vốn cao nhất các chi nhánh.
+   */
+  private async attachLineCostPrice<
+    D extends {
+      productId: number | null;
+      product: { inventories: { branchId: number; cost: unknown }[] } | null;
+    },
+  >(invoice: { id: number; branchId: number | null; details: D[] }) {
+    const productIds = [
+      ...new Set(
+        invoice.details
+          .map((d) => d.productId)
+          .filter((v): v is number => v != null),
+      ),
+    ];
+    const saleLogs = productIds.length
+      ? await this.prisma.inventoryLog.findMany({
+          where: {
+            refType: 'invoice',
+            refId: invoice.id,
+            productId: { in: productIds },
+            ...(invoice.branchId ? { branchId: invoice.branchId } : {}),
+            quantity: { lt: 0 },
+            costPrice: { gt: 0 },
+          },
+          select: { productId: true, quantity: true, costPrice: true },
+        })
+      : [];
+
+    const sold = new Map<number, { qty: number; value: number }>();
+    for (const l of saleLogs) {
+      const qty = -Number(l.quantity);
+      const acc = sold.get(l.productId) ?? { qty: 0, value: 0 };
+      acc.qty += qty;
+      acc.value += qty * Number(l.costPrice);
+      sold.set(l.productId, acc);
+    }
+
+    return invoice.details.map((d) => {
+      const s = d.productId != null ? sold.get(d.productId) : undefined;
+      if (s && s.qty > 0) return { ...d, costPrice: s.value / s.qty };
+      const invs = d.product?.inventories ?? [];
+      const branchCost = Number(
+        invs.find((i) => i.branchId === invoice.branchId)?.cost ?? 0,
+      );
+      const maxCost = Math.max(0, ...invs.map((i) => Number(i.cost) || 0));
+      return { ...d, costPrice: branchCost > 0 ? branchCost : maxCost };
+    });
   }
 
   /**
