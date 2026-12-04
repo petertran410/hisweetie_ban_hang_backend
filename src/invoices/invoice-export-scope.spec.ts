@@ -89,7 +89,19 @@ describe('InvoicesController: file xuất nhận đúng người đang đăng nh
     const args = await run('exportDetail', (c) =>
       c.exportDetail({}, 'a, b', ownOnly, res),
     );
-    expect(args).toEqual([{}, ['a', 'b'], res, ownOnly]);
+    // Không có req → không có invoices:view_cost_price → bỏ cột Giá vốn.
+    expect(args).toEqual([{}, ['a', 'b'], res, ownOnly, false]);
+  });
+
+  it('chi tiết: có invoices:view_cost_price theo chi nhánh → cho xuất Giá vốn', async () => {
+    const req = {
+      user: { roles: [], permissions: [] },
+      effectivePermissions: ['invoices:export', 'invoices:view_cost_price'],
+    };
+    const args = await run('exportDetail', (c) =>
+      c.exportDetail({}, 'costPrice', ownOnly, res, req),
+    );
+    expect(args).toEqual([{}, ['costPrice'], res, ownOnly, true]);
   });
 
   it('VAT tổng quan', async () => {
