@@ -280,6 +280,7 @@ export class InvoicesController {
     @Query('columns') columnsParam: string,
     @CurrentUser() user: any,
     @Res() res: Response,
+    @Req() req: any,
   ) {
     const selectedColumns = columnsParam
       ? columnsParam
@@ -296,7 +297,14 @@ export class InvoicesController {
       'Content-Disposition',
       `attachment; filename=HoaDon_ChiTiet_${ts}.xlsx`,
     );
-    await this.invoicesService.exportDetail(query, selectedColumns, res, user);
+    // Thiếu quyền xem giá vốn (tính theo chi nhánh X-Branch-Id) → file không có cột "Giá vốn".
+    await this.invoicesService.exportDetail(
+      query,
+      selectedColumns,
+      res,
+      user,
+      requestHasPermission(req, 'invoices:view_cost_price'),
+    );
   }
 
   @Get(':id')
