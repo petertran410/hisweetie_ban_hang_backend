@@ -67,6 +67,15 @@ export class LarkOrderNotificationService {
         include: {
           branch: { select: { id: true, name: true } },
           soldBy: { select: { id: true, name: true, larkUserId: true } },
+          // Chành xe chọn trên đơn (deliveryMode = 'carrier')
+          deliveryCarrier: {
+            select: {
+              name: true,
+              yard: true,
+              pickupAddress: true,
+              phone: true,
+            },
+          },
           customer: {
             include: {
               addresses: {
@@ -174,8 +183,10 @@ export class LarkOrderNotificationService {
       `**Ngày:** ${dateStr}`,
       `**Khách hàng:** ${customerLine}`,
       `**Địa chỉ:** ${addressLine}`,
-      `**Nhân viên:** ${this.formatUserMention(seller, tag)}`,
     ];
+    const deliveryLine = this.formatDelivery(order);
+    if (deliveryLine) headerLines.push(deliveryLine);
+    headerLines.push(`**Nhân viên:** ${this.formatUserMention(seller, tag)}`);
     if (confirmer) {
       headerLines.push(
         `**Người xác nhận:** ${this.formatUserMention(confirmer, tag)}`,
@@ -314,6 +325,27 @@ export class LarkOrderNotificationService {
     const district = (addr.districtName || '').trim();
 
     return [detail, ward, city, district].filter(Boolean).join(' - ');
+  }
+
+  /**
+   * Dòng giao hàng: giao chành → "Chành xe: tên · bến · địa chỉ nhận · SĐT"
+   * (cùng thứ tự với biến Dong_Chanh_Xe trên phiếu in); giao trực tiếp →
+   * "Giao hàng: Giao trực tiếp"; đơn cũ chưa chọn → bỏ dòng.
+   */
+  private formatDelivery(order: any): string {
+    if (order.deliveryMode === 'carrier') {
+      const c = order.deliveryCarrier;
+      const line = c
+        ? [c.name, c.yard, c.pickupAddress, c.phone && `SĐT ${c.phone}`]
+            .filter((p: string | null | undefined) => p?.trim())
+            .join(' · ')
+        : '';
+      return `**Chành xe:** ${line || '(chưa chọn chành)'}`;
+    }
+    if (order.deliveryMode === 'direct') {
+      return '**Giao hàng:** Giao trực tiếp';
+    }
+    return '';
   }
 
   private formatDateTime(date: Date | null | undefined): string {
