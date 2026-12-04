@@ -24,6 +24,7 @@ interface DeliveryFields {
 interface PackingSlipInvoice {
   invoiceId?: number;
   consignmentId?: number;
+  numberOfPackages?: number | null;
   invoice?: DeliveryFields & {
     id?: number;
     code?: string;
@@ -57,7 +58,7 @@ export interface NotifyDeliveryResult {
   error?: string;
 }
 
-interface PackingSlipForNotify {
+export interface PackingSlipForNotify {
   id: number;
   code: string;
   createdAt: Date | string;

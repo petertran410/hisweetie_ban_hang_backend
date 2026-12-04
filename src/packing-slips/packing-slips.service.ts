@@ -34,7 +34,11 @@ import {
   recalcInvoiceStatusAfterPackingCancel,
 } from '../common/packing-status.util';
 import { assertCanDeliverForCustomers } from '../common/debt-delivery.util';
-import { resolveActivePackingInvoiceIds } from '../common/packing-invoice-target.util';
+import { resolveActivePackingInvoiceTargets } from '../common/packing-invoice-target.util';
+import {
+  docPackages,
+  packagesTotal,
+} from '../common/packing-doc-packages.util';
 import { InternalFinanceService } from '../internal-finance/internal-finance.service';
 import { INTERNAL_FINANCE_STATUS } from '../internal-finance/internal-finance.constants';
 import { buildColdCargoWarning } from '../common/cold-cargo.util';
@@ -48,6 +52,39 @@ import { PushService } from '../push/push.service';
 import { buildDeliveryPushes } from '../push/delivery-push.util';
 import { LarkLoadingPackagesNotificationService } from '../lark-sync/services/lark-loading-packages-notification.service';
 import { TripTrackerService } from '../vehicle-tracking/tracker/trip-tracker.service';
+import type { PackingSlipForNotify } from '../n8n-notify/n8n-notify.service';
+
+/**
+ * Dòng chứng từ của báo đơn (hoá đơn + phiếu ký gửi) kèm số kiện từng chứng từ.
+ * Không gửi số kiện → giữ số kiện cũ của dòng (sửa phiếu), không có → null.
+ */
+function slipDocRows(
+  invoiceIds: number[],
+  consignmentIds: number[],
+  pkg: ReturnType<typeof docPackages>,
+  oldRows: {
+    invoiceId: number | null;
+    consignmentId?: number | null;
+    numberOfPackages?: number | null;
+  }[] = [],
+) {
+  const old = (pick: (r: (typeof oldRows)[number]) => boolean) =>
+    oldRows.find(pick)?.numberOfPackages ?? null;
+  return [
+    ...invoiceIds.map((invoiceId) => ({
+      invoiceId,
+      numberOfPackages: pkg
+        ? (pkg.invoice.get(invoiceId) ?? null)
+        : old((r) => r.invoiceId === invoiceId),
+    })),
+    ...consignmentIds.map((consignmentId) => ({
+      consignmentId,
+      numberOfPackages: pkg
+        ? (pkg.consignment.get(consignmentId) ?? null)
+        : old((r) => r.consignmentId === consignmentId),
+    })),
+  ];
+}
 
 @Injectable()
 export class PackingSlipsService {
@@ -245,40 +282,46 @@ export class PackingSlipsService {
   }
 
   async create(dto: CreatePackingSlipDto, userId: number) {
-    const isConsignment = !!dto.consignmentIds && dto.consignmentIds.length > 0;
+    // Báo đơn gộp được hoá đơn và phiếu ký gửi (như phiếu loading)
+    const consignmentIds = dto.consignmentIds ?? [];
     const touchedProductIds = new Set<number>();
 
     const packingSlip = await this.prisma.$transaction(async (tx) => {
       const code = await this.generateCode(tx);
-      const invoiceIds = isConsignment
-        ? []
-        : await resolveActivePackingInvoiceIds(tx, dto.invoiceIds ?? []);
-
-      if (isConsignment) {
-        const consignments = await tx.consignment.findMany({
-          where: { id: { in: dto.consignmentIds } },
-          select: { customerId: true },
-        });
-        await assertCanDeliverForCustomers(
-          tx,
-          consignments.map((consignment) => consignment.customerId),
+      const { ids: invoiceIds, targetOf } =
+        await resolveActivePackingInvoiceTargets(tx, dto.invoiceIds ?? []);
+      if (!invoiceIds.length && !consignmentIds.length)
+        throw new BadRequestException(
+          'Chọn ít nhất 1 hóa đơn hoặc phiếu ký gửi',
         );
-      } else {
-        const invoices = await tx.invoice.findMany({
+      const docRows = slipDocRows(
+        invoiceIds,
+        consignmentIds,
+        docPackages(dto.packages, targetOf),
+      );
+
+      const [consignments, invoices] = await Promise.all([
+        tx.consignment.findMany({
+          where: { id: { in: consignmentIds } },
+          select: { customerId: true },
+        }),
+        tx.invoice.findMany({
           where: { id: { in: invoiceIds } },
           select: { customerId: true },
-        });
-        await assertCanDeliverForCustomers(
-          tx,
-          invoices.map((invoice) => invoice.customerId),
-        );
-      }
+        }),
+      ]);
+      await assertCanDeliverForCustomers(tx, [
+        ...consignments.map((consignment) => consignment.customerId),
+        ...invoices.map((invoice) => invoice.customerId),
+      ]);
 
       const created = await tx.packingSlip.create({
         data: {
           code,
           branchId: dto.branchId,
-          numberOfPackages: dto.numberOfPackages,
+          numberOfPackages: dto.packages
+            ? packagesTotal(docRows)
+            : dto.numberOfPackages,
           paymentMethod: dto.paymentMethod,
           cashAmount: dto.cashAmount || 0,
           hasFeeGuiBen: dto.hasFeeGuiBen,
@@ -292,11 +335,7 @@ export class PackingSlipsService {
           expensePayerId: dto.expensePayerId ?? null,
           note: dto.note,
           createdBy: userId,
-          invoices: {
-            create: isConsignment
-              ? dto.consignmentIds!.map((consignmentId) => ({ consignmentId }))
-              : invoiceIds.map((invoiceId) => ({ invoiceId })),
-          },
+          invoices: { create: docRows },
           images: dto.imageUrls
             ? { create: dto.imageUrls.map((url) => ({ imageUrl: url })) }
             : undefined,
@@ -322,7 +361,7 @@ export class PackingSlipsService {
         },
       });
 
-      if (isConsignment) {
+      if (consignmentIds.length) {
         // Giao hàng → DELIVERED (+ trừ kho lần đầu rời CONFIRMED)
         // Fetch người thực hiện trong tx để ghi userId/createdByName vào
         // InventoryLog CONSIGNMENT_OUT (truy vết ai xuất kho ký gửi).
@@ -336,7 +375,7 @@ export class PackingSlipsService {
         );
         const touched = await applyPackingToConsignments(
           tx,
-          dto.consignmentIds!,
+          consignmentIds,
           'giao-hang',
           consignActor,
         );
@@ -353,7 +392,7 @@ export class PackingSlipsService {
           snapshot: {
             packingCode: created.code,
             packingType: 'giao-hang',
-            consignmentIds: dto.consignmentIds,
+            consignmentIds,
             productCount: touched.size,
           },
           message: renderAuditMessage('CONSIGNMENT_STOCK_OUT', {
@@ -366,7 +405,8 @@ export class PackingSlipsService {
             consignActorUser?.name || consignActorUser?.email || 'System',
           branchId: created.branchId || undefined,
         });
-      } else {
+      }
+      if (invoiceIds.length) {
         await tx.invoice.updateMany({
           where: {
             id: { in: invoiceIds },
@@ -508,36 +548,58 @@ export class PackingSlipsService {
     }
   }
 
+  /**
+   * Thông báo giao hàng (n8n → Zalo) theo từng phần của báo đơn: phần ký gửi gửi webhook ký gửi,
+   * phần hoá đơn gửi webhook giao hàng (đơn Bibi → webhook Bibi). Báo đơn gộp → gửi cả hai.
+   */
+  private deliveryNotifyParts(slip: PackingSlipForNotify) {
+    const rows = slip.invoices || [];
+    const part = (picked: typeof rows): PackingSlipForNotify =>
+      picked.length === rows.length
+        ? slip
+        : {
+            ...slip,
+            invoices: picked,
+            // Số kiện của phần = cộng số kiện từng chứng từ (báo đơn gộp luôn có)
+            numberOfPackages: picked.every((r) => r.numberOfPackages != null)
+              ? picked.reduce((sum, r) => sum + (r.numberOfPackages ?? 0), 0)
+              : slip.numberOfPackages,
+          };
+    const consignmentRows = rows.filter((r) => r.consignmentId != null);
+    const invoiceRows = rows.filter((r) => r.consignmentId == null);
+    const parts: {
+      kind: 'consignment' | 'bibi' | 'delivery';
+      run: () => Promise<{ ok: boolean; skipped?: boolean; error?: string }>;
+    }[] = [];
+    if (consignmentRows.length) {
+      const s = part(consignmentRows);
+      parts.push({
+        kind: 'consignment',
+        run: () => this.n8nNotifyService.notifyConsignmentDelivery(s),
+      });
+    }
+    if (invoiceRows.length) {
+      const s = part(invoiceRows);
+      const bibi = this.n8nNotifyService.isBibiPackingSlip(s);
+      parts.push({
+        kind: bibi ? 'bibi' : 'delivery',
+        run: () =>
+          bibi
+            ? this.n8nNotifyService.notifyBibiDelivery(s)
+            : this.n8nNotifyService.notifyDelivery(s),
+      });
+    }
+    return parts;
+  }
+
   private async dispatchDeliveryNotifications(id: number) {
     try {
       const fullPackingSlip = await this.findOne(id);
-      const hasConsignments = (fullPackingSlip.invoices || []).some(
-        (item: any) => item.consignmentId != null,
-      );
-
-      if (hasConsignments) {
-        void this.n8nNotifyService
-          .notifyConsignmentDelivery(fullPackingSlip as any)
-          .catch((err) => {
-            console.error('notifyConsignmentDelivery unexpected error:', err);
-          });
-        return;
-      }
-
-      if (this.n8nNotifyService.isBibiPackingSlip(fullPackingSlip as any)) {
-        void this.n8nNotifyService
-          .notifyBibiDelivery(fullPackingSlip as any)
-          .catch((err) => {
-            console.error('notifyBibiDelivery unexpected error:', err);
-          });
-        return;
-      }
-
-      void this.n8nNotifyService
-        .notifyDelivery(fullPackingSlip as any)
-        .catch((err) => {
-          console.error('notifyDelivery unexpected error:', err);
+      for (const p of this.deliveryNotifyParts(fullPackingSlip as any)) {
+        void p.run().catch((err) => {
+          console.error(`notify ${p.kind} delivery unexpected error:`, err);
         });
+      }
     } catch (err) {
       console.error(
         'Failed to load packing slip for n8n notify:',
@@ -577,15 +639,38 @@ export class PackingSlipsService {
       }
 
       if (dto.invoiceIds || dto.consignmentIds) {
-        const invoiceIds = dto.invoiceIds
-          ? await resolveActivePackingInvoiceIds(tx, dto.invoiceIds)
-          : [];
-        // Hóa đơn bị BỎ khỏi phiếu (có trước, không còn trong payload).
-        const previousInvoiceIds = (packingSlip.invoices || [])
-          .map((row: any) => row.invoiceId)
-          .filter(
-            (invoiceId: number | null): invoiceId is number => !!invoiceId,
+        const oldRows = packingSlip.invoices || [];
+        // Hóa đơn có trước khi sửa (giữ nguyên nếu payload không gửi invoiceIds)
+        const previousInvoiceIds = oldRows
+          .map((row) => row.invoiceId)
+          .filter((invoiceId): invoiceId is number => !!invoiceId);
+        // Phiếu ký gửi đã xuất kho lúc tạo báo đơn → không thêm / bớt khi sửa (như loading)
+        const consignmentIds = oldRows
+          .map((row) => row.consignmentId)
+          .filter((cid): cid is number => cid != null);
+        if (
+          dto.consignmentIds &&
+          (dto.consignmentIds.length !== consignmentIds.length ||
+            dto.consignmentIds.some((cid) => !consignmentIds.includes(cid)))
+        )
+          throw new BadRequestException(
+            'Không thêm / bớt phiếu ký gửi khi sửa báo đơn giao hàng (đã xuất kho lúc tạo phiếu)',
           );
+        const { ids: invoiceIds, targetOf } = dto.invoiceIds
+          ? await resolveActivePackingInvoiceTargets(tx, dto.invoiceIds)
+          : { ids: previousInvoiceIds, targetOf: new Map<number, number>() };
+        if (!invoiceIds.length && !consignmentIds.length)
+          throw new BadRequestException(
+            'Chọn ít nhất 1 hóa đơn hoặc phiếu ký gửi',
+          );
+        const docRows = slipDocRows(
+          invoiceIds,
+          consignmentIds,
+          docPackages(dto.packages, targetOf),
+          oldRows,
+        );
+        if (dto.packages) updateData.numberOfPackages = packagesTotal(docRows);
+        // Hóa đơn bị BỎ khỏi phiếu (có trước, không còn trong payload).
         const nextInvoiceIds = new Set(invoiceIds);
         const removedInvoiceIds = previousInvoiceIds.filter(
           (invoiceId) => !nextInvoiceIds.has(invoiceId),
@@ -601,31 +686,16 @@ export class PackingSlipsService {
             invoices.map((invoice) => invoice.customerId),
           );
         }
-        if (dto.consignmentIds && dto.consignmentIds.length > 0) {
-          const consignments = await tx.consignment.findMany({
-            where: { id: { in: dto.consignmentIds } },
-            select: { customerId: true },
-          });
-          await assertCanDeliverForCustomers(
-            tx,
-            consignments.map((consignment) => consignment.customerId),
-          );
-        }
-
         await tx.packingSlipInvoice.deleteMany({
           where: { packingSlipId: id },
         });
-        updateData.invoices = {
-          create: dto.consignmentIds
-            ? dto.consignmentIds.map((consignmentId) => ({ consignmentId }))
-            : invoiceIds.map((invoiceId) => ({ invoiceId })),
-        };
+        updateData.invoices = { create: docRows };
 
         // Hóa đơn mới được THÊM vào phiếu giao hàng qua bước sửa cũng là "báo
         // đơn thành công" → phải set DELIVERED và stamp mốc công nợ giống lúc
         // tạo phiếu, nếu không thì hạn nợ không bao giờ khởi động cho các hóa
-        // đơn này. Chỉ áp dụng cho phiếu giao hàng (không phải ký gửi).
-        if (!dto.consignmentIds && invoiceIds.length > 0) {
+        // đơn này. Chỉ áp dụng cho hoá đơn (ký gửi không thêm được khi sửa).
+        if (invoiceIds.length > 0) {
           await tx.invoice.updateMany({
             where: {
               id: { in: invoiceIds },
@@ -655,6 +725,22 @@ export class PackingSlipsService {
         if (removedInvoiceIds.length > 0) {
           await recalcInvoiceStatusAfterPackingCancel(tx, removedInvoiceIds);
         }
+      } else if (dto.packages) {
+        // Chỉ sửa số kiện, giữ nguyên chứng từ
+        const pkg = docPackages(dto.packages, new Map())!;
+        const rows = (packingSlip.invoices || []).map((r) => ({
+          id: r.id,
+          numberOfPackages:
+            r.invoiceId != null
+              ? (pkg.invoice.get(r.invoiceId) ?? null)
+              : (pkg.consignment.get(r.consignmentId!) ?? null),
+        }));
+        updateData.numberOfPackages = packagesTotal(rows);
+        for (const r of rows)
+          await tx.packingSlipInvoice.update({
+            where: { id: r.id },
+            data: { numberOfPackages: r.numberOfPackages },
+          });
       }
 
       if (dto.imageUrls) {
@@ -732,45 +818,7 @@ export class PackingSlipsService {
     // Nếu một trong các trường quan trọng (hóa đơn, số kiện, hình ảnh,
     // hình thức thanh toán, ghi chú) thay đổi → gửi lại thông báo Zalo qua n8n.
     if (this.hasNotifiableChange(packingSlip, dto)) {
-      try {
-        const fullPackingSlip = await this.findOne(id);
-        const hasConsignments = (fullPackingSlip.invoices || []).some(
-          (item: any) => item.consignmentId != null,
-        );
-
-        if (hasConsignments) {
-          void this.n8nNotifyService
-            .notifyConsignmentDelivery(fullPackingSlip as any)
-            .catch((err) => {
-              console.error(
-                'notifyConsignmentDelivery (update) unexpected error:',
-                err,
-              );
-            });
-        } else if (
-          this.n8nNotifyService.isBibiPackingSlip(fullPackingSlip as any)
-        ) {
-          void this.n8nNotifyService
-            .notifyBibiDelivery(fullPackingSlip as any)
-            .catch((err) => {
-              console.error(
-                'notifyBibiDelivery (update) unexpected error:',
-                err,
-              );
-            });
-        } else {
-          void this.n8nNotifyService
-            .notifyDelivery(fullPackingSlip as any)
-            .catch((err) => {
-              console.error('notifyDelivery (update) unexpected error:', err);
-            });
-        }
-      } catch (err) {
-        console.error(
-          'Failed to load packing slip for n8n notify (update):',
-          (err as Error).message,
-        );
-      }
+      await this.dispatchDeliveryNotifications(id);
     }
 
     // Thêm hóa đơn mới vào báo đơn: báo người bán của các hóa đơn đó.
@@ -806,44 +854,37 @@ export class PackingSlipsService {
    */
   async resendDeliveryNotification(id: number) {
     const fullPackingSlip = await this.findOne(id);
+    const parts = this.deliveryNotifyParts(fullPackingSlip as any);
+    const results = await Promise.all(parts.map((p) => p.run()));
 
-    const hasConsignments = (fullPackingSlip.invoices || []).some(
-      (item: any) => item.consignmentId != null,
-    );
-    const isBibi =
-      !hasConsignments &&
-      this.n8nNotifyService.isBibiPackingSlip(fullPackingSlip as any);
-
-    const result = hasConsignments
-      ? await this.n8nNotifyService.notifyConsignmentDelivery(
-          fullPackingSlip as any,
-        )
-      : isBibi
-        ? await this.n8nNotifyService.notifyBibiDelivery(fullPackingSlip as any)
-        : await this.n8nNotifyService.notifyDelivery(fullPackingSlip as any);
-
-    if (result.skipped) {
+    const skipped = parts.find((_, i) => results[i].skipped);
+    if (skipped) {
       throw new ServiceUnavailableException(
-        hasConsignments
+        skipped.kind === 'consignment'
           ? 'Webhook ký gửi chưa được cấu hình (N8N_DEPOSIT_WEBHOOK_URL)'
-          : isBibi
+          : skipped.kind === 'bibi'
             ? 'Webhook Bibi chưa được cấu hình (N8N_BIBI_WEBHOOK_URL)'
             : 'Webhook Zalo chưa được cấu hình (N8N_DELIVERY_WEBHOOK_URL)',
       );
     }
 
-    if (!result.ok) {
+    const failed = results.find((r) => !r.ok);
+    if (failed) {
       throw new BadGatewayException(
-        `Gửi tin nhắn thất bại${result.error ? `: ${result.error}` : ''}`,
+        `Gửi tin nhắn thất bại${failed.error ? `: ${failed.error}` : ''}`,
       );
     }
 
     return {
-      message: hasConsignments
-        ? 'Đã gửi lại thông báo ký gửi vào Zalo'
-        : isBibi
-          ? 'Đã gửi lại thông báo giao hàng (Bibi)'
-          : 'Đã gửi lại thông báo giao hàng vào Zalo',
+      message: parts
+        .map((p) =>
+          p.kind === 'consignment'
+            ? 'Đã gửi lại thông báo ký gửi vào Zalo'
+            : p.kind === 'bibi'
+              ? 'Đã gửi lại thông báo giao hàng (Bibi)'
+              : 'Đã gửi lại thông báo giao hàng vào Zalo',
+        )
+        .join('; '),
     };
   }
 
@@ -855,25 +896,13 @@ export class PackingSlipsService {
   async resendDeliverySafe(id: number): Promise<void> {
     try {
       const fullPackingSlip = await this.findOne(id);
-      const hasConsignments = (fullPackingSlip.invoices || []).some(
-        (item: any) => item.consignmentId != null,
-      );
-      const isBibi =
-        !hasConsignments &&
-        this.n8nNotifyService.isBibiPackingSlip(fullPackingSlip as any);
-      const result = hasConsignments
-        ? await this.n8nNotifyService.notifyConsignmentDelivery(
-            fullPackingSlip as any,
-          )
-        : isBibi
-          ? await this.n8nNotifyService.notifyBibiDelivery(
-              fullPackingSlip as any,
-            )
-          : await this.n8nNotifyService.notifyDelivery(fullPackingSlip as any);
-      if (!result.ok && !result.skipped) {
-        console.error(
-          `resendDeliverySafe: gửi thông báo thất bại cho packing slip id=${id}: ${result.error ?? ''}`,
-        );
+      for (const p of this.deliveryNotifyParts(fullPackingSlip as any)) {
+        const result = await p.run();
+        if (!result.ok && !result.skipped) {
+          console.error(
+            `resendDeliverySafe: gửi thông báo ${p.kind} thất bại cho packing slip id=${id}: ${result.error ?? ''}`,
+          );
+        }
       }
     } catch (err) {
       console.error(

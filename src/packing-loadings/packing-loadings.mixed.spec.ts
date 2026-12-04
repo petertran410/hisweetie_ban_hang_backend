@@ -1,8 +1,8 @@
+import { PackingLoadingsService } from './packing-loadings.service';
 import {
-  PackingLoadingsService,
   docPackages,
   packagesTotal,
-} from './packing-loadings.service';
+} from '../common/packing-doc-packages.util';
 import { applyPackingToConsignments } from '../common/consignment-packing.util';
 
 jest.mock('../common/debt-delivery.util', () => ({
