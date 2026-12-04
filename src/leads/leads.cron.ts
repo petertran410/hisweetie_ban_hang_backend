@@ -1,6 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { Cron } from '@nestjs/schedule';
 import { LeadsService } from './leads.service';
+import { runExclusive, LOCK_TTL_SHORT } from '../redis/redis.service';
 
 /**
  * Mỗi 15 phút: tự gắn lead với khách (trùng ID Zalo / hội thoại / SĐT), khách đã gắn có đơn đặt
@@ -14,6 +15,12 @@ export class LeadsCron {
   constructor(private readonly leads: LeadsService) {}
 
   @Cron('*/15 * * * *')
+  autoConvertScheduled() {
+    return runExclusive('leads-auto-convert', LOCK_TTL_SHORT, () =>
+      this.autoConvert(),
+    );
+  }
+
   async autoConvert() {
     if (this.running) return;
     this.running = true;

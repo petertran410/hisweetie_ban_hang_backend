@@ -100,3 +100,6 @@ prisma/seeds/data/product-image-map.json
 
 # Báo cáo script một lần (dedupe-lark-twins…)
 /reports
+
+# Redis: file ACL chứa mật khẩu
+redis/users.acl

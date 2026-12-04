@@ -3,6 +3,7 @@ import { Cron } from '@nestjs/schedule';
 import * as lark from '@larksuiteoapi/node-sdk';
 import { PrismaService } from '../prisma/prisma.service';
 import { LARK_CLIENT } from '../lark-sync/lark-client.provider';
+import { runExclusive, LOCK_TTL_LONG } from '../redis/redis.service';
 
 /** contact.user.batch nhận tối đa 50 open_id mỗi lần */
 const BATCH = 50;
@@ -30,6 +31,12 @@ export class LarkAvatarSyncService {
   ) {}
 
   @Cron('15 3 * * *', { timeZone: 'Asia/Ho_Chi_Minh' })
+  dailySyncScheduled() {
+    return runExclusive('lark-avatar-sync', LOCK_TTL_LONG, () =>
+      this.dailySync(),
+    );
+  }
+
   async dailySync(): Promise<void> {
     try {
       const r = await this.syncAll();

@@ -14,6 +14,7 @@ import { selectPublicationDisplayName } from './upload/publication-pdf-title';
 import { startEventLoopMonitor } from './common/monitoring/event-loop-monitor';
 import { isCorsOriginAllowed } from './common/cors-origin.util';
 import { compressUnlessAiStream } from './ai-assistant/ai-stream.util';
+import { RedisIoAdapter } from './redis/redis-io.adapter';
 
 (BigInt.prototype as any).toJSON = function () {
   return this.toString();
@@ -29,6 +30,11 @@ async function bootstrap() {
   // Đặt = 1 (KHÔNG dùng true) để express lấy IP do nginx ghi nhận, chống
   // client giả mạo header X-Forwarded-For nhằm né rate-limit.
   app.set('trust proxy', 1);
+
+  // Lúc deploy blue/green hai slot cùng sống: socket.io chia sẻ sự kiện qua Redis.
+  // Chưa đặt REDIS_URL thì giữ adapter mặc định (chạy trong RAM như cũ).
+  const redisUrl = process.env.REDIS_URL?.trim();
+  if (redisUrl) app.useWebSocketAdapter(new RedisIoAdapter(app, redisUrl));
 
   // Security headers (chống clickjacking, MIME-sniffing, ...).
   // - contentSecurityPolicy: tắt vì app có Swagger UI và phục vụ ảnh tĩnh

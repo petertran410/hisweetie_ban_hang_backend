@@ -3,6 +3,7 @@ import { Module, NestModule, MiddlewareConsumer } from '@nestjs/common';
 import { ConfigModule } from '@nestjs/config';
 import { APP_GUARD, APP_FILTER, APP_PIPE, APP_INTERCEPTOR } from '@nestjs/core';
 import { PrismaModule } from './prisma/prisma.module';
+import { RedisModule } from './redis/redis.module';
 import { AuthModule } from './auth/auth.module';
 import { UsersModule } from './users/users.module';
 import { RolesModule } from './roles/roles.module';
@@ -122,6 +123,7 @@ import { ManufacturersModule } from './manufacturers/manufacturers.module';
       envFilePath: '.env',
     }),
     ScheduleModule.forRoot(),
+    RedisModule,
     ThrottlerModule.forRoot({
       throttlers: [
         // Trần theo IP, chỉ cho endpoint gắn @IpCeiling. Phải đứng trước default.

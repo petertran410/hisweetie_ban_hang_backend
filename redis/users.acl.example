@@ -1,0 +1,9 @@
+# Chép thành redis/users.acl trên server (xem hướng dẫn). File chỉ chứa SHA-256 của mật khẩu,
+# mật khẩu thật chỉ nằm trong .env (REDIS_APP_PASSWORD).
+# - default off              : tắt user mặc định, không đăng nhập ẩn danh
+# - #<sha256>                : mật khẩu dạng băm
+# - ~pos:* &pos:*            : chỉ đụng key và kênh pub/sub có tiền tố pos:
+# - &pos:socket.io#/#*       : PSUBSCRIBE của socket.io adapter (ACL so mẫu PSUBSCRIBE nguyên văn)
+# - -@dangerous +info        : chặn FLUSHALL, CONFIG, KEYS, DEBUG…; ioredis cần INFO
+user default off
+user pos-app on #MAT_KHAU_SHA256 ~pos:* &pos:* &pos:socket.io#/#* +@all -@dangerous +info

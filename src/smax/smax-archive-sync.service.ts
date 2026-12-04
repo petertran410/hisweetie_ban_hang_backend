@@ -8,6 +8,7 @@ import {
 } from './smax-api.service';
 import { SmaxChatService } from './smax-chat.service';
 import { SmaxArchiveService, archiveEnabled } from './smax-archive.service';
+import { runExclusive, LOCK_TTL_SHORT } from '../redis/redis.service';
 
 const DAY_MS = 86_400_000;
 /** Quét lại chồng 5 phút so với lượt trước (tin tới trễ / đồng hồ lệch). */
@@ -54,6 +55,10 @@ export class SmaxArchiveSyncService {
   ) {}
 
   @Interval(5 * 60_000)
+  tickScheduled() {
+    return runExclusive('smax-archive-sync', LOCK_TTL_SHORT, () => this.tick());
+  }
+
   async tick() {
     if (!archiveEnabled() || this.running) return;
     this.running = true;

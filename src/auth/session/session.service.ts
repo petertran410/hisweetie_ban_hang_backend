@@ -16,6 +16,7 @@ import {
 } from './session-events';
 import { sessionConfig } from './session.config';
 import { describeUserAgent } from './user-agent.util';
+import { runExclusive, LOCK_TTL_LONG } from '../../redis/redis.service';
 
 export type RevokeReason =
   | 'logout'
@@ -530,6 +531,12 @@ export class SessionService implements OnModuleInit {
 
   /** Dọn phiên đã thu hồi / hết hạn quá 7 ngày. */
   @Cron(CronExpression.EVERY_DAY_AT_3AM)
+  cleanupScheduled() {
+    return runExclusive('auth-session-cleanup', LOCK_TTL_LONG, () =>
+      this.cleanup(),
+    );
+  }
+
   async cleanup() {
     const cutoff = new Date(Date.now() - CLEANUP_AFTER_MS);
     try {
