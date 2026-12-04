@@ -180,6 +180,19 @@ export class InvoicesController {
     return this.invoicesService.getVatTotals(query, user);
   }
 
+  @Get('vat/push-candidates')
+  @RequirePermissions('vat_invoices:push')
+  @ApiOperation({
+    summary:
+      'Mã các hóa đơn VAT match filter cần đẩy Misa (bỏ hóa đơn đã đồng bộ / đã hủy)',
+  })
+  getVatPushCandidates(
+    @Query() query: InvoiceQueryDto,
+    @CurrentUser() user: any,
+  ) {
+    return this.invoicesService.getVatPushCandidates(query, user);
+  }
+
   @Get('vat/export-detail/columns')
   @RequirePermissions('vat_invoices:export')
   @ApiOperation({ summary: 'Catalog cột export chi tiết hóa đơn VAT' })
@@ -267,6 +280,7 @@ export class InvoicesController {
     @Query('columns') columnsParam: string,
     @CurrentUser() user: any,
     @Res() res: Response,
+    @Req() req: any,
   ) {
     const selectedColumns = columnsParam
       ? columnsParam
@@ -283,7 +297,14 @@ export class InvoicesController {
       'Content-Disposition',
       `attachment; filename=HoaDon_ChiTiet_${ts}.xlsx`,
     );
-    await this.invoicesService.exportDetail(query, selectedColumns, res, user);
+    // Thiếu quyền xem giá vốn (tính theo chi nhánh X-Branch-Id) → file không có cột "Giá vốn".
+    await this.invoicesService.exportDetail(
+      query,
+      selectedColumns,
+      res,
+      user,
+      requestHasPermission(req, 'invoices:view_cost_price'),
+    );
   }
 
   @Get(':id')

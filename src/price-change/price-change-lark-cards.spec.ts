@@ -1,6 +1,6 @@
 import {
-  buildCostChangedCard,
-  buildCostChangedReply,
+  buildPriceNoticeCard,
+  buildPriceNoticeReply,
   buildGroupReply,
   buildGroupRootCard,
   buildReminderCard,
@@ -183,7 +183,7 @@ describe('thông báo giá vốn đã thay đổi', () => {
     Buffer.byteLength(JSON.stringify({ content: JSON.stringify(content) }));
 
   it('chỉ để biết: có giá trước → sau, người áp dụng; không nút, không link', () => {
-    const built = buildCostChangedCard(info, [row(1), row(2)]);
+    const built = buildPriceNoticeCard('COST', info, [row(1), row(2)]);
     const text = JSON.stringify(built.card);
     expect(built.title).toBe('Thông báo giá vốn đã thay đổi');
     expect(text).toContain('Kho Hà Nội: 100,000 → 110,000 (⬆️ +10%)');
@@ -198,7 +198,8 @@ describe('thông báo giá vốn đã thay đổi', () => {
   });
 
   it('tin trong chủ đề: tag người nhận, giá vốn cũ → mới, không có link', () => {
-    const post = buildCostChangedReply(
+    const post = buildPriceNoticeReply(
+      'COST',
       info,
       [row(1)],
       [
@@ -237,14 +238,67 @@ describe('thông báo giá vốn đã thay đổi', () => {
       name: `Nhân viên ${i}`,
       openId: `ou_${String(i).padStart(32, '0')}`,
     }));
-    const post = buildCostChangedReply(info, many, people);
+    const post = buildPriceNoticeReply('COST', info, many, people);
     expect(JSON.stringify(post)).toMatch(/… và \d+ sản phẩm khác/);
     expect(sentBytes(post)).toBeLessThan(30_000);
   });
 
+  it('tin nhóm Shopee: giá vốn, giá lẻ HCM, giá Shopee kèm theo khi không đổi', () => {
+    const rows = [
+      {
+        code: 'SP1',
+        name: 'Sản phẩm 1',
+        changes: [
+          {
+            targetName: 'Giá vốn Kho Hà Nội',
+            before: 100000,
+            after: 110000,
+          },
+          { targetName: 'BẢNG GIÁ LẺ HCM', before: 200000, after: 210000 },
+          {
+            targetName: 'BẢNG GIÁ SHOPEE',
+            before: 150000,
+            after: 150000,
+            unchanged: true,
+          },
+        ],
+      },
+      {
+        code: 'SP2',
+        name: 'Sản phẩm 2',
+        changes: [
+          {
+            targetName: 'BẢNG GIÁ SHOPEE',
+            before: null,
+            after: null,
+            unchanged: true,
+          },
+        ],
+      },
+    ];
+    const built = buildPriceNoticeCard('SHOPEE', info, rows);
+    const text = JSON.stringify(built.card);
+    expect(built.title).toBe(
+      'Thông báo thay đổi giá vốn, giá lẻ HCM, giá Shopee',
+    );
+    expect(text).toContain('Giá vốn Kho Hà Nội: 100,000 → 110,000 (⬆️ +10%)');
+    expect(text).toContain('BẢNG GIÁ LẺ HCM: 200,000 → 210,000 (⬆️ +5%)');
+    expect(text).toContain('BẢNG GIÁ SHOPEE: 150,000 (không đổi)');
+    expect(text).toContain('BẢNG GIÁ SHOPEE: chưa có giá');
+    expect(text).toContain('Giá mới đã được áp dụng trên POS (2 sản phẩm).');
+    expect(text).not.toContain('"tag":"action"');
+    const post = buildPriceNoticeReply('SHOPEE', info, rows, []);
+    expect(post.zh_cn.title).toBe(
+      'Thông báo thay đổi giá vốn, giá lẻ HCM, giá Shopee',
+    );
+    expect(JSON.stringify(post.zh_cn.content[1])).toContain(
+      'đã áp dụng giá mới trên POS (2 sản phẩm).',
+    );
+  });
+
   it('chi nhánh chưa có giá vốn thì ghi "chưa có"', () => {
     const [change] = row(1).changes;
-    const built = buildCostChangedCard(info, [
+    const built = buildPriceNoticeCard('COST', info, [
       { ...row(1), changes: [{ ...change, before: null }] },
     ]);
     expect(JSON.stringify(built.card)).toContain(
@@ -255,11 +309,11 @@ describe('thông báo giá vốn đã thay đổi', () => {
   it('liệt kê quá 10 sản phẩm, phiếu 300 dòng vẫn dưới giới hạn 30KB của Lark', () => {
     const many = Array.from({ length: 300 }, (_, i) => row(i + 1));
     const small = JSON.stringify(
-      buildCostChangedCard(info, many.slice(0, 30)).card,
+      buildPriceNoticeCard('COST', info, many.slice(0, 30)).card,
     );
     expect(small).toContain('**SP30**');
     expect(small).not.toContain('sản phẩm khác');
-    const { card } = buildCostChangedCard(info, many);
+    const { card } = buildPriceNoticeCard('COST', info, many);
     const big = JSON.stringify(card);
     expect(sentBytes(card)).toBeLessThan(30_000);
     expect(big).toMatch(/… và \d+ sản phẩm khác/);

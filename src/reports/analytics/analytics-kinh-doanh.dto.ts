@@ -15,6 +15,23 @@ import {
 } from 'class-validator';
 import { AnalyticsBusinessQueryDto } from '../dto';
 
+/** Giá trị "(Chưa có người đại diện)" của bộ lọc representatives. */
+export const KD_NO_REP = '__none__';
+
+/** Chọn nhiều theo tên: giữ nguyên từng giá trị (không tách dấu phẩy — tên có thể chứa dấu phẩy). */
+export const toNameList = ({ value }: { value: unknown }) => {
+  if (value === undefined || value === null || value === '') return undefined;
+  const arr: unknown[] = Array.isArray(value) ? value : [value];
+  const out = arr
+    .filter(
+      (v): v is string | number =>
+        typeof v === 'string' || typeof v === 'number',
+    )
+    .map((v) => String(v).trim())
+    .filter(Boolean);
+  return out.length ? out : undefined;
+};
+
 const toStrArray = ({ value }: { value: unknown }) => {
   if (value === undefined || value === null || value === '') return [];
   const arr: unknown[] = Array.isArray(value)
@@ -65,10 +82,8 @@ export const KD_CUSTOMER_SECTIONS = [
   'repeat',
   'churn',
   'demand',
-  'lermao',
-  'mutLermao',
-  'boduo',
-  'phuongHoang',
+  /** Theo dõi nhóm khách: doanh số · lợi nhuận · công nợ theo tài khoản của 1 nhóm khách. */
+  'accounts',
 ] as const;
 export type KdCustomerSection = (typeof KD_CUSTOMER_SECTIONS)[number];
 
@@ -94,10 +109,6 @@ export const KD_PIVOT_DIMS = [
 export const KD_SCOPES = [
   'all',
   'keyLermao', // dim_customers[is_customer_key_lermao] = 1
-  'lermaoKey', // khách ĐLCL Lermao × hàng thương hiệu Lermao
-  'mutLermaoKey', // khách ĐLCL Lermao × Mứt Lermao
-  'boduoKey', // khách ĐL BODUO × hàng Boduo
-  'phKey', // khách ĐL Trà Phượng Hoàng × hàng Phượng Hoàng
   'vip', // Khách VIP Cty (is_customer_key)
   'lermaoPh', // hàng thương hiệu Lermao + Phượng Hoàng
   'toppingLermao', // hàng thương hiệu Lermao (Topping Lermao theo vùng)
@@ -128,6 +139,28 @@ export class KdQueryDto extends AnalyticsBusinessQueryDto {
   @IsOptional()
   @IsString()
   productCode?: string;
+
+  /** Chọn nhiều (Kinh Doanh › Khách Hàng): thương hiệu / danh mục / mã hàng — áp cùng lúc với bản 1 giá trị. */
+  @IsOptional()
+  @Transform(toNameList)
+  @IsString({ each: true })
+  brands?: string[];
+
+  @IsOptional()
+  @Transform(toNameList)
+  @IsString({ each: true })
+  categories?: string[];
+
+  @IsOptional()
+  @Transform(toNameList)
+  @IsString({ each: true })
+  productCodes?: string[];
+
+  /** Người đại diện (đại lý ĐLCL Lermao) của khách; KD_NO_REP = khách chưa có người đại diện. */
+  @IsOptional()
+  @Transform(toNameList)
+  @IsString({ each: true })
+  representatives?: string[];
 
   @IsOptional()
   @IsIn(KD_SPECIAL_GROUPS)
@@ -231,54 +264,6 @@ export class KdVisualTargetUpdateDto {
   @Type(() => Number)
   @Min(0)
   kpiValue!: number;
-}
-
-export class KdCustomerKeyDto {
-  @IsString()
-  @IsNotEmpty()
-  customerCode!: string;
-
-  @IsOptional()
-  @IsBoolean()
-  isVip?: boolean;
-}
-
-export class KdCustomerKeyUpdateDto {
-  @IsBoolean()
-  isVip!: boolean;
-}
-
-export class KdDlclColumnDto {
-  @IsString()
-  @IsNotEmpty()
-  label!: string;
-
-  @Transform(toStrArray)
-  @IsArray()
-  @IsString({ each: true })
-  customerCodes!: string[];
-
-  @Type(() => Number)
-  @IsInt()
-  sortOrder!: number;
-}
-
-export class KdDlclColumnUpdateDto {
-  @IsOptional()
-  @IsString()
-  @IsNotEmpty()
-  label?: string;
-
-  @IsOptional()
-  @Transform(toStrArray)
-  @IsArray()
-  @IsString({ each: true })
-  customerCodes?: string[];
-
-  @IsOptional()
-  @Type(() => Number)
-  @IsInt()
-  sortOrder?: number;
 }
 
 export class KdJamFlavorDto {

@@ -19,6 +19,7 @@ import {
 } from '../audit-logs/audit-templates';
 import { INVOICE_STATUS, getStatusLabel } from 'src/invoices/dto';
 import { N8nNotifyService } from '../n8n-notify/n8n-notify.service';
+import { CARRIER_NOTIFY_SELECT } from '../carriers/carrier-line';
 import { LarkProductSyncService } from '../lark-sync/services/lark-product-sync.service';
 import {
   applyPackingToConsignments,
@@ -198,6 +199,9 @@ export class PackingSlipsService {
                 customerId: true,
                 purchaseDate: true,
                 grandTotal: true,
+                // Chành xe → kèm vào tin Zalo báo giao hàng (n8n)
+                deliveryMode: true,
+                deliveryCarrier: { select: CARRIER_NOTIFY_SELECT },
                 // Ghi chú thanh toán mới nhất → cảnh báo lệch tiền mặt cần thu.
                 paymentNotes: LATEST_PAYMENT_NOTE,
                 customer: {
@@ -239,6 +243,8 @@ export class PackingSlipsService {
                 customerId: true,
                 consignDate: true,
                 grandTotal: true,
+                deliveryMode: true,
+                deliveryCarrier: { select: CARRIER_NOTIFY_SELECT },
                 customer: {
                   select: {
                     id: true,
@@ -784,7 +790,6 @@ export class PackingSlipsService {
       // trả về để giao diện báo cho người sửa.
       return { ...updatedSlip, financeLocked: finance?.locked || [] };
     });
-
 
     // Audit log ngoài transaction
     if (userId) {

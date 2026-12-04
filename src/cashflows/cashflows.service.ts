@@ -79,6 +79,89 @@ const CASH_FLOW_LIST_SELECT = {
   },
 } as const;
 
+/** Loại chứng từ liên quan — trùng tên `CodeEntity` của CodeLink ở frontend. */
+export type CashFlowRelatedEntity =
+  | 'invoice'
+  | 'order'
+  | 'production'
+  | 'purchase-order'
+  | 'order-supplier';
+
+export interface CashFlowRelatedCode {
+  entity: CashFlowRelatedEntity;
+  code: string;
+}
+
+/** Trường xuất hóa đơn của khách / NCC (cột "Thông tin xuất hóa đơn"). */
+const CUSTOMER_INVOICE_INFO_SELECT = {
+  type: true,
+  organization: true,
+  invoiceBuyerName: true,
+  taxCode: true,
+  invoiceCccdCmnd: true,
+  invoiceAddress: true,
+  invoiceEmail: true,
+} as const;
+const SUPPLIER_INVOICE_INFO_SELECT = {
+  organization: true,
+  taxCode: true,
+} as const;
+
+type CustomerInvoiceInfo = {
+  type: number;
+  organization: string | null;
+  invoiceBuyerName: string | null;
+  taxCode: string | null;
+  invoiceCccdCmnd: string | null;
+  invoiceAddress: string | null;
+  invoiceEmail: string | null;
+};
+type SupplierInvoiceInfo = {
+  organization: string | null;
+  taxCode: string | null;
+};
+
+/**
+ * Thông tin xuất hóa đơn của người nộp/nhận, mỗi phần tử 1 dòng — cùng luật với
+ * cột trên bảng sổ quỹ (`InvoiceInfoCell`) và thẻ "Thông tin xuất hóa đơn" của
+ * khách (tổ chức: tên công ty; cá nhân: tên người mua) / NCC. Bỏ trường trống;
+ * đối tượng khác → [].
+ */
+export function invoiceInfoLines(
+  partnerType: string | null | undefined,
+  customer?: CustomerInvoiceInfo | null,
+  supplier?: SupplierInvoiceInfo | null,
+): string[] {
+  let title: string | null = null;
+  let details: Array<[string, string | null]> = [];
+  if (partnerType === 'C' && customer) {
+    const isOrg = Number(customer.type) === 1;
+    title = isOrg ? customer.organization : customer.invoiceBuyerName;
+    details = isOrg
+      ? [
+          ['Người mua', customer.invoiceBuyerName],
+          ['MST', customer.taxCode],
+          ['Địa chỉ', customer.invoiceAddress],
+          ['Email', customer.invoiceEmail],
+        ]
+      : [
+          ['MST', customer.taxCode],
+          ['CCCD', customer.invoiceCccdCmnd],
+          ['Địa chỉ', customer.invoiceAddress],
+          ['Email', customer.invoiceEmail],
+        ];
+  } else if (partnerType === 'S' && supplier) {
+    title = supplier.organization;
+    details = [['MST', supplier.taxCode]];
+  }
+  return [
+    ...(title?.trim() ? [title.trim()] : []),
+    ...details.flatMap(([label, value]) =>
+      value?.trim() ? [`${label}: ${value.trim()}`] : [],
+    ),
+  ];
+}
+
 @Injectable()
 export class CashFlowsService {
   constructor(
@@ -940,6 +1023,7 @@ export class CashFlowsService {
       pageSize = 20,
       currentItem = 0,
       includeSummary,
+      includeRelatedCodes,
     } = query;
 
     const take = limit || pageSize;
@@ -996,17 +1080,28 @@ export class CashFlowsService {
       ),
     ];
 
-    const [customers, suppliers, debtOffsetGroups] = await Promise.all([
+    const [customers, suppliers, debtOffsetGroups, relatedCodesMap] = await Promise.all([
+      // Kèm thông tin xuất hóa đơn của người nộp/nhận (cột "Thông tin xuất HĐ").
       customerIds.length
         ? this.prisma.customer.findMany({
             where: { id: { in: customerIds } },
-            select: { id: true, code: true, name: true },
+            select: {
+              id: true,
+              code: true,
+              name: true,
+              ...CUSTOMER_INVOICE_INFO_SELECT,
+            },
           })
         : Promise.resolve([]),
       supplierIds.length
         ? this.prisma.supplier.findMany({
             where: { id: { in: supplierIds } },
-            select: { id: true, code: true, name: true },
+            select: {
+              id: true,
+              code: true,
+              name: true,
+              ...SUPPLIER_INVOICE_INFO_SELECT,
+            },
           })
         : Promise.resolve([]),
       cashFlowIds.length
@@ -1020,6 +1115,9 @@ export class CashFlowsService {
             _sum: { refundAmount: true },
           })
         : Promise.resolve([]),
+      includeRelatedCodes
+        ? this.getRelatedCodesByCashFlow(cashFlows)
+        : Promise.resolve(undefined),
     ]);
 
     const customerMap = new Map(customers.map((c) => [c.id, c] as const));
@@ -1054,6 +1152,9 @@ export class CashFlowsService {
           ? (supplierMap.get(cashFlow.partnerId) ?? null)
           : null,
       debtOffsetTotal: debtOffsetMap.get(cashFlow.id) || 0,
+      ...(relatedCodesMap
+        ? { relatedCodes: relatedCodesMap.get(cashFlow.id) ?? [] }
+        : {}),
     }));
 
     return {
@@ -1062,6 +1163,153 @@ export class CashFlowsService {
       data,
       ...(summary ? { summary } : {}),
     };
+  }
+
+  /**
+   * Mã chứng từ liên quan của từng phiếu (1 trang danh sách / 1 lô xuất file) —
+   * cùng nguồn và cùng luật ghép với tab "Mã phiếu liên quan"
+   * (`getRelatedInvoicePayments`): dòng thanh toán khớp qua FK `cashFlowId`
+   * hoặc mã bắt đầu bằng mã phiếu. Gộp truy vấn cho cả lô để tránh N+1.
+   */
+  private async getRelatedCodesByCashFlow(
+    cashFlows: Array<{ id: number; code: string | null }>,
+  ): Promise<Map<number, CashFlowRelatedCode[]>> {
+    const result = new Map<number, CashFlowRelatedCode[]>();
+    const ids = cashFlows.map((cf) => cf.id);
+    if (ids.length === 0) return result;
+
+    const idSet = new Set(ids);
+    // Mã phiếu → id, và danh sách mã theo độ dài. Mã rỗng khớp mọi dòng → bỏ.
+    const idsByCode = new Map<string, number[]>();
+    for (const cf of cashFlows) {
+      if (!cf.code) continue;
+      const list = idsByCode.get(cf.code) ?? [];
+      list.push(cf.id);
+      idsByCode.set(cf.code, list);
+    }
+    const codesByLength = new Map<number, string[]>();
+    for (const code of idsByCode.keys()) {
+      const list = codesByLength.get(code.length) ?? [];
+      list.push(code);
+      codesByLength.set(code.length, list);
+    }
+
+    // "Mã dòng bắt đầu bằng mã phiếu" viết thành `left(code, L) IN (...)` theo
+    // từng độ dài L: Postgres băm danh sách mã nên chỉ quét bảng 1 lượt cho cả
+    // lô. Dùng N mẫu `LIKE 'x%'` thì mỗi dòng phải so N lần (DB collation en_US
+    // nên LIKE tiền tố cũng không dùng được index) — chậm ~10 lần ở lô 500 phiếu.
+    const prefixMatch = codesByLength.size
+      ? Prisma.join(
+          [...codesByLength].map(
+            ([len, codes]) =>
+              Prisma.sql`left(p.code, ${len}::int) IN (SELECT unnest(${codes}::text[]))`,
+          ),
+          ' OR ',
+        )
+      : Prisma.sql`FALSE`;
+    const fkMatch = Prisma.sql`p."cashFlowId" IN (SELECT unnest(${ids}::int[]))`;
+
+    type LinkedPayment = {
+      code: string;
+      cashFlowId: number | null;
+      docCode: string | null;
+    };
+
+    const [
+      invoicePayments,
+      orderPayments,
+      debtOffsets,
+      purchaseOrderPayments,
+      orderSupplierPayments,
+      payableAllocations,
+    ] = await Promise.all([
+      this.prisma.$queryRaw<LinkedPayment[]>`
+        SELECT p.code, p."cashFlowId", d.code AS "docCode"
+        FROM invoice_payments p
+        JOIN invoices d ON d.id = p."invoiceId"
+        WHERE ${fkMatch} OR ${prefixMatch}
+        ORDER BY p."paymentDate" DESC`,
+      this.prisma.$queryRaw<LinkedPayment[]>`
+        SELECT p.code, NULL::int AS "cashFlowId", d.code AS "docCode"
+        FROM order_payments p
+        JOIN orders d ON d.id = p."orderId"
+        WHERE ${prefixMatch}
+        ORDER BY p."paymentDate" DESC`,
+      this.prisma.returnOrder.findMany({
+        where: { cashFlowId: { in: ids }, refundType: 'manual_offset' },
+        select: { cashFlowId: true, invoice: { select: { code: true } } },
+        orderBy: { refundConfirmedAt: 'desc' },
+      }),
+      this.prisma.$queryRaw<LinkedPayment[]>`
+        SELECT p.code, p."cashFlowId", d.code AS "docCode"
+        FROM purchase_order_payments p
+        JOIN purchase_orders d ON d.id = p."purchaseOrderId"
+        WHERE ${fkMatch} OR ${prefixMatch}
+        ORDER BY p."paymentDate" DESC`,
+      this.prisma.$queryRaw<LinkedPayment[]>`
+        SELECT p.code, p."cashFlowId", d.code AS "docCode"
+        FROM order_supplier_payments p
+        JOIN order_suppliers d ON d.id = p."orderSupplierId"
+        WHERE ${fkMatch} OR ${prefixMatch}
+        ORDER BY p."paymentDate" DESC`,
+      this.prisma.payableAllocation.findMany({
+        where: { batch: { cashFlowId: { in: ids } }, targetType: 'production' },
+        select: { targetCode: true, batch: { select: { cashFlowId: true } } },
+      }),
+    ]);
+
+    // Phiếu sở hữu 1 dòng thanh toán: FK trỏ tới phiếu, hoặc mã dòng bắt đầu
+    // bằng mã phiếu (giữ đúng luật của tab chi tiết).
+    const lengths = [...codesByLength.keys()];
+    const ownersOf = (p: LinkedPayment) => {
+      const owners = new Set<number>();
+      if (p.cashFlowId != null && idSet.has(p.cashFlowId)) {
+        owners.add(p.cashFlowId);
+      }
+      for (const len of lengths) {
+        for (const id of idsByCode.get(p.code.slice(0, len)) ?? []) {
+          owners.add(id);
+        }
+      }
+      return owners;
+    };
+
+    const add = (
+      cashFlowId: number,
+      entity: CashFlowRelatedEntity,
+      code?: string | null,
+    ) => {
+      const value = code?.trim();
+      if (!value) return;
+      const list = result.get(cashFlowId) ?? [];
+      if (!list.some((r) => r.entity === entity && r.code === value)) {
+        list.push({ entity, code: value });
+        result.set(cashFlowId, list);
+      }
+    };
+    const addPayments = (
+      rows: LinkedPayment[],
+      entity: CashFlowRelatedEntity,
+    ) => {
+      for (const p of rows) {
+        for (const id of ownersOf(p)) add(id, entity, p.docCode);
+      }
+    };
+
+    // Thứ tự hiển thị giống tab chi tiết: HĐ → đơn hàng → phiếu SX → PN → PDN.
+    addPayments(invoicePayments, 'invoice');
+    for (const o of debtOffsets) {
+      if (o.cashFlowId != null) add(o.cashFlowId, 'invoice', o.invoice?.code);
+    }
+    addPayments(orderPayments, 'order');
+    for (const a of payableAllocations) {
+      const id = a.batch?.cashFlowId;
+      if (id != null) add(id, 'production', a.targetCode);
+    }
+    addPayments(purchaseOrderPayments, 'purchase-order');
+    addPayments(orderSupplierPayments, 'order-supplier');
+
+    return result;
   }
 
   private async getCashFlowListSummary(
@@ -3408,6 +3656,8 @@ export class CashFlowsService {
       startDate,
       endDate,
       status,
+      minAmount,
+      maxAmount,
     } = query;
 
     const where: any = {};
@@ -3472,6 +3722,13 @@ export class CashFlowsService {
       if (endDate) where.transDate.lte = new Date(endDate);
     }
 
+    // Khoảng số tiền (VND, luôn dương; phiếu chi cũng lưu số dương).
+    if (minAmount != null || maxAmount != null) {
+      where.amount = {};
+      if (minAmount != null) where.amount.gte = minAmount;
+      if (maxAmount != null) where.amount.lte = maxAmount;
+    }
+
     if (status !== undefined) where.status = status;
 
     return where;
@@ -3496,12 +3753,14 @@ export class CashFlowsService {
       { header: 'STT', key: 'stt', width: 6 },
       { header: 'Chi nhánh', key: 'branchName', width: 18 },
       { header: 'Mã phiếu', key: 'code', width: 16 },
+      { header: 'Mã phiếu liên quan', key: 'relatedCodes', width: 20 },
       { header: 'Thời gian GD', key: 'transDate', width: 18 },
       { header: 'Thời gian tạo', key: 'createdAt', width: 18 },
       { header: 'Loại', key: 'flowType', width: 10 },
       { header: 'Nhóm thu/chi', key: 'cashFlowGroupName', width: 20 },
       { header: 'Người nộp/nhận', key: 'partnerName', width: 22 },
       { header: 'Mã KH/NCC', key: 'partnerCode', width: 16 },
+      { header: 'Thông tin xuất hóa đơn', key: 'invoiceInfo', width: 40 },
       { header: 'Số điện thoại', key: 'contactNumber', width: 14 },
       { header: 'Giá trị', key: 'amount', width: 16 },
       { header: 'Hình thức TT', key: 'method', width: 14 },
@@ -3571,58 +3830,70 @@ export class CashFlowsService {
         ),
       ];
 
-      const [customers, suppliers] = await Promise.all([
+      const [customers, suppliers, relatedCodesMap] = await Promise.all([
         customerIds.length
           ? this.prisma.customer.findMany({
               where: { id: { in: customerIds } },
-              select: { id: true, code: true },
+              select: { id: true, code: true, ...CUSTOMER_INVOICE_INFO_SELECT },
             })
           : Promise.resolve([]),
         supplierIds.length
           ? this.prisma.supplier.findMany({
               where: { id: { in: supplierIds } },
-              select: { id: true, code: true },
+              select: { id: true, code: true, ...SUPPLIER_INVOICE_INFO_SELECT },
             })
           : Promise.resolve([]),
+        this.getRelatedCodesByCashFlow(batch),
       ]);
 
-      const customerCodeMap = new Map(
-        customers.map((c) => [c.id, c.code] as const),
-      );
-      const supplierCodeMap = new Map(
-        suppliers.map((s) => [s.id, s.code] as const),
-      );
+      const customerMap = new Map(customers.map((c) => [c.id, c] as const));
+      const supplierMap = new Map(suppliers.map((s) => [s.id, s] as const));
 
       for (const cf of batch) {
         stt++;
-        const partnerCode =
+        const customer =
           cf.partnerType === 'C' && cf.partnerId
-            ? (customerCodeMap.get(cf.partnerId) ?? '')
-            : cf.partnerType === 'S' && cf.partnerId
-              ? (supplierCodeMap.get(cf.partnerId) ?? '')
-              : '';
-        sheet
-          .addRow({
-            stt,
-            branchName: cf.branch?.name ?? '',
-            code: cf.code,
-            transDate: new Date(cf.transDate),
-            createdAt: new Date(cf.createdAt),
-            flowType: cf.isReceipt ? 'Thu' : 'Chi',
-            cashFlowGroupName: cf.cashFlowGroup?.name ?? '',
-            partnerName: cf.partnerName ?? '',
-            partnerCode,
-            contactNumber: cf.contactNumber ?? '',
-            amount: Number(cf.amount),
-            method: cf.method ?? '',
-            bankAccount: cf.account
-              ? `${cf.account.bankCode} - ${cf.account.accountNumber}`
-              : '',
-            description: cf.description ?? '',
-            statusValue: cf.statusValue ?? '',
-            creatorName: cf.creator?.name ?? '',
-          })
-          .commit();
+            ? customerMap.get(cf.partnerId)
+            : undefined;
+        const supplier =
+          cf.partnerType === 'S' && cf.partnerId
+            ? supplierMap.get(cf.partnerId)
+            : undefined;
+        const partnerCode = customer?.code ?? supplier?.code ?? '';
+        const row = sheet.addRow({
+          stt,
+          branchName: cf.branch?.name ?? '',
+          code: cf.code,
+          // Mỗi mã một dòng trong ô (xuống dòng + wrapText).
+          relatedCodes: (relatedCodesMap.get(cf.id) ?? [])
+            .map((r) => r.code)
+            .join('\n'),
+          transDate: new Date(cf.transDate),
+          createdAt: new Date(cf.createdAt),
+          flowType: cf.isReceipt ? 'Thu' : 'Chi',
+          cashFlowGroupName: cf.cashFlowGroup?.name ?? '',
+          partnerName: cf.partnerName ?? '',
+          partnerCode,
+          // Mỗi trường một dòng trong ô, giống cột trên bảng.
+          invoiceInfo: invoiceInfoLines(
+            cf.partnerType,
+            customer,
+            supplier,
+          ).join('\n'),
+          contactNumber: cf.contactNumber ?? '',
+          amount: Number(cf.amount),
+          method: cf.method ?? '',
+          bankAccount: cf.account
+            ? `${cf.account.bankCode} - ${cf.account.accountNumber}`
+            : '',
+          description: cf.description ?? '',
+          statusValue: cf.statusValue ?? '',
+          creatorName: cf.creator?.name ?? '',
+        });
+        for (const key of ['relatedCodes', 'invoiceInfo']) {
+          row.getCell(key).alignment = { wrapText: true, vertical: 'top' };
+        }
+        row.commit();
       }
 
       cursor += batch.length;

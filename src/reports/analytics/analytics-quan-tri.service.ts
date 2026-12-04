@@ -9,8 +9,10 @@ import {
   ANALYTICS_STATEMENT_TIMEOUT,
   AnalyticsReportsService,
   rangeDaysJoin,
-  ACTIVE_PRODUCT,
+  notExcludedSeller,
+  OTHER_TEAM_NAME,
 } from '../analytics-reports.service';
+import { AnalyticsBusinessQueryDto, SaleChannelGroup } from '../dto';
 import {
   CALENDAR_START,
   CurrentPeriod,
@@ -59,10 +61,7 @@ export const QT_PRODUCT_TYPES = [
 const TOP10_PRODUCT_TYPES = ['Hàng thương hiệu', 'Hàng thương mại'];
 /** dim_customer_type */
 export const QT_CUSTOMER_TYPES = ['Khách buôn', 'Khách lẻ', 'Khách chuỗi'];
-const OTHER_TEAM_NAME = '6.Khác';
 const BUON = 'Khách buôn';
-/** return_detail[cost_price]: bỏ tồn kho chi nhánh có mã KiotViet 631163 (Văn phòng Hà Nội). */
-const RETURN_COST_EXCLUDED_BRANCH_KIOT_ID = '631163';
 export const CUSTOMER_STATUSES = [
   'New Customer',
   'Repeat Customer',
@@ -97,6 +96,7 @@ const COLS = [
   'cost', // cost_amount
   'disc', // discount_product
   'before_disc', // revenue_detail_before_discount
+  'disc_alloc', // giảm giá hoá đơn chia về dòng hàng (sổ bán hàng)
   'amount_all',
   'cost_all',
   'orders_all',
@@ -181,7 +181,12 @@ interface QtFilter {
   saleTeamId?: number;
   customerType?: string;
   parentName?: string;
-  groupSource?: string;
+  customerGroupId?: number;
+  region?: string;
+  channel?: SaleChannelGroup;
+  productTypes?: string[];
+  excludeInternal?: boolean;
+  visualProductGroup?: string;
   productGroup?: string;
   productType?: string;
   category?: string;
@@ -388,9 +393,9 @@ export class AnalyticsQuanTriService {
             SELECT parent_name FROM (
               SELECT u.parent_name, SUM(u.v) AS v FROM (
                 SELECT x.parent_name, CASE WHEN x.ok THEN x.sub_total - x.cost ELSE 0 END AS v
-                FROM line x WHERE x.inp
-                UNION ALL SELECT x.parent_name, -x.amount FROM retx x
-                UNION ALL SELECT x.parent_name, x.cost FROM retl x WHERE x.inp
+                FROM qline x WHERE x.inp
+                UNION ALL SELECT x.parent_name, -x.amount FROM qretx x
+                UNION ALL SELECT x.parent_name, x.cost FROM qretl x WHERE x.inp
               ) u WHERE u.parent_name IS NOT NULL GROUP BY u.parent_name
             ) t ORDER BY t.v DESC, t.parent_name LIMIT ${TOP_CUSTOMERS}
           )`,
@@ -471,7 +476,7 @@ export class AnalyticsQuanTriService {
         if (!t) continue;
         const code = o.keys[0] ?? '';
         const m = byType.get(code) ?? {};
-        m[t] = { amount: o.v.amount, profit: o.v.amount - o.v.cost };
+        m[t] = { amount: o.v.amount, profit: this.netProfit(o.v) };
         byType.set(code, m);
       }
       return {
@@ -846,7 +851,7 @@ export class AnalyticsQuanTriService {
           ${oldCustomers})`)}
         SELECT DISTINCT parent_name, customer_type, is_vip FROM cust WHERE parent_name IS NOT NULL`,
       this.prisma.$queryRaw<{ group_source: string }[]>`
-        WITH ${this.chanCte()} SELECT DISTINCT group_source FROM chan ORDER BY 1`,
+        WITH ${this.base.saleChannelCte()} SELECT DISTINCT group_source FROM chan ORDER BY 1`,
     ]);
 
     const uniq = (list: (string | null | undefined)[]) =>
@@ -956,7 +961,12 @@ export class AnalyticsQuanTriService {
       saleTeamId: q.saleTeamId,
       customerType: q.customerType,
       parentName: q.parentName,
-      groupSource: q.groupSource,
+      customerGroupId: q.customerGroupId,
+      region: q.region,
+      channel: (q.channel ?? q.groupSource) as SaleChannelGroup | undefined,
+      productTypes: q.productTypes,
+      excludeInternal: q.excludeInternal,
+      visualProductGroup: q.visualProductGroup,
       productGroup: q.productGroup,
       productType: q.productType,
       category: q.category,
@@ -966,24 +976,12 @@ export class AnalyticsQuanTriService {
     };
   }
 
-  /** dim_sale_channel: kênh bán POS + nhóm nguồn (Power BI suy từ icon, ở đây theo tên kênh). */
-  private chanCte(): Prisma.Sql {
-    return Prisma.sql`
-      chan AS (
-        SELECT sc.id,
-          CASE
-            WHEN sc.id = 1 OR lower(sc.name) = lower('Bán trực tiếp') THEN 'Direct Selling'
-            WHEN lower(sc.name) ~ '(shopee|tiktok|facebook|lazada|instagram|website)' THEN 'Online'
-            ELSE 'Other'
-          END AS group_source
-        FROM sale_channels sc
-      )`;
-  }
-
   /**
-   * CTE: hoá đơn (invx), dòng hàng (line), phiếu trả (retx, retl) đã áp mọi
-   * filter của report + slicer. dateCond dùng alias x.d (ngày VN).
-   * line.inp = dòng thuộc phạm vi sản phẩm (filter ngành hàng của report + slicer sản phẩm).
+   * CTE: hoá đơn (qinvx), dòng hàng (qline), phiếu trả (qretx, qretl) dựng trên "sổ bán hàng"
+   * chung (baseCtes ledger — cùng phạm vi với Kinh Doanh: mọi người bán trừ user loại trừ,
+   * team 0 = "6.Khác", bỏ nội bộ / loại hàng / kênh là bộ lọc, giá vốn lúc bán, phiếu trả đã
+   * nhận hàng). dateCond dùng alias x.d (ngày VN).
+   * qline.inp = dòng thuộc bộ lọc sản phẩm (phạm vi loại hàng đã áp trong sổ); *_all bỏ bộ lọc này.
    */
   private async ctes(
     f: QtFilter,
@@ -991,31 +989,47 @@ export class AnalyticsQuanTriService {
     o: CteOpts,
   ): Promise<Prisma.Sql> {
     const lake = await this.base.dataLakeReady();
-    const today = todayVn();
+    const baseQ = {
+      saleTeamId: f.saleTeamId,
+      parentName: f.parentName,
+      customerGroupId: f.customerGroupId,
+      region: f.region,
+      channel: f.channel,
+      productTypes: f.productTypes,
+      excludeInternal: f.excludeInternal,
+    } as AnalyticsBusinessQueryDto;
 
-    // Lọc hoá đơn / phiếu trả theo khách, nhân viên, kênh (dùng trong invx / retx:
-    // x = hoá đơn / phiếu trả, cu = khách).
-    const invConds: Prisma.Sql[] = [
-      Prisma.sql`x.customer_code NOT IN (SELECT code FROM qexcl WHERE kind = 'customer')`,
-    ];
-    if (f.saleTeamId !== undefined && f.saleTeamId !== null)
-      invConds.push(Prisma.sql`x.team_id = ${f.saleTeamId}`);
-    if (f.customerType)
-      invConds.push(
-        Prisma.sql`lower(COALESCE(cu.customer_type, '')) = lower(${f.customerType})`,
-      );
-    if (f.parentName)
-      invConds.push(Prisma.sql`cu.parent_name = ${f.parentName}`);
-    if (f.groupSource)
-      invConds.push(Prisma.sql`x.group_source = ${f.groupSource}`);
-    const invWhere = Prisma.join(invConds, ' AND ');
+    // Lịch sử mua (Is New Customer This Month, Customer_Status): mọi hoá đơn status <> 2,
+    // bỏ người bán loại trừ (cố định + danh sách loại trừ), gồm hoá đơn cũ.
+    const histSrc = Prisma.sql`
+        SELECT c.code AS customer_code, (i."purchaseDate" + interval '7 hour')::date AS d
+        FROM invoices i JOIN customers c ON c.id = i."customerId"
+        WHERE i.status <> 2 AND ${notExcludedSeller(Prisma.raw('i."soldById"'))}
+          AND COALESCE(i."soldById"::text, '') NOT IN (
+            SELECT code FROM analytics_management_exclusions WHERE is_active AND kind = 'seller')
+        ${
+          lake
+            ? Prisma.sql`UNION ALL
+        SELECT o."customerCode", (o."purchaseDate" + interval '7 hour')::date
+        FROM data_lake.invoice o WHERE o.status <> 2`
+            : Prisma.empty
+        }`;
+    const base = await this.base.baseCtes(baseQ, dateCond, {
+      ledger: true,
+      returns: o.returns,
+      extraCustomers: o.status
+        ? Prisma.sql`SELECT h.customer_code FROM (${histSrc}) h`
+        : undefined,
+    });
 
-    // Phạm vi sản phẩm (inp).
-    const prodConds: Prisma.Sql[] = [
-      Prisma.sql`lower(COALESCE(pr.product_type, '')) IN (${Prisma.join(
-        QT_PRODUCT_TYPES.map((t) => t.toLowerCase()),
-      )})`,
-    ];
+    // Lọc thêm của Quản Trị trên hoá đơn / phiếu trả (alias a).
+    const custCond = (a: string) =>
+      f.customerType
+        ? Prisma.sql`AND lower(COALESCE(${Prisma.raw(a)}.customer_type, '')) = lower(${f.customerType})`
+        : Prisma.empty;
+
+    // Bộ lọc sản phẩm (inp; pr = prod, pi = pinfo).
+    const prodConds: Prisma.Sql[] = [];
     if (f.productType)
       prodConds.push(
         Prisma.sql`lower(pr.product_type) = lower(${f.productType})`,
@@ -1025,70 +1039,16 @@ export class AnalyticsQuanTriService {
     if (f.brand) prodConds.push(Prisma.sql`pr.brand = ${f.brand}`);
     if (f.productGroup)
       prodConds.push(Prisma.sql`pr.group2026 = ${f.productGroup}`);
+    if (f.visualProductGroup)
+      prodConds.push(Prisma.sql`pr.visual_group = ${f.visualProductGroup}`);
     if (f.productCode) prodConds.push(Prisma.sql`pr.code = ${f.productCode}`);
-    const inp = Prisma.sql`COALESCE(${Prisma.join(prodConds, ' AND ')}, false)`;
+    const inp = prodConds.length
+      ? Prisma.sql`COALESCE(${Prisma.join(prodConds, ' AND ')}, false)`
+      : Prisma.sql`true`;
 
-    const ok = (col: Prisma.Sql) =>
-      Prisma.sql`(lower(COALESCE(${col}, '')) <> lower('Đã hủy'))`;
-
-    const oldInvoices = lake
-      ? Prisma.sql`
-        UNION ALL
-        SELECT NULL::int AS id, o.code, (o."purchaseDate" + interval '7 hour')::date AS d,
-               ROUND(COALESCE(o.total, 0))::float8 AS total, COALESCE(o.discount, 0)::float8 AS discount,
-               ${ok(Prisma.sql`o."statusValue"`)} AS ok,
-               c.code AS customer_code, false AS is_new, s.team_id, ch.group_source
-        FROM data_lake.invoice o
-        JOIN seller s ON s.kiot_viet_id::text = o."soldById"
-        JOIN customers c ON c.code = o."customerCode"
-        JOIN chan ch ON ch.id = COALESCE(o."saleChannelId", 1)
-        WHERE o.status <> 2 AND c."isActive"`
-      : Prisma.empty;
-
-    // Dòng hàng chỉ giữ các cột cần dùng để CTE (vật chất hoá) nằm gọn trong bộ nhớ.
-    const lineCols = Prisma.sql`x.code, x.d, x.ok, x.customer_code, x.team_id${
-      o.status ? Prisma.sql`, x.cstatus` : Prisma.empty
-    }`;
-    const oldLines = lake
-      ? Prisma.sql`
-        UNION ALL
-        SELECT ${lineCols}, od."productCode" AS product_code,
-               COALESCE(od.quantity, 0)::float8 AS quantity, COALESCE(od.price, 0)::float8 AS price,
-               COALESCE(od.discount, 0)::float8 AS discount
-        FROM data_lake.invoice_detail od
-        JOIN invx x ON NOT x.is_new AND x.code = od."invoiceCode"
-        LEFT JOIN products p ON p.code = od."productCode"
-        WHERE ${ACTIVE_PRODUCT}`
-      : Prisma.empty;
-
-    // Lịch sử mua (cho Is New Customer This Month / Customer_Status): mọi hoá đơn
-    // của bảng invoice Power BI (status <> 2, bỏ nhân viên loại trừ, gồm hoá đơn cũ).
     const hist = o.status
-      ? Prisma.sql`
-      hist_inv AS (
-        SELECT c.code AS customer_code, (i."purchaseDate" + interval '7 hour')::date AS d
-        FROM invoices i JOIN customers c ON c.id = i."customerId"
-        WHERE i.status <> 2
-          AND COALESCE(i."soldById"::text, '') NOT IN (SELECT code FROM qexcl WHERE kind = 'seller')
-        ${
-          lake
-            ? Prisma.sql`UNION ALL
-        SELECT o."customerCode", (o."purchaseDate" + interval '7 hour')::date
-        FROM data_lake.invoice o WHERE o.status <> 2`
-            : Prisma.empty
-        }
-      ),`
-      : Prisma.empty;
-    // Khách cần tra khách cha: khách của hoá đơn trong kỳ (+ lịch sử mua, + phiếu trả).
-    const scopeSrc = [
-      o.status
-        ? Prisma.sql`SELECT customer_code FROM hist_inv`
-        : Prisma.sql`SELECT customer_code FROM inv_raw`,
-      ...(o.returns ? [Prisma.sql`SELECT customer_code FROM ret_raw`] : []),
-    ];
-    const custScope = Prisma.sql`c.code IN (${Prisma.join(scopeSrc, ' UNION ')})`;
-    const histAgg = o.status
       ? Prisma.sql`,
+      hist_inv AS (${histSrc}),
       hist_pm AS (
         SELECT DISTINCT cu.parent_name, date_trunc('month', h.d)::date AS m
         FROM hist_inv h JOIN qcust cu ON cu.code = h.customer_code
@@ -1107,8 +1067,8 @@ export class AnalyticsQuanTriService {
           END AS cstatus`
       : Prisma.sql`, false AS is_new_cust`;
     const statusJoin = o.status
-      ? Prisma.sql`LEFT JOIN hist_first hf ON hf.parent_name = cu.parent_name
-        LEFT JOIN hist_pm pp ON pp.parent_name = cu.parent_name
+      ? Prisma.sql`LEFT JOIN hist_first hf ON hf.parent_name = x.parent_name
+        LEFT JOIN hist_pm pp ON pp.parent_name = x.parent_name
           AND pp.m = (date_trunc('month', x.d) - interval '1 month')::date`
       : Prisma.empty;
     const provCte = o.province
@@ -1127,7 +1087,7 @@ export class AnalyticsQuanTriService {
         FROM customers c
         LEFT JOIN qaddr_new na ON na."customerId" = c.id
         LEFT JOIN qaddr_old oa ON oa."customerId" = c.id
-        WHERE c.code IN (SELECT customer_code FROM inv_raw)
+        WHERE c.code IN (SELECT customer_code FROM invx)
       )`
       : Prisma.empty;
     const provCol = o.province
@@ -1137,156 +1097,71 @@ export class AnalyticsQuanTriService {
       ? Prisma.sql`LEFT JOIN qprov qp ON qp.code = x.customer_code`
       : Prisma.empty;
 
-    const returns = o.returns
-      ? Prisma.sql`
-      ret_raw AS (
-        SELECT r.id, r.code, (r."createdAt" + interval '7 hour')::date AS d,
-               COALESCE(r."totalReturnAmount", 0)::float8 AS amount,
-               c.code AS customer_code, s.team_id, s.team_name, ch.group_source
-        FROM return_orders r
-        LEFT JOIN invoices i ON i.id = r."invoiceId"
-        JOIN seller s ON s.user_id = COALESCE(i."soldById", r."createdBy")
-        JOIN customers c ON c.id = COALESCE(i."customerId", r."customerId") AND c."isActive"
-        JOIN chan ch ON ch.id = COALESCE(i."saleChannelId", 1)
-        WHERE r.status <> 5
-          AND (r."createdAt" + interval '7 hour')::date BETWEEN ${CALENDAR_START}::date AND ${today}::date
-      ),
-      ret_in AS (SELECT * FROM ret_raw x WHERE ${dateCond}),`
-      : Prisma.empty;
     const retTail = o.returns
       ? Prisma.sql`,
-      retx AS (
-        SELECT x.*, cu.parent_name, cu.customer_type, cu.is_vip, cu.region
-        FROM ret_in x JOIN qcust cu ON cu.code = x.customer_code
-        WHERE ${invWhere}
-      ),
-      retl AS (
-        SELECT x.*, pr.product_type, pr.category, pr.brand, pr.group2026,
+      qretl AS (
+        SELECT r.return_id AS id, r.return_code AS code, r.d, r.customer_code,
+               r.team_id, r.team_name, r.channel AS group_source,
+               r.parent_name, r.customer_type, r.is_vip, r.region,
+               r.product_type, r.category, r.brand, r.group2026,
                pi.name AS product_name, pi.origin,
-               COALESCE(rd."totalAmount", 0)::float8 AS sub_total,
-               COALESCE(rd."requestQuantity", rd."confirmedQuantity", 0)::float8
-                 * COALESCE(pc.return_cost_price, 0) AS cost,
+               r.amount AS sub_total, r.cost::float8 AS cost,
                ${inp} AS inp
-        FROM return_order_details rd
-        JOIN retx x ON x.id = rd."returnOrderId"
-        LEFT JOIN prod pr ON pr.code = rd."productCode"
-        LEFT JOIN pinfo pi ON pi.code = rd."productCode"
-        LEFT JOIN pcost pc ON pc.code = rd."productCode"
-        WHERE COALESCE(pi.is_active, true)
+        FROM ret_line r
+        LEFT JOIN prod pr ON pr.code = r.product_code
+        LEFT JOIN pinfo pi ON pi.code = r.product_code
+        WHERE true ${custCond('r')}
+      ),
+      qretx AS (
+        SELECT id, code, d, customer_code, team_id, team_name, group_source,
+               parent_name, customer_type, is_vip, region,
+               SUM(sub_total)::float8 AS amount
+        FROM qretl
+        GROUP BY id, code, d, customer_code, team_id, team_name, group_source,
+                 parent_name, customer_type, is_vip, region
       )`
       : Prisma.empty;
 
     return Prisma.sql`
-      ${this.base.prodCte()},
+      ${base},
       pinfo AS (
         SELECT DISTINCT ON (p.code) p.code, p.name, p.middle_name AS origin,
                COALESCE(p."basePrice", 0)::float8 AS base_price, p."isActive" AS is_active
         FROM products p ORDER BY p.code, p.id
       ),
-      pcost AS (
-        SELECT p.code, MAX(iv.cost)::float8 AS cost_price,
-               MAX(iv.cost) FILTER (
-                 WHERE COALESCE(b.kiot_viet_id::text, '') <> ${RETURN_COST_EXCLUDED_BRANCH_KIOT_ID}
-               )::float8 AS return_cost_price
-        FROM inventories iv
-        JOIN products p ON p.id = iv."productId"
-        LEFT JOIN branches b ON b.id = iv."branchId"
-        GROUP BY p.code
-      ),
-      qexcl AS (
-        SELECT kind, code FROM analytics_management_exclusions WHERE is_active
-      ),
-      seller AS (
-        SELECT u.id AS user_id, u.kiot_viet_id,
-               COALESCE(t.id, 0) AS team_id, COALESCE(t.name, ${OTHER_TEAM_NAME}) AS team_name
-        FROM users u
-        LEFT JOIN analytics_sale_team_members m ON m.user_id = u.id
-        LEFT JOIN analytics_sale_teams t ON t.id = m.team_id
-        WHERE u.id::text NOT IN (SELECT code FROM qexcl WHERE kind = 'seller')
-      ),
-      ${this.chanCte()},
-      inv_all AS (
-        SELECT i.id, i.code, (i."purchaseDate" + interval '7 hour')::date AS d,
-               ROUND(COALESCE(i."totalAmount", 0))::float8 AS total,
-               COALESCE(i.discount, 0)::float8 AS discount,
-               ${ok(Prisma.sql`i."statusValue"`)} AS ok,
-               c.code AS customer_code, true AS is_new, s.team_id, ch.group_source
-        FROM invoices i
-        JOIN seller s ON s.user_id = i."soldById"
-        JOIN customers c ON c.id = i."customerId"
-        JOIN chan ch ON ch.id = COALESCE(i."saleChannelId", 1)
-        WHERE i.status <> 2 AND c."isActive"
-        ${oldInvoices}
-      ),
-      inv_rng AS (
-        SELECT * FROM inv_all x
-        WHERE x.d >= ${CALENDAR_START}::date AND x.d <= ${today}::date AND ${dateCond}
-      ),
-      -- Chỉ tính sản phẩm còn hoạt động (trừ tiền dòng ngừng hoạt động khỏi tổng hoá đơn).
-      ${this.base.inactiveLineCtes('inv_rng', lake)},
-      inv_raw AS (${this.base.activeInvoiceSelect('inv_rng', lake, [
-        'id',
-        'code',
-        'd',
-        'total',
-        'discount',
-        'ok',
-        'customer_code',
-        'is_new',
-        'team_id',
-        'group_source',
-      ])}),
-      ${returns}
-      ${hist}
-      ${this.base.custCte(custScope)},
       -- MATERIALIZED: tra quy tắc khách cha 1 lần / khách (không lặp theo từng hoá đơn)
       qcust AS MATERIALIZED (
         SELECT cu.*, c.name AS customer_name FROM cust cu JOIN customers c ON c.id = cu.id
-      ),
-      qteam AS (SELECT DISTINCT team_id, team_name FROM seller)
-      ${histAgg}
+      )
+      ${hist}
       ${provCte},
-      invx AS (
-        SELECT x.*, cu.parent_name, cu.customer_type, cu.is_vip, cu.region, tm.team_name
+      qinvx AS (
+        SELECT x.id, x.code, x.d, x.total, x.discount, x.ok, x.customer_code, x.is_new,
+               x.team_id, x.team_name, x.channel AS group_source,
+               x.parent_name, x.customer_type, x.is_vip, x.region, cu.customer_name
                ${statusCols} ${provCol}
-        FROM inv_raw x
-        JOIN qcust cu ON cu.code = x.customer_code
-        LEFT JOIN qteam tm ON tm.team_id = x.team_id
+        FROM invx x
+        LEFT JOIN qcust cu ON cu.code = x.customer_code
         ${statusJoin}
         ${provJoin}
-        WHERE ${invWhere}
+        WHERE true ${custCond('x')}
       ),
-      line_raw AS (
-        SELECT ${lineCols}, p.code AS product_code,
-               COALESCE(d.quantity, 0)::float8 AS quantity, COALESCE(d.price, 0)::float8 AS price,
-               COALESCE(d.discount, 0)::float8 AS discount
-        FROM invoice_details d
-        JOIN invx x ON x.is_new AND x.id = d."invoiceId"
-        LEFT JOIN products p ON p.id = d."productId"
-        WHERE ${ACTIVE_PRODUCT}
-        ${oldLines}
-      ),
-      line AS (
+      qline AS (
         SELECT l.code, l.d, l.ok, l.customer_code, l.team_id, l.product_code,
-               ${o.status ? Prisma.sql`l.cstatus,` : Prisma.empty}
-               q.qty AS quantity_r,
-               ROUND(l.quantity * l.price - l.quantity * l.discount)::float8 AS sub_total,
-               q.qty * COALESCE(pc.cost_price, 0) AS cost,
-               ROUND(l.discount) * q.qty AS disc,
-               q.qty * (CASE WHEN ROUND(l.price) = 0
-                              AND lower(COALESCE(pr.product_type, '')) IN (lower('Hàng thương hiệu'), lower('Hàng thương mại'))
-                             THEN COALESCE(pi.base_price, 0) ELSE ROUND(l.price) END) AS before_disc,
+               ${o.status ? Prisma.sql`x.cstatus,` : Prisma.empty}
+               ROUND(l.quantity)::float8 AS quantity_r,
+               l.sub_total, l.cost, l.line_disc AS disc, l.disc_alloc,
+               (CASE WHEN l.gross = 0
+                          AND lower(COALESCE(pr.product_type, '')) IN (lower('Hàng thương hiệu'), lower('Hàng thương mại'))
+                     THEN ROUND(l.quantity) * COALESCE(pi.base_price, 0) ELSE l.gross END)::float8 AS before_disc,
                ${inp} AS inp,
-               cu.parent_name, cu.customer_type, cu.is_vip, cu.region, cu.customer_name,
-               tm.team_name, pr.product_type, pr.category, pr.brand, pr.group2026,
+               x.parent_name, x.customer_type, x.is_vip, x.region, x.customer_name,
+               x.team_name, pr.product_type, pr.category, pr.brand, pr.group2026,
                pi.name AS product_name, pi.origin
         FROM line_raw l
-        LEFT JOIN qcust cu ON cu.code = l.customer_code
-        LEFT JOIN qteam tm ON tm.team_id = l.team_id
-        CROSS JOIN LATERAL (SELECT ROUND(l.quantity)::float8 AS qty) q
+        JOIN qinvx x ON x.is_new = l.is_new AND x.code = l.code
         LEFT JOIN prod pr ON pr.code = l.product_code
         LEFT JOIN pinfo pi ON pi.code = l.product_code
-        LEFT JOIN pcost pc ON pc.code = l.product_code
       )
       ${retTail}`;
   }
@@ -1313,8 +1188,9 @@ export class AnalyticsQuanTriService {
       }
       m.quantity = sum('x.quantity_r', 'x.inp');
       m.cost = sum('x.cost', 'x.inp AND x.ok');
-      m.disc = sum('x.disc', 'x.inp');
-      m.before_disc = sum('x.before_disc', 'x.inp');
+      m.disc = sum('x.disc', 'x.inp AND x.ok');
+      m.before_disc = sum('x.before_disc', 'x.inp AND x.ok');
+      m.disc_alloc = sum('x.disc_alloc', 'x.inp AND x.ok');
       if (s.all) {
         m.amount_all = sum('x.sub_total', 'x.ok');
         m.cost_all = sum('x.cost', 'x.ok');
@@ -1346,10 +1222,10 @@ export class AnalyticsQuanTriService {
   /** FROM … WHERE … chung của một spec. */
   private specFrom(s: Spec): Prisma.Sql {
     const from = {
-      line: Prisma.sql`line x`,
-      inv: Prisma.sql`invx x`,
-      ret: Prisma.sql`retx x`,
-      retl: Prisma.sql`retl x`,
+      line: Prisma.sql`qline x`,
+      inv: Prisma.sql`qinvx x`,
+      ret: Prisma.sql`qretx x`,
+      retl: Prisma.sql`qretl x`,
     }[s.src];
     const conds: Prisma.Sql[] = [];
     if (s.src === 'line' && !s.all) conds.push(Prisma.sql`x.inp`);
@@ -1643,25 +1519,33 @@ export class AnalyticsQuanTriService {
     return { current: cur, previous: prev, growth };
   }
 
-  /** net_profit = gross_profit - (return_amount - cost_return_detail_amount). */
+  /**
+   * Doanh thu thuần = tiền hàng (sau giảm giá dòng) − giảm giá hoá đơn (chia về dòng) − hàng trả;
+   * cùng bộ lọc sản phẩm (inp) cho cả 3 phần.
+   */
+  private netRevenue(v: QtAgg): number {
+    return v.amount - v.disc_alloc - v.ret_detail;
+  }
+
+  /** Lợi nhuận gộp = doanh thu thuần − giá vốn hàng bán thuần (giá vốn − giá vốn hàng trả). */
   private netProfit(v: QtAgg): number {
-    return v.amount - v.cost - (v.ret_amount - v.ret_cost);
+    return this.netRevenue(v) - (v.cost - v.ret_cost);
   }
 
-  /** _margin = net_profit / switch_revenue (Revenue Detail). */
+  /** Biên lợi nhuận = lợi nhuận gộp / doanh thu thuần. */
   private netMargin(v: QtAgg): number | null {
-    return this.div(this.netProfit(v), v.amount);
+    return this.div(this.netProfit(v), this.netRevenue(v));
   }
 
+  /** Chỉ số 1 nhóm: lợi nhuận / biên cùng công thức với thẻ và P&L (hàng trả có khi nhóm có số trả). */
   private metrics(v: QtAgg): QtMetricValues {
-    const profit = v.amount - v.cost;
     return {
       amount: v.amount,
       orders: v.orders,
       customers: v.customers,
       quantity: v.quantity,
-      profit,
-      margin: this.div(profit, v.amount),
+      profit: this.netProfit(v),
+      margin: this.netMargin(v),
     };
   }
 
@@ -1695,8 +1579,6 @@ export class AnalyticsQuanTriService {
 
   /** 6 thẻ + % so kỳ trước (growth_*_samePeriod). */
   private growthCards(c: QtAgg, p: QtAgg) {
-    const profitC = c.amount - c.cost;
-    const profitP = p.amount - p.cost;
     const nmC = this.netMargin(c);
     const nmP = this.netMargin(p);
     return {
@@ -1710,11 +1592,11 @@ export class AnalyticsQuanTriService {
         this.div(c.revenue, c.inv_customers),
         this.div(p.revenue, p.inv_customers),
       ),
-      /** gross_profit; % = growth_netProfit_samePeriod (net_detail_profit). */
-      grossProfit: this.card(profitC, profitP),
-      /** switch_margin (product_margin); % = growth_margin_samePeriod (_margin, có trừ trả hàng). */
+      /** Lợi nhuận gộp (netProfit: đã trừ giảm giá hoá đơn và hàng trả). */
+      grossProfit: this.card(this.netProfit(c), this.netProfit(p)),
+      /** Biên lợi nhuận = lợi nhuận gộp / doanh thu thuần. */
       margin: {
-        current: this.div(profitC, c.amount),
+        current: nmC,
         previous: nmP,
         growth: this.card(nmC, nmP).growth,
       },
@@ -1723,15 +1605,18 @@ export class AnalyticsQuanTriService {
 
   /** Cột của "Báo cáo kết quả kinh doanh" (pl_value, nhánh không lọc product_group_lv2). */
   private plColumn(team: string | null, v: QtAgg) {
-    const discount = v.disc + v.inv_discount;
+    // Giảm giá = phần chênh giữa giá trước giảm và tiền hàng (giảm giá dòng, hàng tặng tính theo
+    // giá bán gốc) + giảm giá hoá đơn → tiền hàng trước giảm − giảm giá − hàng trả = doanh thu thuần.
+    const discount = v.before_disc - v.amount + v.disc_alloc;
     return {
       team,
       grossRevenue: v.before_disc,
       discount,
       discountRate: this.div(discount, v.before_disc),
-      returns: v.ret_amount,
-      netRevenue: v.revenue - v.ret_amount,
-      cost: v.cost,
+      returns: v.ret_detail,
+      netRevenue: this.netRevenue(v),
+      /** Giá vốn hàng bán thuần (đã trừ giá vốn hàng trả). */
+      cost: v.cost - v.ret_cost,
       grossProfit: this.netProfit(v),
       margin: this.netMargin(v),
     };
@@ -1739,14 +1624,13 @@ export class AnalyticsQuanTriService {
 
   /** Các giá trị của bảng "Báo cáo kết quả kinh doanh theo khách / hàng hoá". */
   private detailValues(v: QtAgg) {
-    const profit = v.amount - v.cost;
     return {
       amount: v.amount,
       cost: v.cost,
-      profit,
-      margin: this.div(profit, v.amount),
+      profit: this.netProfit(v),
+      margin: this.netMargin(v),
       quantity: v.quantity,
-      discount: v.disc,
+      discount: v.disc + v.disc_alloc,
     };
   }
 
@@ -1761,6 +1645,7 @@ export class AnalyticsQuanTriService {
       orders: v.inv_orders,
       revenue: v.revenue,
       cost: v.cost,
+      profit: this.netProfit(v),
       margin: this.netMargin(v),
     };
   }

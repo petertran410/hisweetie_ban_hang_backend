@@ -13,6 +13,7 @@ import {
   Min,
 } from 'class-validator';
 import { ANALYTICS_AXES, AnalyticsAxis } from '../dto';
+import { toNameList } from './analytics-kinh-doanh.dto';
 
 // Query chung các trang Phân tích › Khách Hàng: ĐLCL Lermao / Mứt Lermao / Boduo /
 // Phượng Hoàng, Biên Thương Mại, Chi Tiết, Xuất Data (thay các slicer Power BI).
@@ -123,16 +124,29 @@ export class AnalyticsDlclQueryDto {
   @IsString()
   productName?: string;
 
+  /** Người đại diện (đại lý ĐLCL Lermao) của khách; '__none__' = khách chưa có người đại diện. */
+  @IsOptional()
+  @Transform(toNameList)
+  @IsString({ each: true })
+  representatives?: string[];
+
   /** Bảng khách × hàng: mở rộng 1 hàng cấp 1 (khách cha) → chỉ trả hàng con của khách đó. */
   @IsOptional()
   @IsString()
   expand?: string;
 
-  /** Trang Xuất Data: trả toàn bộ hàng con để tải CSV. */
+  /** Xuất file: Xuất Data trả toàn bộ hàng con, các trang ĐLCL trả đủ dòng chi tiết. */
   @IsOptional()
   @Transform(({ value }) => value === true || value === 'true' || value === '1')
   @IsBoolean()
   full?: boolean;
+
+  /** Trang ĐLCL (Mứt Lermao / Boduo / Phượng Hoàng): chỉ trả hóa đơn của 1 hàng bảng theo khách
+   * (người đại diện / khách cha / tên khách); '__blank__' = hàng (Trống). */
+  @IsOptional()
+  @IsString()
+  @MaxLength(300)
+  invoicesOf?: string;
 
   /** Trang ĐLCL Lermao: các cột đại lý đang chọn ("Collums ĐLCL"); trống = tất cả. */
   @IsOptional()
@@ -161,6 +175,13 @@ export class AnalyticsStrategicProgramUpdateDto {
   @IsOptional()
   @IsString()
   brand?: string | null;
+
+  // Danh mục (products.child_name); rỗng = mọi danh mục
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(200)
+  @IsString({ each: true })
+  categories?: string[];
 }
 
 export class AnalyticsStrategicDistributorDto {

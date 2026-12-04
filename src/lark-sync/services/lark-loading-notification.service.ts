@@ -217,6 +217,7 @@ export class LarkLoadingNotificationService {
     const buildRow = (
       codeContent: string,
       customerContent: string,
+      packagesContent: string,
       isHeader = false,
     ) => {
       const cellBg = isHeader ? 'grey' : undefined;
@@ -239,12 +240,16 @@ export class LarkLoadingNotificationService {
         flex_mode: 'none',
         horizontal_spacing: 'small',
         ...(cellBg ? { background_style: cellBg } : {}),
-        columns: [makeCol(2, codeContent), makeCol(3, customerContent)],
+        columns: [
+          makeCol(2, codeContent),
+          makeCol(3, customerContent),
+          makeCol(1, packagesContent),
+        ],
       };
     };
 
     const itemRows: any[] = [];
-    itemRows.push(buildRow('**Mã HĐ**', '**Khách hàng**', true));
+    itemRows.push(buildRow('**Mã HĐ**', '**Khách hàng**', '**Số kiện**', true));
 
     const invoices = loading.invoices || [];
     for (const link of invoices) {
@@ -254,7 +259,12 @@ export class LarkLoadingNotificationService {
       const customerName = customer?.name || '';
       const phone = customer?.contactNumber || '';
       const customerLine = [customerName, phone].filter(Boolean).join('\n');
-      itemRows.push(buildRow(invCode, customerLine));
+      // Số kiện từng chứng từ (phiếu tạo trước 04/12/2026 không có → "—")
+      const packages =
+        link.numberOfPackages != null
+          ? this.formatNumber(link.numberOfPackages)
+          : '—';
+      itemRows.push(buildRow(invCode, customerLine, packages));
     }
 
     const consignmentCount = (invoices as { consignment?: unknown }[]).filter(

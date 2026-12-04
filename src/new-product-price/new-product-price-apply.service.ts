@@ -690,7 +690,37 @@ export class NewProductPriceApplyService {
       'new_product_price.apply',
       `Áp dụng tạo sản phẩm ${productCode} từ phiếu ${ticket.code}`,
     );
-    this.notify.send('PRODUCT_CREATED', id, { actorId: user.id });
+    // Tin cho người theo dõi giá Shopee: giá vốn từng nhóm, giá lẻ HCM, giá Shopee (luôn có dòng).
+    const priceOf = (key: string) =>
+      preview.plan.prices.find((p) => p.key === key);
+    const sgRetail = priceOf('SG_RETAIL');
+    const shopee = priceOf('SHOPEE');
+    this.notify.sendProductCreated(id, { actorId: user.id }, [
+      ...preview.plan.costs
+        .filter((c) => c.cost !== null && c.branches.length)
+        .map((c) => ({ targetName: c.label, before: null, after: c.cost })),
+      ...(sgRetail
+        ? [
+            {
+              targetName: sgRetail.priceBookName,
+              before: null,
+              after: sgRetail.price,
+            },
+          ]
+        : []),
+      shopee
+        ? {
+            targetName: shopee.priceBookName,
+            before: null,
+            after: shopee.price,
+          }
+        : {
+            targetName: 'Giá Shopee',
+            before: null,
+            after: null,
+            unchanged: true,
+          },
+    ]);
     return this.service.findOne(id, user);
   }
 }

@@ -248,6 +248,130 @@ describe('MisaVoucherService OpenAPI flow', () => {
     });
   });
 
+  describe('token refresh on token errors', () => {
+    const payload = {
+      org_company_code: 'company-code',
+      voucher: [{ org_refid: 'org-refid', org_refno: 'INV-001' }],
+    };
+
+    const makeService = (post: jest.Mock, forceRefreshToken: jest.Mock) => {
+      const service = new MisaVoucherService(
+        makeConfig() as any,
+        { post } as any,
+        {} as any,
+        {
+          getAccessToken: jest.fn().mockResolvedValue('access-token'),
+          forceRefreshToken,
+        } as any,
+        {} as any,
+      );
+      jest.spyOn((service as any).logger, 'error').mockImplementation(() => {});
+      jest.spyOn((service as any).logger, 'warn').mockImplementation(() => {});
+      const sleep = jest
+        .spyOn(service as any, 'sleep')
+        .mockResolvedValue(undefined);
+      return { service, sleep };
+    };
+
+    it('refreshes the token and resends when Misa returns ExpiredToken', async () => {
+      const post = jest
+        .fn()
+        .mockReturnValueOnce(
+          of({
+            data: {
+              Success: false,
+              ErrorCode: 'ExpiredToken',
+              ErrorMessage: 'Token expired',
+            },
+          }),
+        )
+        .mockReturnValueOnce(of({ data: { Success: true, Data: 'queued' } }));
+      const forceRefreshToken = jest.fn().mockResolvedValue('new-token');
+      const { service, sleep } = makeService(post, forceRefreshToken);
+
+      await expect(
+        (service as any).sendVoucherToMisa(payload),
+      ).resolves.toEqual({ success: true, message: 'queued' });
+      expect(forceRefreshToken).toHaveBeenCalledTimes(1);
+      expect(post).toHaveBeenCalledTimes(2);
+      expect(sleep).not.toHaveBeenCalled();
+    });
+
+    it('refreshes the token on HTTP 401', async () => {
+      const post = jest
+        .fn()
+        .mockReturnValueOnce(
+          throwError(() => ({
+            message: 'Request failed with status code 401',
+            response: { status: 401, data: {} },
+          })),
+        )
+        .mockReturnValueOnce(of({ data: { Success: true, Data: 'queued' } }));
+      const forceRefreshToken = jest.fn().mockResolvedValue('new-token');
+      const { service } = makeService(post, forceRefreshToken);
+
+      await expect(
+        (service as any).sendVoucherToMisa(payload),
+      ).resolves.toMatchObject({ success: true });
+      expect(forceRefreshToken).toHaveBeenCalledTimes(1);
+      expect(post).toHaveBeenCalledTimes(2);
+    });
+
+    it('refreshes only once when the new token is rejected too', async () => {
+      const post = jest.fn().mockReturnValue(
+        of({
+          data: {
+            Success: false,
+            ErrorCode: 'InvalidToken',
+            ErrorMessage: 'Token invalid',
+          },
+        }),
+      );
+      const forceRefreshToken = jest.fn().mockResolvedValue('new-token');
+      const { service } = makeService(post, forceRefreshToken);
+
+      const result = await (service as any).sendVoucherToMisa(payload);
+
+      expect(result).toMatchObject({ success: false, stage: 'misa_rejected' });
+      expect(forceRefreshToken).toHaveBeenCalledTimes(1);
+      expect(post).toHaveBeenCalledTimes(2);
+    });
+
+    it('returns the original error when getting a new token fails', async () => {
+      const post = jest.fn().mockReturnValue(
+        of({
+          data: { Success: false, ErrorCode: 'InvalidAccessToken' },
+        }),
+      );
+      const forceRefreshToken = jest
+        .fn()
+        .mockRejectedValue(new Error('Misa connect failed'));
+      const { service } = makeService(post, forceRefreshToken);
+
+      const result = await (service as any).sendVoucherToMisa(payload);
+
+      expect(result.success).toBe(false);
+      expect(result.message).toContain('InvalidAccessToken');
+      expect(result.message).toContain('Misa connect failed');
+      expect(post).toHaveBeenCalledTimes(1);
+    });
+
+    it('does not refresh the token for other Misa rejections', async () => {
+      const post = jest
+        .fn()
+        .mockReturnValue(
+          of({ data: { Success: false, ErrorCode: 'InvalidParam' } }),
+        );
+      const forceRefreshToken = jest.fn();
+      const { service } = makeService(post, forceRefreshToken);
+
+      await (service as any).sendVoucherToMisa(payload);
+
+      expect(forceRefreshToken).not.toHaveBeenCalled();
+      expect(post).toHaveBeenCalledTimes(1);
+    });
+  });
+
   describe('bulk pacing', () => {
     const queued = {
       success: true,

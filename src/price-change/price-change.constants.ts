@@ -1,3 +1,5 @@
+import { normalizePriceBookName } from '../lark-sync/helpers/product-field-mapping';
+
 // Hằng số luồng "Thay đổi giá sản phẩm" (chuyển từ Lark Base).
 
 export const PC_STAGE = {
@@ -87,6 +89,16 @@ export const PC_ACTION = {
   COMMENT: 'COMMENT',
 } as const;
 export type PcAction = (typeof PC_ACTION)[keyof typeof PC_ACTION];
+
+/** Bảng giá Shopee: nhận theo tên có chữ "Shopee". */
+export const isShopeePriceBook = (name: string) => /shopee/i.test(name);
+
+const priceBookKey = (name: string) =>
+  normalizePriceBookName(name.normalize('NFC'));
+const HCM_RETAIL_KEY = priceBookKey('Bảng Giá Lẻ HCM');
+/** Bảng giá lẻ HCM ("BẢNG GIÁ LẺ HCM" — cũng là bảng nhận "SG - Giá Lẻ" của Bảng giá SP mới). */
+export const isHcmRetailPriceBook = (name: string) =>
+  priceBookKey(name) === HCM_RETAIL_KEY;
 
 export const CODE_PREFIX = 'TDG';
 /** Id ảo của "Bảng giá chung" = product.basePrice (cùng quy ước price-books.service). */

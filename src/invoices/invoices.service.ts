@@ -1324,6 +1324,25 @@ export class InvoicesService {
     return counts;
   }
 
+  /** Cột sort của trang hóa đơn VAT; giá trị khác → mặc định createdAt. */
+  private resolveVatSort(
+    rawOrderBy?: string,
+    orderDirection?: string,
+  ): { sortField: string; sortDir: 'asc' | 'desc' } {
+    const VAT_SORT_FIELDS = [
+      'purchaseDate',
+      'createdAt',
+      'updatedAt',
+      'grandTotal',
+    ];
+    const sortField =
+      rawOrderBy && VAT_SORT_FIELDS.includes(rawOrderBy)
+        ? rawOrderBy
+        : 'createdAt';
+    const sortDir = orderDirection === 'asc' ? 'asc' : 'desc';
+    return { sortField, sortDir };
+  }
+
   /**
    * Danh sách hóa đơn cho trang /don-hang/hoa-don-vat.
    * Tái dùng nguyên filter `buildInvoiceListWhere`, nhưng mỗi hóa đơn được gắn
@@ -1347,19 +1366,10 @@ export class InvoicesService {
       currentItem !== undefined ? currentItem : (page - 1) * effectiveLimit;
 
     const where = await this.buildInvoiceListWhere(query, currentUser);
-
-    // Các field sort của trang hóa đơn VAT; giá trị khác → mặc định createdAt.
-    const VAT_SORT_FIELDS = [
-      'purchaseDate',
-      'createdAt',
-      'updatedAt',
-      'grandTotal',
-    ];
-    const sortField =
-      rawOrderBy && VAT_SORT_FIELDS.includes(rawOrderBy)
-        ? rawOrderBy
-        : 'createdAt';
-    const sortDir = orderDirection === 'asc' ? 'asc' : 'desc';
+    const { sortField, sortDir } = this.resolveVatSort(
+      rawOrderBy,
+      orderDirection,
+    );
 
     const [data, total] = await this.prisma.$transaction([
       this.prisma.invoice.findMany({
@@ -1503,6 +1513,53 @@ export class InvoicesService {
     };
   }
 
+  /**
+   * Toàn bộ hóa đơn match filter trang hóa đơn VAT (không phân trang) để đẩy
+   * Misa hàng loạt theo bộ lọc. Cùng filter + thứ tự với findAllVat nên khớp
+   * `total` trên bảng. Bỏ trước các hóa đơn mà createSaleVoucherFromInvoice
+   * (không force) chắc chắn từ chối: đã hủy, đã đồng bộ / đã có mã chứng từ.
+   * Chỉ trả id + code (id để frontend ghép thông tin người mua nhập tay).
+   */
+  async getVatPushCandidates(query: InvoiceQueryDto, currentUser?: any) {
+    const where = await this.buildInvoiceListWhere(query, currentUser);
+    const { sortField, sortDir } = this.resolveVatSort(
+      query.orderBy,
+      query.orderDirection,
+    );
+
+    const rows = await this.prisma.invoice.findMany({
+      where,
+      orderBy: [{ [sortField]: sortDir }, { id: sortDir }],
+      select: {
+        id: true,
+        code: true,
+        status: true,
+        misaSyncStatus: true,
+        misaOrgRefId: true,
+      },
+    });
+
+    let skippedCancelled = 0;
+    let skippedSynced = 0;
+    const invoices: { id: number; code: string }[] = [];
+    for (const row of rows) {
+      if (row.status === 2) {
+        skippedCancelled++;
+      } else if (row.misaSyncStatus === 'SYNCED' || row.misaOrgRefId) {
+        skippedSynced++;
+      } else {
+        invoices.push({ id: row.id, code: row.code });
+      }
+    }
+
+    return {
+      total: rows.length,
+      invoices,
+      skippedSynced,
+      skippedCancelled,
+    };
+  }
+
   async findPickupDetails(ids: number[]) {
     if (ids.length === 0) return [];
 
@@ -1586,13 +1643,93 @@ export class InvoicesService {
       Number(invoice.paidAmount),
     );
 
+    const details = await this.attachLineCostPrice(invoice);
+
     return {
       ...invoice,
+      details,
       returnOrderAmount: returnSummary.returnOrderAmount,
       cashRefundAmount: returnSummary.cashRefundAmount,
       debtOffsetAmount: returnSummary.debtOffsetAmount,
       remainingAmount: returnSummary.remainingAmount,
     };
+  }
+
+  /**
+   * Giá vốn 1 đơn vị gốc LÚC BÁN của từng dòng HĐ, key `${invoiceId}:${productId}`.
+   * Cách tính giống báo cáo Lợi nhuận (lg_cost): bình quân costPrice của thẻ
+   * kho SALE của HĐ (quantity < 0, costPrice > 0). Dòng không có trong map
+   * (HĐ cũ, giá vốn 0đ lúc bán) → dùng fallbackUnitCost.
+   * Dùng chung cho chi tiết HĐ (findOne) và file "Xuất chi tiết" (exportDetail).
+   */
+  private async loadSaleUnitCosts(
+    invoiceIds: number[],
+    productIds: number[],
+  ): Promise<Map<string, number>> {
+    const out = new Map<string, number>();
+    if (!invoiceIds.length || !productIds.length) return out;
+    const logs = await this.prisma.inventoryLog.findMany({
+      where: {
+        refType: 'invoice',
+        refId: { in: invoiceIds },
+        productId: { in: productIds },
+        quantity: { lt: 0 },
+        costPrice: { gt: 0 },
+      },
+      select: { refId: true, productId: true, quantity: true, costPrice: true },
+    });
+    const acc = new Map<string, { qty: number; value: number }>();
+    for (const l of logs) {
+      const key = `${l.refId}:${l.productId}`;
+      const qty = -Number(l.quantity);
+      const a = acc.get(key) ?? { qty: 0, value: 0 };
+      a.qty += qty;
+      a.value += qty * Number(l.costPrice);
+      acc.set(key, a);
+    }
+    for (const [key, a] of acc) {
+      if (a.qty > 0) out.set(key, a.value / a.qty);
+    }
+    return out;
+  }
+
+  /** Không có giá vốn lúc bán → giá vốn hiện tại ở chi nhánh HĐ, rồi tới giá vốn cao nhất các chi nhánh. */
+  private fallbackUnitCost(
+    inventories: { branchId: number; cost: unknown }[] | undefined,
+    branchId: number | null,
+  ): number {
+    const invs = inventories ?? [];
+    const branchCost = Number(
+      invs.find((i) => i.branchId === branchId)?.cost ?? 0,
+    );
+    if (branchCost > 0) return branchCost;
+    return Math.max(0, ...invs.map((i) => Number(i.cost) || 0));
+  }
+
+  /**
+   * Gắn `costPrice` (giá vốn 1 đơn vị gốc, lúc bán) cho từng dòng HĐ.
+   * FE chỉ hiển thị khi user có quyền invoices:view_cost_price.
+   */
+  private async attachLineCostPrice<
+    D extends {
+      productId: number | null;
+      product: { inventories: { branchId: number; cost: unknown }[] } | null;
+    },
+  >(invoice: { id: number; branchId: number | null; details: D[] }) {
+    const productIds = [
+      ...new Set(
+        invoice.details
+          .map((d) => d.productId)
+          .filter((v): v is number => v != null),
+      ),
+    ];
+    const saleCost = await this.loadSaleUnitCosts([invoice.id], productIds);
+    return invoice.details.map((d) => ({
+      ...d,
+      costPrice:
+        saleCost.get(`${invoice.id}:${d.productId}`) ??
+        this.fallbackUnitCost(d.product?.inventories, invoice.branchId),
+    }));
   }
 
   /**
@@ -7114,18 +7251,15 @@ export class InvoicesService {
       { key: 'grandTotal', header: 'Khách cần trả', width: 16 },
       { key: 'paidAmount', header: 'Khách đã trả', width: 16 },
       { key: 'cashPayment', header: 'Tiền mặt', width: 14 },
-      { key: 'cardPayment', header: 'Thẻ', width: 12 },
-      { key: 'walletPayment', header: 'Ví', width: 12 },
       { key: 'bankTransferPayment', header: 'Chuyển khoản', width: 16 },
-      { key: 'rewardPoint', header: 'Điểm', width: 10 }, // no schema source → empty
-      { key: 'voucherAmount', header: 'Voucher', width: 12 }, // no schema source → empty
-      { key: 'voucherCode', header: 'Mã voucher', width: 14 }, // no schema source → empty
       { key: 'codAmount', header: 'Còn cần thu (COD)', width: 20 },
       { key: 'statusValue', header: 'Trạng thái', width: 16 },
       { key: 'productCode', header: 'Mã hàng', width: 14 },
       { key: 'productName', header: 'Tên hàng', width: 28 },
       { key: 'productNote', header: 'Ghi chú hàng hóa', width: 22 },
       { key: 'quantity', header: 'Số lượng', width: 12 },
+      // Chỉ xuất khi user có invoices:view_cost_price (exportDetail tự bỏ cột).
+      { key: 'costPrice', header: 'Giá vốn', width: 14 },
       { key: 'unitPrice', header: 'Đơn giá', width: 14 },
       { key: 'detailDiscountRatio', header: 'Giảm giá %', width: 12 },
       { key: 'detailDiscount', header: 'Giảm giá', width: 14 },
@@ -7289,15 +7423,20 @@ export class InvoicesService {
     selectedColumns: string[],
     res: Response,
     currentUser: any,
+    // false khi user thiếu invoices:view_cost_price → bỏ cột "Giá vốn".
+    canViewCostPrice = false,
   ): Promise<void> {
     const where = await this.buildInvoiceExportWhere(query, currentUser);
     const BATCH_SIZE = 500;
-    const catalog = this.getDetailColumns();
+    const catalog = this.getDetailColumns().filter(
+      (c) => canViewCostPrice || c.key !== 'costPrice',
+    );
 
     const activeCols =
       selectedColumns.length > 0
         ? catalog.filter((c) => selectedColumns.includes(c.key))
         : catalog;
+    const needCost = activeCols.some((c) => c.key === 'costPrice');
 
     const workbook = new ExcelJS.stream.xlsx.WorkbookWriter({
       stream: res,
@@ -7350,6 +7489,7 @@ export class InvoicesService {
           description: true,
           priceBookName: true,
           usingCod: true,
+          branchId: true,
           branch: { select: { name: true } },
           order: { select: { code: true } },
           customer: {
@@ -7388,6 +7528,7 @@ export class InvoicesService {
           },
           details: {
             select: {
+              productId: true,
               productCode: true,
               productName: true,
               note: true,
@@ -7402,6 +7543,50 @@ export class InvoicesService {
       });
 
       if (batch.length === 0) break;
+
+      // Giá vốn cả lô: 1 truy vấn thẻ kho; dòng thiếu giá lúc bán thì lấy giá
+      // vốn tồn kho hiện tại (1 truy vấn nữa, chỉ cho SP còn thiếu).
+      let saleCost = new Map<string, number>();
+      const fallbackInv = new Map<number, { branchId: number; cost: unknown }[]>();
+      if (needCost) {
+        const productIds = [
+          ...new Set(
+            batch.flatMap((inv) =>
+              (inv.details ?? [])
+                .map((d) => d.productId)
+                .filter((v): v is number => v != null),
+            ),
+          ),
+        ];
+        saleCost = await this.loadSaleUnitCosts(
+          batch.map((inv) => inv.id),
+          productIds,
+        );
+        const missing = [
+          ...new Set(
+            batch.flatMap((inv) =>
+              (inv.details ?? [])
+                .filter(
+                  (d) =>
+                    d.productId != null &&
+                    !saleCost.has(`${inv.id}:${d.productId}`),
+                )
+                .map((d) => d.productId as number),
+            ),
+          ),
+        ];
+        if (missing.length) {
+          const rows = await this.prisma.inventory.findMany({
+            where: { productId: { in: missing } },
+            select: { productId: true, branchId: true, cost: true },
+          });
+          for (const r of rows) {
+            const list = fallbackInv.get(r.productId) ?? [];
+            list.push({ branchId: r.branchId, cost: r.cost });
+            fallbackInv.set(r.productId, list);
+          }
+        }
+      }
 
       for (const inv of batch) {
         const addr = (inv.customer as any)?.addresses?.[0];
@@ -7457,12 +7642,7 @@ export class InvoicesService {
           grandTotal: Number(inv.grandTotal),
           paidAmount: Number(inv.paidAmount),
           cashPayment: payMap.cash,
-          cardPayment: payMap.card,
-          walletPayment: payMap.wallet,
           bankTransferPayment: payMap.Transfer,
-          rewardPoint: '',
-          voucherAmount: '',
-          voucherCode: '',
           codAmount,
           statusValue: inv.statusValue ?? '',
         };
@@ -7489,6 +7669,17 @@ export class InvoicesService {
                   break;
                 case 'quantity':
                   row[col.key] = Number(detail.quantity);
+                  break;
+                case 'costPrice':
+                  row[col.key] = Math.round(
+                    saleCost.get(`${inv.id}:${detail.productId}`) ??
+                      (detail.productId != null
+                        ? this.fallbackUnitCost(
+                            fallbackInv.get(detail.productId),
+                            inv.branchId,
+                          )
+                        : 0),
+                  );
                   break;
                 case 'unitPrice':
                   row[col.key] = Number(detail.price);

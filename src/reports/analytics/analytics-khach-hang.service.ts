@@ -7,12 +7,9 @@ import { Prisma } from '@prisma/client';
 import { AnalyticsPrismaService } from './analytics-prisma.service';
 import {
   AnalyticsReportsService,
-  CardValue,
   LineAgg,
-  MetricRow,
-  MetricValues,
   analyticsSettings,
-  rangeDaysJoin,
+  notExcludedSeller,
 } from '../analytics-reports.service';
 import { AnalyticsBusinessQueryDto } from '../dto';
 import {
@@ -31,14 +28,12 @@ import {
   todayVn,
 } from './analytics-period';
 import {
-  KH_METRICS,
   KhCustomerListItemDto,
   KhListKey,
   KhSalePicDto,
   KhSalePicUpdateDto,
   KhSaleRepRuleDto,
   KhSaleRepRuleUpdateDto,
-  KhachHangDemandQueryDto,
   KhachHangQueryDto,
   KhachHangWeeklyQueryDto,
   KhMetric,
@@ -118,272 +113,6 @@ export class AnalyticsKhachHangService {
     private prisma: AnalyticsPrismaService,
     private base: AnalyticsReportsService,
   ) {}
-
-  // ─────────────────────────────────────────────────────────────────────────
-  // Trang Tất Cả
-  // ─────────────────────────────────────────────────────────────────────────
-  async getOverview(q: KhachHangQueryDto) {
-    const axis = q.axis ?? 'month';
-    const period = currentPeriod(
-      { year: q.year, months: q.months ?? [] },
-      todayVn(),
-    );
-    const productFilter = this.productFilter(q);
-    const updatedAt = new Date().toISOString();
-    if (!period) {
-      return {
-        period: null,
-        compareLabel: null,
-        productFilter,
-        axis,
-        updatedAt,
-        cards: null,
-        charts: null,
-      };
-    }
-    const cmp = compareWindow(period);
-    const curCond = this.base.periodCond(period);
-    const cmpCond = Prisma.sql`x.d BETWEEN ${cmp.from}::date AND ${cmp.to}::date`;
-    const ranges = this.base.sameYearRanges(period, q.year, axis);
-    const ax = this.base.axisExpr(axis);
-    const opts: CteOpts = { firstPurchase: true };
-    const lm = this.lineMetrics(productFilter);
-    const lmNoBrand = this.lineMetrics(
-      this.productFilter({ ...q, brand: undefined }),
-    );
-
-    // 3 câu chạy song song: kỳ hiện tại (số theo trục / nhóm), kỳ hiện tại (Top 10 + tỉnh),
-    // kỳ so sánh + "năm trước" (1 câu, mỗi câu CTE chỉ tính 1 lần).
-    const pr = ranges.length ? this.base.rangeSql(ranges) : null;
-    const cmpPrevCond = pr ? Prisma.sql`(${cmpCond} OR ${pr.cond})` : cmpCond;
-    const prevJoin = pr
-      ? rangeDaysJoin(pr.values)
-      : Prisma.sql`JOIN (SELECT NULL::int AS k) r ON false`;
-    const [curRows, topRows, cmpRows] = await Promise.all([
-      this.run(Prisma.sql`
-        WITH ${await this.ctes(q, curCond, opts)}
-        ${this.jsonSelect({
-          inv: Prisma.sql`
-            SELECT
-              CASE WHEN GROUPING(x.k) = 0 THEN 'period' WHEN GROUPING(x.m) = 0 THEN 'mctype'
-                   WHEN GROUPING(x.region) = 0 THEN 'region' ELSE 'total' END AS dim,
-              x.k::text AS k, x.m, COALESCE(x.customer_type, x.region) AS key,
-              ${this.base.invMetrics()}, ${this.extraMetrics()}
-            FROM (SELECT x.*, ${ax} AS k, extract(month FROM x.d)::int AS m FROM kinv x) x
-            GROUP BY GROUPING SETS ((), (x.k), (x.m, x.customer_type), (x.region))`,
-          // Cấp dòng hàng: đủ 4 chỉ số cho trục sản phẩm (nhóm hàng, danh mục); các trục khác chỉ
-          // cần Sản lượng (+ Doanh số) trừ khi đang lọc theo hàng → bỏ COUNT DISTINCT cho nhanh.
-          line: Prisma.sql`
-            SELECT
-              CASE WHEN GROUPING(x.product_type) = 0 THEN 'mptype' ELSE 'category' END AS dim,
-              NULL AS k, x.m, COALESCE(x.product_type, x.category) AS key,
-              ${this.base.lineMetrics()}
-            FROM (SELECT x.*, extract(month FROM x.d)::int AS m FROM kline x) x
-            GROUP BY GROUPING SETS ((x.m, x.product_type), (x.category))
-            UNION ALL
-            SELECT
-              CASE WHEN GROUPING(x.k) = 0 THEN 'period' WHEN GROUPING(x.customer_type) = 0 THEN 'mctype'
-                   WHEN GROUPING(x.region) = 0 THEN 'region' ELSE 'total' END,
-              x.k::text, x.m, COALESCE(x.customer_type, x.region), ${lm}
-            FROM (SELECT x.*, ${ax} AS k, extract(month FROM x.d)::int AS m FROM kline x) x
-            GROUP BY GROUPING SETS ((), (x.k), (x.m, x.customer_type), (x.region))`,
-        })}`),
-      this.run(Prisma.sql`
-        WITH ${await this.ctes(q, curCond)}
-        ${this.jsonSelect({
-          // Top 10: xếp theo dim_customers[name], cộng theo khách cha.
-          names: Prisma.sql`
-            SELECT 'inv' AS src, GROUPING(x.parent_name) AS g, x.cname, x.parent_name,
-                   ${this.base.invMetrics()}, 0::float8 AS quantity
-            FROM (SELECT x.*, COALESCE(kn.name, ${BLANK}) AS cname FROM kinv x
-                  LEFT JOIN kname kn ON kn.code = x.customer_code) x
-            GROUP BY GROUPING SETS ((x.cname), (x.cname, x.parent_name))
-            UNION ALL
-            SELECT 'line', GROUPING(x.parent_name), x.cname, x.parent_name, ${lm}
-            FROM (SELECT x.*, COALESCE(kn.name, ${BLANK}) AS cname FROM kline x
-                  LEFT JOIN kname kn ON kn.code = x.customer_code) x
-            GROUP BY GROUPING SETS ((x.cname), (x.cname, x.parent_name))`,
-          // Bản đồ theo tỉnh: switch_dynamics_metrics_all_brand (bỏ lọc thương hiệu).
-          prov: Prisma.sql`
-            SELECT 'inv' AS src, kn.province AS key, ${this.base.invMetrics()}, 0::float8 AS quantity
-            FROM kinv x LEFT JOIN kname kn ON kn.code = x.customer_code GROUP BY kn.province
-            UNION ALL
-            SELECT 'line', kn.province, ${lmNoBrand}
-            FROM kline_all x LEFT JOIN kname kn ON kn.code = x.customer_code GROUP BY kn.province`,
-        })}`),
-      this.run(Prisma.sql`
-        WITH ${await this.ctes(q, cmpPrevCond, opts)}
-        ${this.jsonSelect({
-          cmp: Prisma.sql`
-            SELECT ${this.base.invMetrics()}, ${this.extraMetrics()},
-                   (SELECT COALESCE(SUM(l.sub_total) FILTER (WHERE l.ok), 0)::float8 FROM kline l
-                    WHERE l.d BETWEEN ${cmp.from}::date AND ${cmp.to}::date) AS line_amount
-            FROM kinv x WHERE ${cmpCond}`,
-          // "Năm trước" theo từng điểm trục (switch_dynamics_metrics_sameYear).
-          prev: Prisma.sql`
-            SELECT 'inv' AS src, r.k::text AS key, ${this.base.invMetrics()}, 0::float8 AS quantity
-            FROM kinv x ${prevJoin} GROUP BY r.k
-            UNION ALL
-            SELECT 'line', r.k::text, ${lm}
-            FROM kline x ${prevJoin} GROUP BY r.k`,
-        })}`),
-    ]);
-    const res = curRows[0] ?? {};
-    const invRows = (res.inv ?? []) as Row[];
-    const lineRows = (res.line ?? []) as Row[];
-    const nameRows = (topRows[0]?.names ?? []) as Row[];
-    const provRows = (topRows[0]?.prov ?? []) as Row[];
-    const cmpRow = ((cmpRows[0]?.cmp ?? []) as Row[])[0];
-    const prevRows = (cmpRows[0]?.prev ?? []) as Row[];
-
-    // ── Gom số
-    const inv = this.dimMap(invRows);
-    const line = this.dimMap(lineRows);
-    const get = (m: Map<string, Row>, k: string) => m.get(k);
-    const invTotal = get(inv, 'total|||');
-    const lineTotal = get(line, 'total|||');
-    const pick = (i: Row | undefined, l: Row | undefined, useLine: boolean) =>
-      this.base.pick(
-        i ? this.agg(i) : undefined,
-        l ? this.agg(l) : undefined,
-        useLine,
-        null,
-      );
-
-    // ── Thẻ (giá trị cấp hoá đơn; % so kỳ trước theo DAX growth_*_samePeriod)
-    const c = cmpRow ?? {};
-    const cur = {
-      revenue: num(invTotal?.amount),
-      orders: num(invTotal?.orders),
-      customers: num(invTotal?.customers),
-      newCustomers: num(invTotal?.new_customers),
-      revNew: num(invTotal?.rev_new),
-      revL1: num(invTotal?.rev_l1),
-      revL2: num(invTotal?.rev_l2),
-      lineAmount: num(lineTotal?.amount),
-    };
-    const prev = {
-      revenue: num(c.amount),
-      orders: num(c.orders),
-      customers: num(c.customers),
-      newCustomers: num(c.new_customers),
-      revNew: num(c.rev_new),
-      revL1: num(c.rev_l1),
-      revL2: num(c.rev_l2),
-      lineAmount: num(c.line_amount),
-    };
-    // growth_revenue_samePeriod dùng switch_revenue (lọc hàng → Revenue Detail),
-    // còn thẻ hiển thị [Revenue] cấp hoá đơn.
-    const swCur = productFilter ? cur.lineAmount : cur.revenue;
-    const swPrev = productFilter ? prev.lineAmount : prev.revenue;
-    const cards = {
-      revenue: {
-        current: cur.revenue,
-        previous: swPrev,
-        growth: swPrev ? (swCur - swPrev) / swPrev : null,
-      } as CardValue,
-      newCustomers: this.base.card(cur.newCustomers, prev.newCustomers),
-      revenueNew: this.base.card(cur.revNew, prev.revNew),
-      keyPerSale: this.base.card(cur.revL1, prev.revL1),
-      vip: this.base.card(cur.revL2, prev.revL2),
-      activeCustomers: this.base.card(cur.customers, prev.customers),
-      aov: this.base.card(
-        this.base.div(cur.revenue, cur.orders),
-        this.base.div(prev.revenue, prev.orders),
-      ),
-      arpc: this.base.card(
-        this.base.div(cur.revenue, cur.customers),
-        this.base.div(prev.revenue, prev.customers),
-      ),
-    };
-
-    // ── Xu hướng năm nay / năm trước
-    const prevInv = new Map<string, Row>();
-    const prevLine = new Map<string, Row>();
-    for (const r of prevRows)
-      (r.src === 'inv' ? prevInv : prevLine).set(String(r.key), r);
-    const trend = this.base.axisKeys(period, q.year, axis).map((k) => ({
-      key: k,
-      label: this.base.axisLabel(axis, Number(k)),
-      current: {
-        ...pick(
-          get(inv, `period|${k}||`),
-          get(line, `period|${k}||`),
-          productFilter,
-        ),
-        key: k,
-      },
-      previous: {
-        ...pick(prevInv.get(k), prevLine.get(k), productFilter),
-        key: k,
-      },
-    }));
-
-    // ── Theo tháng × nhóm hàng / loại khách (100% stacked)
-    const byMonth = (
-      dim: 'mptype' | 'mctype',
-      useLine: boolean,
-    ): (MetricRow & { m: number })[] => {
-      const out: (MetricRow & { m: number })[] = [];
-      const keys = new Set<string>();
-      for (const k of [...inv.keys(), ...line.keys()])
-        if (k.startsWith(`${dim}|`)) keys.add(k);
-      for (const k of keys) {
-        const [, , m, key] = k.split('|');
-        const row = pick(get(inv, k), get(line, k), useLine);
-        out.push({ ...row, m: Number(m), key: key === '' ? null : key });
-      }
-      return out.sort((a, b) => a.m - b.m);
-    };
-
-    const list = (dim: string, useLine: boolean): MetricRow[] => {
-      const keys = new Set<string>();
-      for (const k of [...inv.keys(), ...line.keys()])
-        if (k.startsWith(`${dim}|`)) keys.add(k);
-      return [...keys].map((k) => {
-        const key = k.split('|')[3];
-        return {
-          ...pick(get(inv, k), get(line, k), useLine),
-          key: key || null,
-        };
-      });
-    };
-
-    // ── Top 10: TopN theo dim_customers[name], trục là khách cha
-    const topParents = this.topParents(nameRows, productFilter);
-
-    // ── Bản đồ tỉnh (bỏ lọc thương hiệu khi xét ISFILTERED(dim_product))
-    const pfNoBrand = this.productFilter({ ...q, brand: undefined });
-    const provInv = new Map<string, Row>();
-    const provLine = new Map<string, Row>();
-    for (const r of provRows)
-      (r.src === 'inv' ? provInv : provLine).set(str(r.key), r);
-    const byProvince = [...new Set([...provInv.keys(), ...provLine.keys()])]
-      .map((k) => ({
-        ...pick(provInv.get(k), provLine.get(k), pfNoBrand),
-        key: k || null,
-      }))
-      .filter((r) => r.amount || r.orders || r.quantity);
-
-    return {
-      period: this.periodInfo(period, q.year),
-      compareLabel: cmp.label,
-      compareRange: { from: cmp.from, to: cmp.to },
-      productFilter,
-      axis,
-      updatedAt,
-      cards,
-      charts: {
-        trend,
-        byMonthProductType: byMonth('mptype', true),
-        byMonthCustomerType: byMonth('mctype', productFilter),
-        byRegion: list('region', productFilter),
-        byCategory: list('category', true),
-        byProvince,
-        topParents,
-      },
-    };
-  }
 
   // ─────────────────────────────────────────────────────────────────────────
   // Trang VIP / Key Persale (cùng bố cục): % WoW theo khách cha + bảng theo tuần
@@ -794,8 +523,24 @@ export class AnalyticsKhachHangService {
     const cmpCond = Prisma.sql`x.d BETWEEN ${cmp.from}::date AND ${cmp.to}::date`;
     const [curRows, cmpRows] = await Promise.all([
       this.run(Prisma.sql`
-        WITH ${await this.ctes(q, this.base.periodCond(period), opts)}
+        WITH ${await this.ctes(q, this.base.periodCond(period), opts)},
+        -- Tháng có mua của từng khách cha trên toàn bộ lịch sử (để biết khách quay lại).
+        fp_pm AS (
+          SELECT DISTINCT COALESCE(fc.parent_name, ${BLANK}) AS pkey, date_trunc('month', f.d)::date AS m
+          FROM fp_inv f LEFT JOIN fp_cust fc ON fc.code = f.customer_code
+        )
         ${this.jsonSelect({
+          status: Prisma.sql`
+            SELECT z.m, z.st, COUNT(DISTINCT (z.pkey) COLLATE "C")::int AS n FROM (
+              SELECT extract(month FROM x.d)::int AS m, COALESCE(x.parent_name, ${BLANK}) AS pkey,
+                CASE WHEN x.new_cust THEN 'new'
+                     WHEN pm.pkey IS NOT NULL THEN 'repeat'
+                     ELSE 'reacquired' END AS st
+              FROM kinv x
+              LEFT JOIN fp_pm pm ON pm.pkey = COALESCE(x.parent_name, ${BLANK})
+                AND pm.m = (date_trunc('month', x.d) - interval '1 month')::date
+              WHERE x.ok
+            ) z GROUP BY 1, 2`,
           months: Prisma.sql`
             SELECT CASE WHEN GROUPING(x.m) = 0 THEN 'month' ELSE 'total' END AS dim, x.m,
                    ${this.base.invMetrics()}, ${this.extraMetrics()}
@@ -816,6 +561,9 @@ export class AnalyticsKhachHangService {
         SELECT ${this.extraMetrics()} FROM kinv x`),
     ]);
     const months = (curRows[0]?.months ?? []) as Row[];
+    const statusRows = (curRows[0]?.status ?? []) as Row[];
+    const statusOf = (m: number, st: string) =>
+      num(statusRows.find((r) => num(r.m) === m && r.st === st)?.n);
     const total = months.find((r) => r.dim === 'total') ?? {};
     const c = cmpRows[0] ?? {};
     return {
@@ -839,6 +587,14 @@ export class AnalyticsKhachHangService {
           activeCustomers: num(r.customers),
         };
       }),
+      /** Khách cha mua trong tháng theo trạng thái (như Quản Trị › Khách Hàng): mới / quay lại
+       *  (có mua tháng trước) / tái kích hoạt (không mua tháng trước, không phải khách mới). */
+      byMonthStatus: period.months.map((m) => ({
+        m,
+        newCustomers: statusOf(m, 'new'),
+        repeat: statusOf(m, 'repeat'),
+        reacquired: statusOf(m, 'reacquired'),
+      })),
       list: ((curRows[0]?.list ?? []) as Row[])
         .map((r) => ({
           parentName: (r.parent_name as string | null) ?? null,
@@ -849,364 +605,6 @@ export class AnalyticsKhachHangService {
           amount: num(r.amount),
         }))
         .sort((a, b) => b.amount - a.amount),
-    };
-  }
-
-  // ─────────────────────────────────────────────────────────────────────────
-  // Trang Churn Customer: dim_customers[churn_sale_group] = "1.Khách Churn"
-  // ─────────────────────────────────────────────────────────────────────────
-  async getChurn(q: KhachHangQueryDto) {
-    const today = todayVn();
-    const updatedAt = new Date().toISOString();
-    const productFilter = this.productFilter(q);
-    const period = currentPeriod(
-      { year: q.year, months: q.months ?? [] },
-      today,
-    );
-    const lake = await this.base.dataLakeReady(); // trước custCte (vùng)
-
-    // last_order_time = ngày mua cuối của mã khách trên toàn bảng invoice của Power BI;
-    // churn_day = hôm nay - last_order_time; nhóm churn theo loại khách.
-    const conds: Prisma.Sql[] = [
-      Prisma.sql`(
-        (lower(cu.customer_type) = lower('Khách buôn') AND cd.churn_day BETWEEN 10 AND 45)
-        OR (lower(cu.customer_type) = lower('Khách chuỗi') AND cd.churn_day BETWEEN 15 AND 45)
-        OR (lower(cu.customer_type) = lower('Khách lẻ') AND cd.churn_day BETWEEN 30 AND 60))`,
-    ];
-    if (q.customerType)
-      conds.push(
-        Prisma.sql`lower(cu.customer_type) = lower(${q.customerType})`,
-      );
-    if (q.customerName) conds.push(Prisma.sql`cb.name = ${q.customerName}`);
-    if (q.region) conds.push(Prisma.sql`cu.region = ${q.region}`);
-    if (q.customerGroupId)
-      conds.push(Prisma.sql`EXISTS (SELECT 1 FROM customer_group_details g
-        WHERE g."customerId" = cu.id AND g."customerGroupId" = ${q.customerGroupId})`);
-
-    const custRows = await this.run(Prisma.sql`
-      WITH ${this.fpInvCte(lake)},
-      lo AS (
-        SELECT customer_code, MAX(d) AS last_d FROM fp_inv
-        WHERE customer_code IS NOT NULL GROUP BY 1
-      ),
-      cand AS (
-        SELECT customer_code, last_d, (${today}::date - last_d) AS churn_day FROM lo
-        WHERE last_d BETWEEN ${addDays(today, -60)}::date AND ${addDays(today, -10)}::date
-      ),
-      ${this.base.custCte(Prisma.sql`c.code IN (SELECT customer_code FROM cand)`)},
-      ${this.salePicCtes(Prisma.sql`cust`)}
-      SELECT cu.code, cb.name, cu.parent_name, cu.customer_type, kc.sale_pic,
-             cd.last_d::text AS last_d, cd.churn_day::int AS churn_day
-      FROM cust cu
-      JOIN cust_base cb ON cb.id = cu.id
-      JOIN cand cd ON cd.customer_code = cu.code
-      LEFT JOIN kcust kc ON kc.code = cu.code
-      WHERE ${Prisma.join(conds, ' AND ')}`);
-
-    // Biểu đồ tròn "Theo người bán": số khách cha (DISTINCTCOUNTNOBLANK) theo sale_pic.
-    const pic = new Map<string, Set<string>>();
-    for (const r of custRows) {
-      if (r.parent_name == null) continue;
-      const k = str(r.sale_pic);
-      if (!pic.has(k)) pic.set(k, new Set());
-      pic.get(k)!.add(str(r.parent_name));
-    }
-    const bySalePic = [...pic.entries()]
-      .map(([key, set]) => ({ key: key || null, value: set.size }))
-      .sort((a, b) => b.value - a.value);
-
-    // Bảng: giá trị (switch_dynamics_metrics) trong kỳ của từng khách / sản phẩm.
-    const codes = custRows.map((r) => str(r.code));
-    let invRows: Row[] = [];
-    let lineRows: Row[] = [];
-    if (period && codes.length) {
-      const res = await this.run(Prisma.sql`
-        WITH ${await this.ctes(
-          q,
-          // Chỉ quét hoá đơn của các khách churn (inv_raw có cột customer_code).
-          Prisma.sql`${this.base.periodCond(period)} AND x.customer_code = ANY(${codes}::text[])`,
-        )},
-        pname AS (SELECT DISTINCT ON (code) code, name FROM products ORDER BY code, id)
-        ${this.jsonSelect({
-          inv: Prisma.sql`
-            SELECT x.customer_code, ${this.base.invMetrics()} FROM kinv x
-            WHERE x.customer_code = ANY(${codes}::text[]) GROUP BY 1`,
-          line: Prisma.sql`
-            SELECT x.customer_code, x.product_code, MAX(pn.name) AS product_name,
-                   ${this.base.lineMetrics()}
-            FROM kline x LEFT JOIN pname pn ON pn.code = x.product_code
-            WHERE x.customer_code = ANY(${codes}::text[]) GROUP BY 1, 2`,
-        })}`);
-      invRows = (res[0]?.inv ?? []) as Row[];
-      lineRows = (res[0]?.line ?? []) as Row[];
-    }
-    const invBy = new Map(invRows.map((r) => [str(r.customer_code), r]));
-    const lineBy = new Map<string, Row[]>();
-    for (const r of lineRows) {
-      const k = str(r.customer_code);
-      if (!lineBy.has(k)) lineBy.set(k, []);
-      lineBy.get(k)!.push(r);
-    }
-    const add = (a: MetricValues, b: MetricValues): MetricValues => ({
-      amount: a.amount + b.amount,
-      orders: a.orders + b.orders,
-      customers: a.customers + b.customers,
-      quantity: a.quantity + b.quantity,
-    });
-    const zero = (): MetricValues => this.base.zero();
-
-    // Dòng theo dim_customers[name] → sản phẩm.
-    const byName = new Map<
-      string,
-      {
-        name: string;
-        lastOrder: string;
-        churnDay: number;
-        value: MetricValues;
-        products: Map<
-          string,
-          { code: string; name: string; value: MetricValues }
-        >;
-      }
-    >();
-    for (const r of custRows) {
-      const code = str(r.code);
-      const name = str(r.name);
-      const lines = lineBy.get(code) ?? [];
-      const lineTotal = lines.reduce((acc, l) => add(acc, this.agg(l)), zero());
-      const inv = invBy.get(code);
-      const v = this.base.pick(
-        inv ? this.agg(inv) : undefined,
-        lines.length ? lineTotal : undefined,
-        productFilter,
-        null,
-      );
-      const e = byName.get(name) ?? {
-        name,
-        lastOrder: str(r.last_d),
-        churnDay: 0,
-        value: zero(),
-        products: new Map<
-          string,
-          { code: string; name: string; value: MetricValues }
-        >(),
-      };
-      if (str(r.last_d) < e.lastOrder) e.lastOrder = str(r.last_d);
-      e.churnDay += num(r.churn_day);
-      e.value = add(e.value, {
-        amount: v.amount,
-        orders: v.orders,
-        customers: v.customers,
-        quantity: v.quantity,
-      });
-      for (const l of lines) {
-        const pc = str(l.product_code);
-        const pe = e.products.get(pc) ?? {
-          code: pc,
-          name: str(l.product_name) || pc,
-          value: zero(),
-        };
-        pe.value = add(pe.value, this.agg(l));
-        e.products.set(pc, pe);
-      }
-      byName.set(name, e);
-    }
-    // Sản phẩm của từng khách gửi dạng gọn [mã, doanh số, hoá đơn, khách, sản lượng];
-    // tên sản phẩm gửi 1 lần trong productNames (trước đây lặp lại ở mọi khách → ~3 MB).
-    const viCompare = new Intl.Collator('vi').compare;
-    const productNames: Record<string, string> = {};
-    const rows = [...byName.values()]
-      .sort((a, b) => viCompare(a.name, b.name))
-      .map((e) => ({
-        name: e.name,
-        lastOrder: e.lastOrder,
-        churnDay: e.churnDay,
-        value: e.value,
-        products: [...e.products.values()]
-          .sort((a, b) => viCompare(a.name, b.name))
-          .map((p) => {
-            productNames[p.code] = p.name;
-            const v = p.value;
-            return [p.code, v.amount, v.orders, v.customers, v.quantity] as [
-              string,
-              number,
-              number,
-              number,
-              number,
-            ];
-          }),
-      }));
-
-    return {
-      period: period ? this.periodInfo(period, q.year) : null,
-      today,
-      productFilter,
-      updatedAt,
-      bySalePic,
-      totalCustomers: new Set(
-        custRows
-          .filter((r) => r.parent_name != null)
-          .map((r) => str(r.parent_name)),
-      ).size,
-      productNames,
-      rows,
-    };
-  }
-
-  // ─────────────────────────────────────────────────────────────────────────
-  // Trang Demand ("Theo Dõi Demand Maycha"). Power BI đọc fact_demand từ DB
-  // sync_kiot_data (đồng bộ LarkBase); POS đã có cùng nguồn Lark ở module
-  // customer-demand → dùng customer_demand_lines của các tháng CONFIRMED.
-  // Khách theo dõi: danh sách demand_maycha (dim_customers[is_customer_maycha]).
-  // ─────────────────────────────────────────────────────────────────────────
-  async getDemand(q: KhachHangDemandQueryDto) {
-    const unit = q.unit ?? 'base';
-    const today = todayVn();
-    const updatedAt = new Date().toISOString();
-    const months = (
-      q.months?.length
-        ? [...new Set(q.months)]
-        : [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
-    ).sort((a, b) => a - b);
-    const custFilter = q.customerCode
-      ? Prisma.sql`AND c.code = ${q.customerCode}`
-      : Prisma.empty;
-
-    const [customers, demandRows] = await Promise.all([
-      this.prisma.$queryRaw<{ code: string; name: string | null }[]>`
-        SELECT l.customer_code AS code,
-               (SELECT c.name FROM customers c WHERE c.code = l.customer_code ORDER BY c.id LIMIT 1) AS name
-        FROM analytics_customer_lists l WHERE l.list_key = 'demand_maycha'
-        ORDER BY 2`,
-      this.prisma.$queryRaw<Row[]>`
-        SELECT c.code AS customer_code, p.code AS product_code, MAX(p.name) AS product_name,
-               extract(month FROM m.demand_month)::int AS m,
-               SUM(l.quantity_base)::float8 AS base_qty,
-               SUM(l.quantity_base / NULLIF(COALESCE(p."conversionValue", 1), 0))::float8 AS bulk_qty
-        FROM customer_demand_lines l
-        JOIN customer_demand_months m ON m.id = l.demand_month_id
-        JOIN customer_demands d ON d.id = m.demand_id
-        JOIN customers c ON c.id = d.customer_id AND c."isActive"
-        JOIN products p ON p.id = l.product_id AND p."isActive"
-        WHERE m.status = 'CONFIRMED'
-          AND extract(year FROM m.demand_month)::int = ${q.year}
-          AND extract(month FROM m.demand_month)::int = ANY(${months}::int[])
-          AND c.code IN (SELECT customer_code FROM analytics_customer_lists WHERE list_key = 'demand_maycha')
-          ${custFilter}
-        GROUP BY 1, 2, 4`,
-    ]);
-
-    // Thực tế: SL bán (hoá đơn sale) cho các khách có demand, theo mã hàng × tháng.
-    const demandCodes = [
-      ...new Set(demandRows.map((r) => str(r.customer_code))),
-    ];
-    let actualRows: Row[] = [];
-    const from = daxDate(q.year, months[0], 1);
-    let to = daxDate(q.year, months[months.length - 1] + 1, 0);
-    if (to > today) to = today;
-    if (demandCodes.length && from <= today) {
-      const cond = Prisma.sql`x.d BETWEEN ${from}::date AND ${to}::date
-        AND extract(month FROM x.d)::int = ANY(${months}::int[])
-        AND x.customer_code = ANY(${demandCodes}::text[])`;
-      actualRows = await this.run(Prisma.sql`
-        WITH ${await this.base.baseCtes({ year: q.year } as AnalyticsBusinessQueryDto, cond)}
-        SELECT l.customer_code, l.product_code, MAX(p.name) AS product_name,
-               extract(month FROM l.d)::int AS m,
-               SUM(ROUND(l.quantity))::float8 AS base_qty,
-               SUM(ROUND(l.quantity) / NULLIF(COALESCE(p."conversionValue", 1), 0))::float8 AS bulk_qty
-        FROM line_raw l
-        LEFT JOIN LATERAL (SELECT name, "conversionValue" FROM products WHERE code = l.product_code
-                           ORDER BY id LIMIT 1) p ON true
-        GROUP BY 1, 2, 4`);
-    }
-
-    const qty = (r: Row) => num(unit === 'bulk' ? r.bulk_qty : r.base_qty);
-    // Tập khách có demand theo (mã hàng, tháng) — SUMMARIZE(fact_demand, customer_code) trong ô.
-    const dKey = (p: string, m: number) => `${p}|${m}`;
-    const demandCust = new Map<string, Set<string>>();
-    const demandQty = new Map<string, number>();
-    const names = new Map<string, string>();
-    for (const r of demandRows) {
-      const k = dKey(str(r.product_code), num(r.m));
-      if (!demandCust.has(k)) demandCust.set(k, new Set());
-      demandCust.get(k)!.add(str(r.customer_code));
-      demandQty.set(k, (demandQty.get(k) ?? 0) + qty(r));
-      names.set(str(r.product_code), str(r.product_name));
-    }
-    const sumActual = (pred: (r: Row) => boolean) =>
-      actualRows.filter(pred).reduce((s, r) => s + qty(r), 0);
-    const unionSets = (keys: string[]) => {
-      const out = new Set<string>();
-      for (const k of keys) for (const c of demandCust.get(k) ?? []) out.add(c);
-      return out;
-    };
-    const cell = (demand: number, actual: number) => ({
-      demand,
-      actual,
-      diff: actual - demand,
-    });
-    const products = [...names.keys()].sort((a, b) =>
-      (names.get(a) ?? a).localeCompare(names.get(b) ?? b, 'vi'),
-    );
-    const rows = products.map((p) => {
-      const cells: Record<number, ReturnType<typeof cell> | null> = {};
-      for (const m of months) {
-        const k = dKey(p, m);
-        const set = demandCust.get(k);
-        cells[m] = set
-          ? cell(
-              demandQty.get(k) ?? 0,
-              sumActual(
-                (r) =>
-                  str(r.product_code) === p &&
-                  num(r.m) === m &&
-                  set.has(str(r.customer_code)),
-              ),
-            )
-          : null;
-      }
-      const setP = unionSets(months.map((m) => dKey(p, m)));
-      const total = cell(
-        months.reduce((s, m) => s + (demandQty.get(dKey(p, m)) ?? 0), 0),
-        sumActual(
-          (r) => str(r.product_code) === p && setP.has(str(r.customer_code)),
-        ),
-      );
-      return { code: p, name: names.get(p) ?? p, cells, total };
-    });
-    // Dòng tổng: không lọc hàng → SL mọi mã hàng bán cho khách có demand trong tháng.
-    const totalCells: Record<number, ReturnType<typeof cell> | null> = {};
-    for (const m of months) {
-      const set = unionSets(products.map((p) => dKey(p, m)));
-      const demand = products.reduce(
-        (s, p) => s + (demandQty.get(dKey(p, m)) ?? 0),
-        0,
-      );
-      totalCells[m] = set.size
-        ? cell(
-            demand,
-            sumActual((r) => num(r.m) === m && set.has(str(r.customer_code))),
-          )
-        : null;
-    }
-    const all = new Set(demandRows.map((r) => str(r.customer_code)));
-    const grand = cell(
-      [...demandQty.values()].reduce((s, v) => s + v, 0),
-      sumActual((r) => all.has(str(r.customer_code))),
-    );
-
-    return {
-      year: q.year,
-      months,
-      unit,
-      subtitle: `Đang tính toán theo ${unit === 'bulk' ? 'Thùng' : 'Gói'}`,
-      updatedAt,
-      customers: customers.map((c) => ({
-        code: c.code,
-        name: c.name ?? c.code,
-      })),
-      rows,
-      total: { cells: totalCells, total: grand },
     };
   }
 
@@ -1423,7 +821,7 @@ export class AnalyticsKhachHangService {
       customerGroupId: q.customerGroupId,
       region: q.region,
     } as AnalyticsBusinessQueryDto;
-    const base = await this.base.baseCtes(baseQ, dateCond);
+    const base = await this.base.baseCtes(baseQ, dateCond, { ledger: true });
 
     const custConds = (alias: string): Prisma.Sql => {
       const t = Prisma.raw(alias);
@@ -1538,8 +936,8 @@ export class AnalyticsKhachHangService {
             JOIN invoices i ON i.id = dd."invoiceId"
             JOIN customers c ON c.id = i."customerId" AND c."isActive"
             JOIN products p ON p.id = dd."productId" AND p."isActive"
-            WHERE i.status <> 2 AND i."soldById" IS DISTINCT FROM 2
-              AND c.code NOT IN (SELECT customer_code FROM analytics_customer_lists WHERE list_key = 'internal_customers')
+            WHERE i.status <> 2 AND ${notExcludedSeller(Prisma.raw('i."soldById"'))}
+              AND c.code NOT IN (SELECT code FROM analytics_management_exclusions WHERE is_active AND kind = 'customer')
             ${
               lake
                 ? Prisma.sql`
@@ -1550,7 +948,7 @@ export class AnalyticsKhachHangService {
             JOIN customers c ON c.code = o."customerCode" AND c."isActive"
             WHERE o.status <> 2
               AND od."productCode" NOT IN (SELECT code FROM products WHERE NOT "isActive")
-              AND c.code NOT IN (SELECT customer_code FROM analytics_customer_lists WHERE list_key = 'internal_customers')`
+              AND c.code NOT IN (SELECT code FROM analytics_management_exclusions WHERE is_active AND kind = 'customer')`
                 : Prisma.empty
             }
           ) z
@@ -1620,19 +1018,22 @@ export class AnalyticsKhachHangService {
       )`;
   }
 
-  /** Bảng invoice của Power BI (mọi người bán, trừ soldById = 2): ngày + mã khách. */
+  /**
+   * Lịch sử mua để tính khách mới (tháng mua đầu tiên của khách cha) — cùng phạm vi với Kinh Doanh:
+   * mọi người bán trừ EXCLUDED_SELLER_IDS, khách đang hoạt động, gồm hoá đơn cũ.
+   */
   fpInvCte(lake: boolean): Prisma.Sql {
     return Prisma.sql`
       fp_inv AS (
         SELECT (i."purchaseDate" + interval '7 hour')::date AS d, c.code AS customer_code
-        FROM invoices i LEFT JOIN customers c ON c.id = i."customerId"
-        WHERE i.status <> 2 AND i."soldById" IS DISTINCT FROM 2
+        FROM invoices i JOIN customers c ON c.id = i."customerId" AND c."isActive"
+        WHERE i.status <> 2 AND ${notExcludedSeller(Prisma.raw('i."soldById"'))}
         ${
           lake
             ? Prisma.sql`
         UNION ALL
         SELECT (o."purchaseDate" + interval '7 hour')::date, c.code
-        FROM data_lake.invoice o LEFT JOIN customers c ON c.code = o."customerCode"
+        FROM data_lake.invoice o JOIN customers c ON c.code = o."customerCode" AND c."isActive"
         WHERE o.status <> 2`
             : Prisma.empty
         }
@@ -1656,68 +1057,6 @@ export class AnalyticsKhachHangService {
       COALESCE(SUM(x.total) FILTER (WHERE x.ok AND x.is_l2), 0)::float8 AS rev_l2`;
   }
 
-  /** Top 10 khách (theo dim_customers[name]) → cộng theo khách cha, cho từng chỉ số. */
-  topParents(rows: Row[], productFilter: boolean) {
-    const byName = new Map<string, { inv?: Row; line?: Row }>();
-    const pairs = new Map<
-      string,
-      { name: string; parent: string | null; inv?: Row; line?: Row }
-    >();
-    for (const r of rows) {
-      const src = r.src === 'inv' ? 'inv' : 'line';
-      const name = String(r.cname);
-      if (Number(r.g) === 1) {
-        const e = byName.get(name) ?? {};
-        e[src] = r;
-        byName.set(name, e);
-      } else {
-        const parent = (r.parent_name as string | null) ?? null;
-        const key = `${name}\u0001${parent ?? ''}`;
-        const e = pairs.get(key) ?? { name, parent };
-        e[src] = r;
-        pairs.set(key, e);
-      }
-    }
-    const val = (e: { inv?: Row; line?: Row }, m: KhMetric) =>
-      this.base.pick(
-        e.inv ? this.agg(e.inv) : undefined,
-        e.line ? this.agg(e.line) : undefined,
-        productFilter,
-        null,
-      )[m];
-
-    const out = {} as Record<KhMetric, { name: string; value: number }[]>;
-    for (const m of KH_METRICS) {
-      const ranked = [...byName.entries()]
-        .map(([name, e]) => ({ name, v: val(e, m) }))
-        .filter((r) => r.v)
-        .sort((a, b) => b.v - a.v);
-      const cutoff = ranked[Math.min(9, ranked.length - 1)]?.v;
-      const top = new Set(
-        ranked.filter((r, i) => i < 10 || r.v === cutoff).map((r) => r.name),
-      );
-      const bars = new Map<string, number>();
-      for (const p of pairs.values()) {
-        if (!top.has(p.name)) continue;
-        const label = p.parent ?? '';
-        // DISTINCTCOUNT(parent_name) cấp hoá đơn: mỗi khách cha = 1.
-        bars.set(
-          label,
-          m === 'customers' && !productFilter
-            ? 1
-            : (bars.get(label) ?? 0) + val(p, m),
-        );
-      }
-      out[m] = [...bars.entries()]
-        .map(([name, value]) => ({ name, value }))
-        .sort((a, b) => b.value - a.value);
-    }
-    return out;
-  }
-
-  // ─────────────────────────────────────────────────────────────────────────
-  // Tiện ích
-  // ─────────────────────────────────────────────────────────────────────────
   /** Chạy 1 câu SQL với JIT tắt (SET LOCAL trong transaction): câu CTE dài làm JIT tốn vài giây. */
   run(sql: Prisma.Sql): Promise<Row[]> {
     return this.prisma
@@ -1740,15 +1079,6 @@ export class AnalyticsKhachHangService {
 
   periodInfo(p: CurrentPeriod, year: number) {
     return { from: p.min, to: p.max, months: p.months, year };
-  }
-
-  /** Map "dim|k|m|key" → dòng (dùng cho kết quả GROUPING SETS). */
-  dimMap(rows: Row[]): Map<string, Row> {
-    const m = new Map<string, Row>();
-    for (const r of rows) {
-      m.set(`${str(r.dim)}|${str(r.k)}|${str(r.m)}|${str(r.key)}`, r);
-    }
-    return m;
   }
 
   agg(r: Row): LineAgg {

@@ -5,6 +5,8 @@ import {
   IsDateString,
   IsBoolean,
   IsArray,
+  IsNumber,
+  Min,
 } from 'class-validator';
 import { Type, Transform } from 'class-transformer';
 
@@ -111,6 +113,20 @@ export class CashFlowQueryDto {
   @IsDateString()
   endDate?: string;
 
+  /** Số tiền (VND, cột `amount`) từ — tính cả mốc. */
+  @IsOptional()
+  @Type(() => Number)
+  @IsNumber()
+  @Min(0)
+  minAmount?: number;
+
+  /** Số tiền (VND, cột `amount`) đến — tính cả mốc. */
+  @IsOptional()
+  @Type(() => Number)
+  @IsNumber()
+  @Min(0)
+  maxAmount?: number;
+
   @IsOptional()
   @IsInt()
   @Type(() => Number)
@@ -156,4 +172,14 @@ export class CashFlowQueryDto {
   })
   @IsBoolean()
   includeSummary?: boolean;
+
+  /** Kèm mã chứng từ liên quan (HĐ, đơn hàng, PN, PDN, phiếu SX) cho từng phiếu trong trang. */
+  @IsOptional()
+  @Transform(({ value }) => {
+    if (value === 'true' || value === true) return true;
+    if (value === 'false' || value === false) return false;
+    return value;
+  })
+  @IsBoolean()
+  includeRelatedCodes?: boolean;
 }

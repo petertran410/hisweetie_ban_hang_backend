@@ -9,6 +9,12 @@ import {
   actorText,
   buildTopicReplyPost,
 } from '../lark-sync/lark-topic';
+import {
+  PriceNoticeChange,
+  buildNoticeCard,
+  buildNoticeReply,
+  noticeDateTime,
+} from '../lark-sync/price-notice';
 
 export type { TopicMention };
 
@@ -401,6 +407,58 @@ export function buildTopicReply(
       label: viewOnly ? 'Xem phiếu' : 'Mở phiếu để xử lý',
       url: ctx.link,
     },
+  });
+}
+
+// ───────────── Báo giá vốn, giá lẻ HCM, giá Shopee (chỉ để biết: không nút, không link) ─────────────
+// Tin cho người theo dõi giá Shopee. Bố cục chung với Thay đổi giá: lark-sync/price-notice.ts
+
+const SHOPEE_NOTICE_TITLE =
+  'Thông báo thay đổi giá vốn, giá lẻ HCM, giá Shopee';
+
+export interface ShopeeNoticeInfo {
+  code: string;
+  productCode: string;
+  productName: string;
+  createdByName?: string | null;
+  createdAt: Date;
+  appliedByName?: string | null;
+  appliedAt?: Date | null;
+}
+
+const shopeeRows = (t: ShopeeNoticeInfo, changes: PriceNoticeChange[]) => [
+  { code: t.productCode, name: t.productName, changes },
+];
+
+/** Tin riêng: giá vốn từng nhóm, giá lẻ HCM, giá Shopee của sản phẩm mới. */
+export function buildShopeeNoticeCard(
+  t: ShopeeNoticeInfo,
+  changes: PriceNoticeChange[],
+): BuiltCard {
+  return buildNoticeCard({
+    title: SHOPEE_NOTICE_TITLE,
+    code: t.code,
+    head: [
+      `**Mã phiếu:** ${t.code}`,
+      `**Người đề xuất:** ${text(t.createdByName)} — ${noticeDateTime(t.createdAt)}`,
+      `**Người áp dụng:** ${text(t.appliedByName)}${t.appliedAt ? ` — ${noticeDateTime(t.appliedAt)}` : ''}`,
+    ],
+    rows: shopeeRows(t, changes),
+    footer: 'Sản phẩm mới đã được tạo trên POS với các giá trên.',
+  });
+}
+
+/** Tin trong chủ đề của phiếu: tag người nhận, các giá; không có link. */
+export function buildShopeeNoticeReply(
+  t: ShopeeNoticeInfo,
+  changes: PriceNoticeChange[],
+  mentions: TopicMention[],
+): TopicPost {
+  return buildNoticeReply({
+    title: SHOPEE_NOTICE_TITLE,
+    mentions,
+    intro: `${actorText(t.appliedByName, 'Phòng Dữ Liệu')} đã tạo sản phẩm mới trên POS.`,
+    rows: shopeeRows(t, changes),
   });
 }
 

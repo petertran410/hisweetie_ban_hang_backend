@@ -1,6 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import axios, { AxiosError } from 'axios';
+import { carrierLine, CarrierLineInput } from '../carriers/carrier-line';
 
 interface PackingSlipInvoiceCustomer {
   id?: number;
@@ -9,11 +10,22 @@ interface PackingSlipInvoiceCustomer {
   contactNumber?: string | null;
 }
 
+interface PackingSlipCarrier extends CarrierLineInput {
+  code?: string | null;
+  destinationArea?: string | null;
+}
+
+/** Lựa chọn giao trên hoá đơn / phiếu ký gửi: 'carrier' = giao tới chành */
+interface DeliveryFields {
+  deliveryMode?: string | null;
+  deliveryCarrier?: PackingSlipCarrier | null;
+}
+
 interface PackingSlipInvoice {
   invoiceId?: number;
   consignmentId?: number;
   numberOfPackages?: number | null;
-  invoice?: {
+  invoice?: DeliveryFields & {
     id?: number;
     code?: string;
     purchaseDate?: Date | string | null;
@@ -21,7 +33,7 @@ interface PackingSlipInvoice {
     customer?: PackingSlipInvoiceCustomer | null;
     soldBy?: { name?: string | null } | null;
   };
-  consignment?: {
+  consignment?: DeliveryFields & {
     id?: number;
     code?: string;
     consignDate?: Date | string | null;
@@ -271,6 +283,9 @@ export class N8nNotifyService {
       const document = inv.invoice ?? inv.consignment;
       const customer = document?.customer;
       const soldByName = document?.soldBy?.name ?? null;
+      // Chỉ chứng từ giao chành mới có chành (giao trực tiếp / chứng từ cũ → null)
+      const c =
+        document?.deliveryMode === 'carrier' ? document.deliveryCarrier : null;
 
       return {
         id: document?.id ?? inv.invoiceId ?? inv.consignmentId,
@@ -287,6 +302,18 @@ export class N8nNotifyService {
             }
           : null,
         soldByName,
+        carrier: c
+          ? {
+              code: c.code ?? null,
+              name: c.name ?? null,
+              yard: c.yard ?? null,
+              pickupAddress: c.pickupAddress ?? null,
+              phone: c.phone ?? null,
+              destinationArea: c.destinationArea ?? null,
+            }
+          : null,
+        /** "tên · bến · địa chỉ nhận · SĐT" — null khi không giao chành */
+        carrierText: carrierLine(c) || null,
       };
     });
 
@@ -322,12 +349,35 @@ export class N8nNotifyService {
         note: ps.note ?? null,
         imageUrls,
         invoices,
+        hasCarrier: invoices.some((inv) => inv.carrierText),
+        carrierText: this.buildCarrierText(invoices),
         coldCargoWarning: {
           hasColdItems: ps.hasColdItems === true,
           coldItemCount: Math.max(0, Number(ps.coldItemCount) || 0),
         },
       },
     };
+  }
+
+  /**
+   * Đoạn chành xe dán thẳng vào tin Zalo ('' khi phiếu không có chứng từ giao chành):
+   *   - mọi chứng từ cùng 1 chành → "Chành xe: tên · bến · địa chỉ nhận · SĐT"
+   *   - khác chành / có chứng từ giao trực tiếp → mỗi chứng từ giao chành 1 dòng
+   *     "Chành xe:\n- HD001: …\n- HD002: …" để không nhầm chứng từ nào đi chành nào.
+   */
+  private buildCarrierText(
+    invoices: { code: string | null; carrierText: string | null }[],
+  ): string {
+    const withCarrier = invoices.filter((inv) => inv.carrierText);
+    if (!withCarrier.length) return '';
+    const distinct = new Set(withCarrier.map((inv) => inv.carrierText));
+    if (distinct.size === 1 && withCarrier.length === invoices.length) {
+      return `Chành xe: ${withCarrier[0].carrierText}`;
+    }
+    return [
+      'Chành xe:',
+      ...withCarrier.map((inv) => `- ${inv.code ?? ''}: ${inv.carrierText}`),
+    ].join('\n');
   }
 
   private toAbsoluteUrl(url: string, base: string): string | null {

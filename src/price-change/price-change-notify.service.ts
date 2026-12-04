@@ -15,6 +15,7 @@ import {
 import {
   CostLine,
   FRONTEND_PATH,
+  isShopeePriceBook,
   PC_EVENT,
   PC_GROUP,
   PcGroup,
@@ -23,14 +24,21 @@ import {
   STAGE_LABELS,
 } from './price-change.constants';
 import { PriceChangeConfigService } from './price-change-config.service';
-import { AppliedRow, costChangeRows } from './price-change.calc';
+import {
+  AppliedRow,
+  costChangeRows,
+  hasShopeeChange,
+  shopeeTeamRows,
+} from './price-change.calc';
+import type { PriceNoticeRow } from '../lark-sync/price-notice';
 import {
   BuiltCard,
   CardTicket,
   PcNotifyKind,
   ReminderItem,
-  buildCostChangedCard,
-  buildCostChangedReply,
+  PcPriceNotice,
+  buildPriceNoticeCard,
+  buildPriceNoticeReply,
   buildGroupReply,
   buildReminderCard,
   buildGroupRootCard,
@@ -248,8 +256,8 @@ export class PriceChangeNotifyService {
   }
 
   /**
-   * Áp dụng xong: báo người đề xuất rồi báo giá vốn — lần lượt, để hai tin vào cùng một
-   * chủ đề của phiếu và đúng thứ tự. Không chờ kết quả — như send().
+   * Áp dụng xong: báo người đề xuất, rồi giá vốn, rồi giá Shopee — lần lượt, để các tin vào
+   * cùng một chủ đề của phiếu và đúng thứ tự. Không chờ kết quả — như send().
    */
   sendApplied(
     ticketId: number,
@@ -262,41 +270,52 @@ export class PriceChangeNotifyService {
       );
     void this.notify('APPLIED', ticketId, ctx)
       .catch(logError('APPLIED'))
-      .then(() => this.notifyCostChanged(ticketId, applied))
-      .catch(logError('giá vốn'));
+      .then(() => this.notifyPriceChanged('COST', ticketId, applied))
+      .catch(logError('giá vốn'))
+      .then(() => this.notifyPriceChanged('SHOPEE', ticketId, applied))
+      .catch(logError('giá Shopee'));
   }
 
   /**
-   * Giá vốn đã đổi trên POS → báo người được chọn ở Cấu hình duyệt: tin Lark riêng + trong app,
-   * và tag họ trong chủ đề của phiếu ở nhóm Lark. Chỉ để biết: không nút, không link; gửi đủ
-   * kể cả người vừa áp dụng.
+   * Giá vốn / giá Shopee đã đổi trên POS → báo người được chọn ở Cấu hình duyệt: tin Lark
+   * riêng + trong app, và tag họ trong chủ đề của phiếu ở nhóm Lark. Chỉ để biết: không nút,
+   * không link; gửi đủ kể cả người vừa áp dụng.
    */
-  async notifyCostChanged(ticketId: number, applied: AppliedRow[]) {
-    const rows = costChangeRows(applied);
-    if (!rows.length) return;
-    const { costNotifyUserIds, larkChatId } = await this.pcConfig.get();
-    if (!costNotifyUserIds.length) return;
+  async notifyPriceChanged(
+    kind: PcPriceNotice,
+    ticketId: number,
+    applied: AppliedRow[],
+  ) {
+    const changed =
+      kind === 'COST' ? costChangeRows(applied) : shopeeTeamRows(applied);
+    if (!changed.length) return;
+    const cfg = await this.pcConfig.get();
+    const userIds =
+      kind === 'COST' ? cfg.costNotifyUserIds : cfg.shopeeNotifyUserIds;
+    if (!userIds.length) return;
+    const rows =
+      kind === 'COST' ? changed : await this.withShopeePrice(changed);
     const ticket = await this.prisma.priceChangeTicket.findUnique({
       where: { id: ticketId },
       include: { items: { orderBy: { sort: 'asc' } } },
     });
     if (!ticket) return;
     const users = await this.prisma.user.findMany({
-      where: { id: { in: costNotifyUserIds }, isActive: true },
+      where: { id: { in: userIds }, isActive: true },
       select: { id: true, name: true, larkUserId: true },
     });
-    const built = buildCostChangedCard(ticket, rows);
+    const built = buildPriceNoticeCard(kind, ticket, rows);
     const recipients = await this.deliver(users, built, {
       link: null,
-      dedupeKey: `pc_COST_CHANGED_${ticketId}`,
+      dedupeKey: `pc_${kind}_CHANGED_${ticketId}`,
     });
-    const group = larkChatId
+    const group = cfg.larkChatId
       ? await this.postToGroup(
-          larkChatId,
+          cfg.larkChatId,
           ticketId,
           toCardTicket(ticket),
           users,
-          (mentions) => buildCostChangedReply(ticket, rows, mentions),
+          (mentions) => buildPriceNoticeReply(kind, ticket, rows, mentions),
         )
       : null;
     await this.prisma.priceChangeEvent.create({
@@ -305,13 +324,70 @@ export class PriceChangeNotifyService {
         type: PC_EVENT.NOTIFY,
         content: built.title,
         data: {
-          kind: 'COST_CHANGED',
+          kind: `${kind}_CHANGED`,
           recipients,
           skippedActor: [],
           ...(group ? { group } : {}),
         } as any,
       },
     });
+  }
+
+  /**
+   * Tin nhóm Shopee: ghi rõ "Giá vốn <chi nhánh>", và sản phẩm nào không đổi giá Shopee thì
+   * kèm giá Shopee hiện tại (bảng giá có chữ "Shopee") để tham khảo.
+   */
+  private async withShopeePrice(rows: AppliedRow[]): Promise<PriceNoticeRow[]> {
+    const missing = rows
+      .filter((r) => !hasShopeeChange(r))
+      .map((r) => r.productId);
+    const books = missing.length
+      ? (
+          await this.prisma.priceBook.findMany({
+            where: { isActive: true },
+            select: { id: true, name: true },
+            orderBy: { id: 'asc' },
+          })
+        ).filter((b) => isShopeePriceBook(b.name))
+      : [];
+    const details = books.length
+      ? await this.prisma.priceBookDetail.findMany({
+          where: {
+            priceBookId: { in: books.map((b) => b.id) },
+            productId: { in: missing },
+            isActive: true,
+          },
+          select: { priceBookId: true, productId: true, price: true },
+        })
+      : [];
+    const priceOf = (bookId: number, productId: number) => {
+      const d = details.find(
+        (x) => x.priceBookId === bookId && x.productId === productId,
+      );
+      return d ? Number(d.price) : null;
+    };
+    return rows.map((r) => ({
+      code: r.code,
+      name: r.name,
+      changes: [
+        ...r.changes.map((c) =>
+          c.kind === 'COST'
+            ? { ...c, targetName: `Giá vốn ${c.targetName}` }
+            : c,
+        ),
+        ...(missing.includes(r.productId)
+          ? books.map((b) => {
+              const price = priceOf(b.id, r.productId);
+              return {
+                targetName: b.name,
+                before: price,
+                after: price,
+                unchanged: true,
+              };
+            })
+          : []),
+      ],
+    }));
   }
 
   /** Nhắc việc hằng ngày của 1 bước: 1 tin tổng hợp tới người trong nhóm (tin riêng + trong app). */

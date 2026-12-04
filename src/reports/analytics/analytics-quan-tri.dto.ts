@@ -9,7 +9,14 @@ import {
   Max,
   Min,
 } from 'class-validator';
-import { ANALYTICS_AXES, AnalyticsAxis } from '../dto';
+import {
+  ANALYTICS_AXES,
+  AnalyticsAxis,
+  SALE_CHANNEL_GROUPS,
+  SaleChannelGroup,
+  toBool,
+  toStringArray,
+} from '../dto';
 
 // Bộ lọc báo cáo Phân tích › Quản Trị (thay các slicer của report Power BI
 // "Báo Cáo Quản Trị"). Mỗi trang chỉ gửi những slicer nó có.
@@ -115,6 +122,37 @@ export class QtQueryDto {
   @IsOptional()
   @IsString()
   productCode?: string;
+
+  // ── Bộ lọc giống Kinh Doanh (để số lợi nhuận khớp số bán hàng trên cùng trang) ──
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  customerGroupId?: number;
+
+  @IsOptional()
+  @IsString()
+  region?: string;
+
+  @IsOptional()
+  @IsString()
+  visualProductGroup?: string;
+
+  /** Phạm vi loại hàng của sổ bán hàng; bỏ trống = mọi loại hàng. */
+  @IsOptional()
+  @Transform(toStringArray)
+  @IsString({ each: true })
+  productTypes?: string[];
+
+  /** Bỏ khách / nhân viên nội bộ (mặc định: bỏ). */
+  @IsOptional()
+  @Transform(toBool)
+  @IsBoolean()
+  excludeInternal?: boolean;
+
+  /** Kênh bán (tên mới của groupSource). */
+  @IsOptional()
+  @IsIn(SALE_CHANNEL_GROUPS)
+  channel?: SaleChannelGroup;
 }
 
 export class QtProfitQueryDto extends QtQueryDto {

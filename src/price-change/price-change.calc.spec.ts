@@ -1,6 +1,8 @@
 import {
   cellDiff,
   costChangeRows,
+  hasShopeeChange,
+  shopeeTeamRows,
   daysSince,
   summarizeItems,
 } from './price-change.calc';
@@ -39,6 +41,52 @@ describe('price-change calc', () => {
       ['SP1', 1],
       ['SP4', 1],
     ]);
+  });
+
+  it('tin nhóm Shopee: chỉ giá vốn, giá lẻ HCM, giá Shopee đã đổi, theo thứ tự đó', () => {
+    const cell = (
+      kind: 'COST' | 'PRICE',
+      targetName: string,
+      before: number | null,
+      after: number,
+    ) => ({ kind, targetId: 1, targetName, before, after });
+    const rows = shopeeTeamRows([
+      {
+        productId: 1,
+        code: 'SP1',
+        name: 'A',
+        changes: [
+          cell('PRICE', 'BẢNG GIÁ SHOPEE', 150, 160),
+          cell('PRICE', 'Bảng giá chung', 100, 120),
+          cell('PRICE', 'Bảng  giá lẻ hcm ', 200, 210),
+          cell('PRICE', 'BẢNG GIÁ BUÔN HCM', 180, 190),
+          cell('COST', 'Kho Hà Nội', 50, 60),
+        ],
+      },
+      {
+        productId: 2,
+        code: 'SP2',
+        name: 'B',
+        changes: [
+          cell('PRICE', 'BẢNG GIÁ SHOPEE', 90, 90),
+          cell('PRICE', 'Bảng giá chung', 1, 2),
+        ],
+      },
+      {
+        productId: 3,
+        code: 'SP3',
+        name: 'C',
+        changes: [cell('COST', 'Kho Sài Gòn', 70, 75)],
+      },
+    ]);
+    expect(
+      rows.map((r) => [r.code, r.changes.map((c) => c.targetName)]),
+    ).toEqual([
+      ['SP1', ['Kho Hà Nội', 'Bảng  giá lẻ hcm ', 'BẢNG GIÁ SHOPEE']],
+      ['SP3', ['Kho Sài Gòn']],
+    ]);
+    expect(hasShopeeChange(rows[0])).toBe(true);
+    expect(hasShopeeChange(rows[1])).toBe(false);
   });
 
   it('tóm tắt số ô đổi và tăng / giảm', () => {
