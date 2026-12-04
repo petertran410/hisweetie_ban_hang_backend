@@ -8,6 +8,7 @@ import { AnalyticsPrismaService } from './analytics-prisma.service';
 import {
   ANALYTICS_STATEMENT_TIMEOUT,
   AnalyticsReportsService,
+  posLineTotal,
 } from '../analytics-reports.service';
 import {
   IsoDate,
@@ -323,8 +324,7 @@ export class AnalyticsKpiSaleService {
                x.customer_id, x.customer_code, x.customer_name, x.customer_type, x.sale_pic,
                COALESCE(m.to_code, p.code) AS product_code, p.name AS product_name,
                pr.product_type, pr.group2026 AS grp,
-               (COALESCE(dd.quantity, 0) * COALESCE(dd.price, 0)
-                 - COALESCE(dd.quantity, 0) * COALESCE(dd.discount, 0))::float8 AS sub_total
+               ${posLineTotal(Prisma.sql`dd`)} AS sub_total
         FROM invoice_details dd
         JOIN invr x ON x.id = dd."invoiceId"
         LEFT JOIN products p ON p.id = dd."productId"

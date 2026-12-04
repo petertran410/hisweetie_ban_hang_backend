@@ -127,6 +127,22 @@ export class CashFlowQueryDto {
   @Min(0)
   maxAmount?: number;
 
+  /**
+   * Lọc theo ô "Thông tin xuất hóa đơn" của người nộp/nhận: true = có thông
+   * tin, false = không có (gồm cả phiếu không gắn khách / NCC).
+   * Đọc giá trị thô như `isReceipt`: enableImplicitConversion đã biến chuỗi
+   * "false" thành `true` (Boolean("false")) trước khi tới đây.
+   */
+  @IsOptional()
+  @Transform(({ value, obj }) => {
+    const raw = obj?.hasInvoiceInfo;
+    if (raw === 'true' || raw === true) return true;
+    if (raw === 'false' || raw === false) return false;
+    return value;
+  })
+  @IsBoolean()
+  hasInvoiceInfo?: boolean;
+
   @IsOptional()
   @IsInt()
   @Type(() => Number)

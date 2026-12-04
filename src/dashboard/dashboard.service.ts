@@ -3,6 +3,12 @@ import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { utcTs } from '../common/sql-time';
 import {
+  EXCLUDED_SELLER_IDS,
+  RETURN_COUNTED_STATUS,
+  productCostSql,
+  saleUnitCostCte,
+} from '../reports/analytics-reports.service';
+import {
   bucketStarts,
   localBucketLabel,
   vnWallToInstant,
@@ -203,8 +209,6 @@ export class DashboardService {
   private invoiceWhere(
     window: { gte: Date; lt?: Date; lte?: Date },
     branchId?: number,
-    /** "Tất cả chi nhánh" chỉ tính chi nhánh đang hoạt động (số liệu doanh thu trang Tổng quan). */
-    activeOnly = false,
   ): Prisma.InvoiceWhereInput {
     const where: Prisma.InvoiceWhereInput = {
       purchaseDate: window.lte
@@ -215,7 +219,6 @@ export class DashboardService {
       status: { notIn: REVENUE_EXCLUDE },
     };
     if (branchId) where.branchId = branchId;
-    else if (activeOnly) where.branch = { isActive: true };
     return where;
   }
 
@@ -238,28 +241,142 @@ export class DashboardService {
   }
 
   /**
-   * Giá vốn (COGS) ước tính cho các hóa đơn trong khoảng: SUM(quantity × inventory.cost),
-   * khớp theo productId + branchId (LEFT JOIN — dòng thiếu giá vốn tính = 0 để không
-   * lệch số dòng so với doanh thu). Cùng tập hóa đơn với doanh thu (mọi chi nhánh), như
-   * biểu đồ doanh thu / lợi nhuận.
-   * InvoiceDetail không lưu giá vốn theo dòng nên đây là số tạm tính theo giá vốn hiện tại.
+   * "Doanh thu thuần" trang Tổng quan — cùng công thức thẻ Doanh thu thuần của Phân tích › Kinh Doanh:
+   *   Thành tiền dòng hàng − giảm giá trên hóa đơn (chia về dòng theo Thành tiền) − hàng trả.
+   * • Hóa đơn: bỏ Đã hủy, người bán bị loại (EXCLUDED_SELLER_IDS), khách / nhân viên trong
+   *   Cấu hình › Loại trừ nội bộ, khách ngừng hoạt động; chỉ dòng sản phẩm còn hoạt động;
+   *   không gồm phí giao hàng.
+   * • Hàng trả: phiếu đã nhận hàng (RETURN_COUNTED_STATUS), theo ngày nhận hàng trả (thiếu thì ngày
+   *   tạo phiếu), chi nhánh của phiếu; phiếu gắn hóa đơn chỉ tính khi hóa đơn đó được tính doanh thu;
+   *   nội bộ xét theo hóa đơn gốc (không gắn hóa đơn → người tạo phiếu) + khách của phiếu.
+   * • Giá vốn (như Lợi nhuận gộp của Phân tích): số lượng (làm tròn) × giá vốn lúc bán từ thẻ kho,
+   *   thiếu thì giá vốn hiện tại (MAX tồn kho các chi nhánh); hàng trả trừ lại theo giá vốn trả.
+   * • Chi nhánh: branchSql (1 chi nhánh → chi nhánh đó; "Tất cả" → chi nhánh đang hoạt động).
+   * CTE ds_mv: mỗi dòng bán (+) / dòng trả (−): t, branch_id, customer_id, seller_id, channel_id,
+   * product_id, invoice_id
+   * (dòng trả = NULL), qty, net (doanh thu thuần), cost. Mọi khối cộng từ ds_mv nên cộng theo
+   * chiều nào cũng ra đúng thẻ Doanh thu thuần / Lợi nhuận.
    */
-  private async estimateCogs(
-    start: Date,
-    end: Date,
-    branchId?: number,
-  ): Promise<number> {
-    const rows = await this.prisma.$queryRaw<[{ cogs: number | null }]>`
-      SELECT COALESCE(SUM(id.quantity * COALESCE(inv.cost, 0)), 0)::float8 AS cogs
-      FROM invoice_details id
-      INNER JOIN invoices i ON id."invoiceId" = i.id
-      LEFT JOIN inventories inv ON inv."productId" = id."productId" AND inv."branchId" = i."branchId"
-      WHERE i."purchaseDate" >= ${utcTs(start)}
-        AND i."purchaseDate" <= ${utcTs(end)}
-        AND i.status NOT IN (2, 8)
-        ${this.branchSql(branchId)}
+  private netSalesCtes(lo: Date, hi: Date, branchId?: number): Prisma.Sql {
+    const sellers = Prisma.join(EXCLUDED_SELLER_IDS);
+    const retAt = Prisma.sql`COALESCE(ro."confirmedAt", ro."createdAt")`;
+    return Prisma.sql`
+      ds_excl AS (
+        SELECT kind, code FROM analytics_management_exclusions WHERE is_active
+      ),
+      ds_inv AS (
+        SELECT i.id, i."purchaseDate" AS t, i."branchId" AS branch_id,
+               i."customerId" AS customer_id, COALESCE(i.discount, 0)::float8 AS discount,
+               i."soldById" AS seller_id, i."saleChannelId" AS channel_id
+        FROM invoices i
+        LEFT JOIN customers c ON c.id = i."customerId"
+        WHERE i."purchaseDate" >= ${utcTs(lo)}
+          AND i."purchaseDate" <= ${utcTs(hi)}
+          AND i.status <> 2
+          AND lower(COALESCE(i."statusValue", '')) <> lower('Đã hủy')
+          AND (c.id IS NULL OR c."isActive")
+          AND (i."soldById" IS NULL OR i."soldById" NOT IN (${sellers}))
+          AND NOT EXISTS (SELECT 1 FROM ds_excl e WHERE e.kind = 'seller' AND e.code = i."soldById"::text)
+          AND NOT EXISTS (SELECT 1 FROM ds_excl e WHERE e.kind = 'customer' AND e.code = c.code)
+          ${this.branchSql(branchId)}
+      ),
+      ds_line AS (
+        SELECT x.id AS invoice_id, x.t, x.branch_id, x.customer_id, x.discount,
+               x.seller_id, x.channel_id,
+               d."productId" AS product_id, COALESCE(d.quantity, 0)::float8 AS qty,
+               ROUND(COALESCE(d."totalPrice", 0))::float8 AS amount
+        FROM invoice_details d
+        JOIN ds_inv x ON x.id = d."invoiceId"
+        LEFT JOIN products p ON p.id = d."productId"
+        WHERE p.id IS NULL OR p."isActive"
+      ),
+      ds_ret AS (
+        SELECT ${retAt} AS t, ro."branchId" AS branch_id,
+               COALESCE(ro."customerId", li."customerId") AS customer_id,
+               (CASE WHEN li.id IS NOT NULL THEN li."soldById" ELSE ro."createdBy" END) AS seller_id,
+               li."saleChannelId" AS channel_id,
+               rd."productId" AS product_id,
+               COALESCE(rd."confirmedQuantity", 0)::float8 AS qty,
+               ROUND(COALESCE(rd."confirmedQuantity", 0) * COALESCE(rd."returnPrice", 0))::float8 AS amount
+        FROM return_orders ro
+        JOIN return_order_details rd ON rd."returnOrderId" = ro.id
+        LEFT JOIN customers c ON c.id = ro."customerId"
+        LEFT JOIN products p ON p.id = rd."productId"
+        LEFT JOIN invoices li ON li.id = COALESCE(rd."invoiceId", ro."invoiceId")
+        LEFT JOIN customers lc ON lc.id = li."customerId"
+        WHERE ro.status IN (${Prisma.join(RETURN_COUNTED_STATUS)})
+          AND ${retAt} >= ${utcTs(lo)}
+          AND ${retAt} <= ${utcTs(hi)}
+          AND (c.id IS NULL OR c."isActive")
+          AND (p.id IS NULL OR p."isActive")
+          AND (COALESCE(rd."invoiceId", ro."invoiceId") IS NULL OR (
+            li.id IS NOT NULL AND li.status <> 2
+            AND (lc.id IS NULL OR lc."isActive")
+            AND (li."soldById" IS NULL OR li."soldById" NOT IN (${sellers}))))
+          AND NOT EXISTS (
+            SELECT 1 FROM ds_excl e WHERE e.kind = 'seller'
+              AND e.code = (CASE WHEN li.id IS NOT NULL THEN li."soldById"
+                                 WHEN ro."createdBy" NOT IN (${sellers}) THEN ro."createdBy" END)::text)
+          AND NOT EXISTS (
+            SELECT 1 FROM ds_excl e WHERE e.kind = 'customer' AND e.code IN (c.code, lc.code))
+          ${this.branchSql(branchId, Prisma.raw('ro."branchId"'))}
+      ),
+      ${saleUnitCostCte('ds_cost', Prisma.sql`SELECT id FROM ds_inv`)},
+      ${productCostSql('ds_pcost')},
+      ds_mv AS (
+        SELECT l.t, l.branch_id, l.customer_id, l.seller_id, l.channel_id, l.product_id,
+               l.invoice_id, l.qty,
+               (l.amount - CASE WHEN SUM(l.amount) OVER (PARTITION BY l.invoice_id) > 0
+                                THEN l.discount * l.amount / SUM(l.amount) OVER (PARTITION BY l.invoice_id)
+                                ELSE 0 END)::float8 AS net,
+               (ROUND(l.qty) * COALESCE(lc.unit_cost, pc.cost_price, 0))::float8 AS cost
+        FROM ds_line l
+        LEFT JOIN products p ON p.id = l.product_id
+        LEFT JOIN ds_cost lc ON lc.invoice_id = l.invoice_id AND lc.product_id = l.product_id
+        LEFT JOIN ds_pcost pc ON pc.code = p.code
+        UNION ALL
+        SELECT r.t, r.branch_id, r.customer_id, r.seller_id, r.channel_id, r.product_id,
+               NULL::int, -r.qty, -r.amount,
+               (-ROUND(r.qty) * COALESCE(pc.return_cost_price, 0))::float8
+        FROM ds_ret r
+        LEFT JOIN products p ON p.id = r.product_id
+        LEFT JOIN ds_pcost pc ON pc.code = p.code
+      )`;
+  }
+
+  /** Thẻ KPI: doanh thu thuần, lợi nhuận, số hóa đơn của kỳ này và kỳ trước. */
+  private async netSalesKpi(w: RangeWindow, branchId?: number) {
+    const lo = w.prevStart < w.start ? w.prevStart : w.start;
+    const cur = Prisma.sql`m.t >= ${utcTs(w.start)} AND m.t <= ${utcTs(w.end)}`;
+    const prev = Prisma.sql`m.t >= ${utcTs(w.prevStart)} AND m.t < ${utcTs(w.prevEnd)}`;
+    const [r] = await this.prisma.$queryRaw<
+      {
+        rev: number;
+        profit: number;
+        orders: number;
+        prev_rev: number;
+        prev_profit: number;
+        prev_orders: number;
+      }[]
+    >`
+      WITH ${this.netSalesCtes(lo, w.end, branchId)}
+      SELECT
+        COALESCE(SUM(m.net) FILTER (WHERE ${cur}), 0)::float8 AS rev,
+        COALESCE(SUM(m.net - m.cost) FILTER (WHERE ${cur}), 0)::float8 AS profit,
+        COUNT(DISTINCT m.invoice_id) FILTER (WHERE ${cur})::int AS orders,
+        COALESCE(SUM(m.net) FILTER (WHERE ${prev}), 0)::float8 AS prev_rev,
+        COALESCE(SUM(m.net - m.cost) FILTER (WHERE ${prev}), 0)::float8 AS prev_profit,
+        COUNT(DISTINCT m.invoice_id) FILTER (WHERE ${prev})::int AS prev_orders
+      FROM ds_mv m
     `;
-    return Number(rows[0]?.cogs || 0);
+    return {
+      rev: Number(r?.rev || 0),
+      profit: Number(r?.profit || 0),
+      orders: Number(r?.orders || 0),
+      prevRev: Number(r?.prev_rev || 0),
+      prevProfit: Number(r?.prev_profit || 0),
+      prevOrders: Number(r?.prev_orders || 0),
+    };
   }
 
   // ──────────────────────────── KPI Overview ────────────────────────────
@@ -276,10 +393,7 @@ export class DashboardService {
         : Prisma.empty;
 
       const [
-        currentRevenue,
-        lastRevenue,
-        currentOrders,
-        lastOrders,
+        sales,
         totalCustomerDebt,
         totalSupplierDebt,
         lowStockResult,
@@ -287,39 +401,9 @@ export class DashboardService {
         negativeStockResult,
         unpaidResult,
         codResult,
-        currCogs,
-        prevCogs,
       ] = await Promise.all([
-        this.prisma.invoice.aggregate({
-          where: this.invoiceWhere(
-            { gte: w.start, lte: w.end },
-            branchId,
-            true,
-          ),
-          _sum: { grandTotal: true },
-        }),
-        this.prisma.invoice.aggregate({
-          where: this.invoiceWhere(
-            { gte: w.prevStart, lt: w.prevEnd },
-            branchId,
-            true,
-          ),
-          _sum: { grandTotal: true },
-        }),
-        this.prisma.invoice.count({
-          where: this.invoiceWhere(
-            { gte: w.start, lte: w.end },
-            branchId,
-            true,
-          ),
-        }),
-        this.prisma.invoice.count({
-          where: this.invoiceWhere(
-            { gte: w.prevStart, lt: w.prevEnd },
-            branchId,
-            true,
-          ),
-        }),
+        // Doanh thu thuần + lợi nhuận + số hóa đơn (kỳ này, kỳ trước).
+        this.netSalesKpi(w, branchId),
         this.prisma.customer.aggregate({
           where: { isActive: true, ...(branchId ? { branchId } : {}) },
           _sum: { totalDebt: true },
@@ -378,14 +462,14 @@ export class DashboardService {
             AND i.status NOT IN (1, 2, 7)
             ${branchFilter}
         `,
-        this.estimateCogs(w.start, w.end, branchId),
-        this.estimateCogs(w.prevStart, w.prevEnd, branchId),
       ]);
 
-      const currentRevenueNum = Number(currentRevenue._sum.grandTotal || 0);
-      const lastRevenueNum = Number(lastRevenue._sum.grandTotal || 0);
-      const profit = currentRevenueNum - currCogs;
-      const prevProfit = lastRevenueNum - prevCogs;
+      const currentRevenueNum = sales.rev;
+      const lastRevenueNum = sales.prevRev;
+      const currentOrders = sales.orders;
+      const lastOrders = sales.prevOrders;
+      const profit = sales.profit;
+      const prevProfit = sales.prevProfit;
       const marginAvg = currentRevenueNum > 0 ? profit / currentRevenueNum : 0;
       const codAmount = Number(codResult[0]?.amount || 0);
       const codCount = Number(codResult[0]?.cnt || 0);
@@ -459,12 +543,8 @@ export class DashboardService {
   }
 
   /**
-   * Top khách mua nhiều nhất trong khoảng thời gian — theo tổng tiền hóa đơn
-   * (loại Đã hủy + Trả hàng, cùng chuẩn doanh thu dashboard). Bỏ khách vãng lai.
-   */
-  /**
-   * Top khách trong kỳ, xếp theo doanh thu hoặc lợi nhuận — cùng công thức với thẻ KPI:
-   * doanh thu = Σ tiền hóa đơn, lợi nhuận = doanh thu − Σ số lượng × giá vốn kho.
+   * Top khách trong kỳ, xếp theo doanh thu thuần hoặc lợi nhuận — cùng công thức thẻ KPI
+   * (netSalesCtes; hàng trả trừ vào khách của phiếu trả). Bỏ khách vãng lai.
    */
   async getTopBuyers(
     limit: number = 10,
@@ -479,26 +559,16 @@ export class DashboardService {
         ? Prisma.sql`"totalProfit"`
         : Prisma.sql`"totalRevenue"`;
     const rows = await this.prisma.$queryRaw<any[]>`
+      WITH ${this.netSalesCtes(w.start, w.end, branchId)}
       SELECT
         c.id,
         c.code,
         c.name,
-        SUM(i."grandTotal")::float8 AS "totalRevenue",
-        (SUM(i."grandTotal") - COALESCE(SUM(li.cogs), 0))::float8 AS "totalProfit",
-        COUNT(*)::int AS "invoiceCount"
-      FROM invoices i
-      INNER JOIN customers c ON c.id = i."customerId"
-      LEFT JOIN LATERAL (
-        SELECT SUM(d.quantity * COALESCE(inv.cost, 0)) AS cogs
-        FROM invoice_details d
-        LEFT JOIN inventories inv
-          ON inv."productId" = d."productId" AND inv."branchId" = i."branchId"
-        WHERE d."invoiceId" = i.id
-      ) li ON true
-      WHERE i."purchaseDate" >= ${utcTs(w.start)}
-        AND i."purchaseDate" <= ${utcTs(w.end)}
-        AND i.status NOT IN (2, 8)
-        ${this.branchSql(branchId)}
+        SUM(m.net)::float8 AS "totalRevenue",
+        SUM(m.net - m.cost)::float8 AS "totalProfit",
+        COUNT(DISTINCT m.invoice_id)::int AS "invoiceCount"
+      FROM ds_mv m
+      INNER JOIN customers c ON c.id = m.customer_id
       GROUP BY c.id, c.code, c.name
       ORDER BY ${orderCol} DESC
       LIMIT ${limit}
@@ -667,7 +737,6 @@ export class DashboardService {
     custom?: CustomRange,
   ) {
     const w = this.getRangeWindow(range, custom);
-    const branchFilter = this.branchSql(branchId);
 
     // Lọc theo nhóm hàng (parent/middle/child) nếu có truyền.
     const dimCol =
@@ -683,40 +752,29 @@ export class DashboardService {
         ? Prisma.sql`AND ${dimCol} = ${categoryValue}`
         : Prisma.empty;
 
-    // Doanh thu dòng = tiền hóa đơn (grandTotal, như thẻ Doanh thu) chia theo tỷ lệ tiền dòng →
-    // cộng mọi dòng = doanh thu; lợi nhuận = doanh thu dòng − giá vốn (như thẻ Lợi nhuận).
-    const rev = Prisma.sql`(CASE WHEN it.lines_total <> 0 THEN d."totalPrice" * it."grandTotal" / it.lines_total ELSE 0 END)`;
+    // Doanh thu thuần / lợi nhuận / số lượng (đã trừ hàng trả) theo sản phẩm — cùng công thức thẻ
+    // KPI nên cộng mọi sản phẩm = thẻ Doanh thu thuần.
     const orderCol =
       metric === 'qty'
-        ? Prisma.sql`SUM(d.quantity)`
+        ? Prisma.sql`SUM(m.qty)`
         : metric === 'profit'
-          ? Prisma.sql`SUM(${rev} - d.quantity * COALESCE(inv.cost, 0))`
-          : Prisma.sql`SUM(${rev})`;
+          ? Prisma.sql`SUM(m.net - m.cost)`
+          : Prisma.sql`SUM(m.net)`;
 
     const products = await this.prisma.$queryRaw<any[]>`
-      WITH it AS (
-        SELECT i.id, i."branchId", i."grandTotal", SUM(dd."totalPrice") AS lines_total
-        FROM invoices i JOIN invoice_details dd ON dd."invoiceId" = i.id
-        WHERE i."purchaseDate" >= ${utcTs(w.start)}
-          AND i."purchaseDate" <= ${utcTs(w.end)}
-          AND i.status NOT IN (2, 8)
-          ${branchFilter}
-        GROUP BY i.id
-      )
+      WITH ${this.netSalesCtes(w.start, w.end, branchId)}
       SELECT
-        d."productId",
-        d."productCode",
-        d."productName",
-        SUM(d.quantity)::float8     AS "totalQuantity",
-        SUM(${rev})::float8 AS "totalRevenue",
-        SUM(${rev} - d.quantity * COALESCE(inv.cost, 0))::float8 AS "totalProfit"
-      FROM invoice_details d
-      INNER JOIN it ON it.id = d."invoiceId"
-      INNER JOIN products p ON p.id = d."productId"
-      LEFT JOIN inventories inv ON inv."productId" = d."productId" AND inv."branchId" = it."branchId"
+        p.id AS "productId",
+        p.code AS "productCode",
+        p.name AS "productName",
+        SUM(m.qty)::float8 AS "totalQuantity",
+        SUM(m.net)::float8 AS "totalRevenue",
+        SUM(m.net - m.cost)::float8 AS "totalProfit"
+      FROM ds_mv m
+      INNER JOIN products p ON p.id = m.product_id
       WHERE true
         ${catFilter}
-      GROUP BY d."productId", d."productCode", d."productName"
+      GROUP BY p.id, p.code, p.name
       ORDER BY ${orderCol} DESC
       LIMIT ${limit}
     `;
@@ -743,7 +801,6 @@ export class DashboardService {
     custom?: CustomRange,
   ) {
     const w = this.getRangeWindow(range, custom);
-    const branchFilter = this.branchSql(branchId);
 
     // today/yesterday → theo giờ; week/month/lastMonth → theo ngày.
     // custom: ≤ 1 ngày → giờ, ≤ 92 ngày → ngày, dài hơn → tháng.
@@ -756,22 +813,12 @@ export class DashboardService {
     if (range === 'all') trunc = 'month';
 
     const rows = await this.prisma.$queryRaw<any[]>`
+      WITH ${this.netSalesCtes(w.start, w.end, branchId)}
       SELECT
-        date_trunc(${trunc}, ${this.vnTime(Prisma.sql`i."purchaseDate"`)}) AS bucket,
-        SUM(i."grandTotal")::float8 AS revenue,
-        COALESCE(SUM(li.cogs), 0)::float8 AS cogs
-      FROM invoices i
-      LEFT JOIN LATERAL (
-        SELECT SUM(d.quantity * COALESCE(inv.cost, 0)) AS cogs
-        FROM invoice_details d
-        LEFT JOIN inventories inv
-          ON inv."productId" = d."productId" AND inv."branchId" = i."branchId"
-        WHERE d."invoiceId" = i.id
-      ) li ON true
-      WHERE i."purchaseDate" >= ${utcTs(w.start)}
-        AND i."purchaseDate" <= ${utcTs(w.end)}
-        AND i.status NOT IN (2, 8)
-        ${branchFilter}
+        date_trunc(${trunc}, ${this.vnTime(Prisma.sql`m.t`)}) AS bucket,
+        SUM(m.net)::float8 AS revenue,
+        SUM(m.cost)::float8 AS cogs
+      FROM ds_mv m
       GROUP BY bucket
       ORDER BY bucket ASC
     `;
@@ -825,7 +872,6 @@ export class DashboardService {
     custom?: CustomRange,
   ) {
     const w = this.getRangeWindow(range, custom);
-    const branchFilter = this.branchSql(branchId);
     const dimCol =
       dimension === 'middle'
         ? Prisma.sql`p."middle_name"`
@@ -833,24 +879,15 @@ export class DashboardService {
           ? Prisma.sql`p."child_name"`
           : Prisma.sql`p."parent_name"`;
 
-    // Doanh thu nhóm = tiền hóa đơn (grandTotal) chia về dòng theo tỷ lệ tiền dòng → tổng các
-    // nhóm = thẻ Doanh thu; dòng không có sản phẩm vào nhóm "Khác".
+    // Doanh thu thuần theo nhóm (đã trừ hàng trả của nhóm) → tổng các nhóm = thẻ Doanh thu thuần;
+    // dòng không có sản phẩm vào nhóm "Khác".
     const rows = await this.prisma.$queryRaw<any[]>`
-      WITH it AS (
-        SELECT i.id, i."grandTotal", SUM(dd."totalPrice") AS lines_total
-        FROM invoices i JOIN invoice_details dd ON dd."invoiceId" = i.id
-        WHERE i."purchaseDate" >= ${utcTs(w.start)}
-          AND i."purchaseDate" <= ${utcTs(w.end)}
-          AND i.status NOT IN (2, 8)
-          ${branchFilter}
-        GROUP BY i.id
-      )
+      WITH ${this.netSalesCtes(w.start, w.end, branchId)}
       SELECT
         COALESCE(NULLIF(${dimCol}, ''), 'Khác') AS name,
-        SUM(CASE WHEN it.lines_total <> 0 THEN d."totalPrice" * it."grandTotal" / it.lines_total ELSE 0 END)::float8 AS revenue
-      FROM invoice_details d
-      INNER JOIN it ON it.id = d."invoiceId"
-      LEFT JOIN products p ON p.id = d."productId"
+        SUM(m.net)::float8 AS revenue
+      FROM ds_mv m
+      LEFT JOIN products p ON p.id = m.product_id
       GROUP BY COALESCE(NULLIF(${dimCol}, ''), 'Khác')
       ORDER BY revenue DESC
     `;
@@ -892,29 +929,20 @@ export class DashboardService {
 
     const valueCol =
       metric === 'profit'
-        ? Prisma.sql`SUM(i."grandTotal") - COALESCE(SUM(li.cogs), 0)`
-        : Prisma.sql`SUM(i."grandTotal")`;
+        ? Prisma.sql`SUM(m.net - m.cost)`
+        : Prisma.sql`SUM(m.net)`;
 
     const rows = await this.prisma.$queryRaw<any[]>`
+      WITH ${this.netSalesCtes(w.start, w.end)}
       SELECT
-        i."branchId" AS "branchId",
+        m.branch_id AS "branchId",
         b.name AS "branchName",
-        date_trunc(${trunc}, ${this.vnTime(Prisma.sql`i."purchaseDate"`)}) AS bucket,
+        date_trunc(${trunc}, ${this.vnTime(Prisma.sql`m.t`)}) AS bucket,
         ${valueCol}::float8 AS value
-      FROM invoices i
+      FROM ds_mv m
       -- Chỉ chi nhánh đang hoạt động (như "Tất cả chi nhánh" ở các khối khác).
-      INNER JOIN branches b ON b.id = i."branchId" AND b."isActive" = true
-      LEFT JOIN LATERAL (
-        SELECT SUM(d.quantity * COALESCE(inv.cost, 0)) AS cogs
-        FROM invoice_details d
-        LEFT JOIN inventories inv
-          ON inv."productId" = d."productId" AND inv."branchId" = i."branchId"
-        WHERE d."invoiceId" = i.id
-      ) li ON true
-      WHERE i."purchaseDate" >= ${utcTs(w.start)}
-        AND i."purchaseDate" <= ${utcTs(w.end)}
-        AND i.status NOT IN (2, 8)
-      GROUP BY i."branchId", b.name, bucket
+      INNER JOIN branches b ON b.id = m.branch_id AND b."isActive" = true
+      GROUP BY m.branch_id, b.name, bucket
       ORDER BY bucket ASC
     `;
 
@@ -1428,7 +1456,7 @@ export class DashboardService {
     };
   }
 
-  /** Doanh thu theo nhân viên bán (Invoice.soldById), lớn trước. */
+  /** Doanh thu thuần theo nhân viên bán (hàng trả trừ vào người bán hóa đơn gốc), lớn trước. */
   async getSellers(
     limit: number = 10,
     range: RangeKey = 'month',
@@ -1437,17 +1465,14 @@ export class DashboardService {
   ) {
     const w = this.getRangeWindow(range, custom);
     const rows = await this.prisma.$queryRaw<NamedRevenueRow[]>`
+      WITH ${this.netSalesCtes(w.start, w.end, branchId)}
       SELECT
         u.id AS id,
         COALESCE(u.name, 'Chưa gán nhân viên') AS name,
-        SUM(i."grandTotal")::float8 AS revenue,
-        COUNT(*)::int AS cnt
-      FROM invoices i
-      LEFT JOIN users u ON u.id = i."soldById"
-      WHERE i."purchaseDate" >= ${utcTs(w.start)}
-        AND i."purchaseDate" <= ${utcTs(w.end)}
-        AND i.status NOT IN (2, 8)
-        ${branchId ? Prisma.sql`AND i."branchId" = ${branchId}` : Prisma.empty}
+        SUM(m.net)::float8 AS revenue,
+        COUNT(DISTINCT m.invoice_id)::int AS cnt
+      FROM ds_mv m
+      LEFT JOIN users u ON u.id = m.seller_id
       GROUP BY u.id, u.name
       ORDER BY revenue DESC
       LIMIT ${limit}
@@ -1460,7 +1485,7 @@ export class DashboardService {
     }));
   }
 
-  /** Doanh thu theo kênh bán (SaleChannel); hóa đơn không gắn kênh gộp "Bán trực tiếp". */
+  /** Doanh thu thuần theo kênh bán (hàng trả theo kênh hóa đơn gốc); không gắn kênh gộp "Bán trực tiếp". */
   async getSaleChannels(
     range: RangeKey = 'month',
     branchId?: number,
@@ -1468,17 +1493,14 @@ export class DashboardService {
   ) {
     const w = this.getRangeWindow(range, custom);
     const rows = await this.prisma.$queryRaw<NamedRevenueRow[]>`
+      WITH ${this.netSalesCtes(w.start, w.end, branchId)}
       SELECT
         sc.id AS id,
         COALESCE(sc.name, 'Bán trực tiếp') AS name,
-        SUM(i."grandTotal")::float8 AS revenue,
-        COUNT(*)::int AS cnt
-      FROM invoices i
-      LEFT JOIN sale_channels sc ON sc.id = i."saleChannelId"
-      WHERE i."purchaseDate" >= ${utcTs(w.start)}
-        AND i."purchaseDate" <= ${utcTs(w.end)}
-        AND i.status NOT IN (2, 8)
-        ${branchId ? Prisma.sql`AND i."branchId" = ${branchId}` : Prisma.empty}
+        SUM(m.net)::float8 AS revenue,
+        COUNT(DISTINCT m.invoice_id)::int AS cnt
+      FROM ds_mv m
+      LEFT JOIN sale_channels sc ON sc.id = m.channel_id
       GROUP BY sc.id, sc.name
       ORDER BY revenue DESC
     `;
@@ -1493,8 +1515,8 @@ export class DashboardService {
   }
 
   /**
-   * Khung giờ bán: doanh thu + số hóa đơn theo thứ trong tuần × giờ (giờ
-   * Việt Nam). Mặc định 30 ngày gần nhất để đủ dữ liệu cho từng ô.
+   * Khung giờ bán: doanh thu thuần + số hóa đơn theo thứ trong tuần × giờ (giờ Việt Nam; hàng
+   * trả theo giờ nhận hàng trả). Mặc định 30 ngày gần nhất để đủ dữ liệu cho từng ô.
    */
   async getSalesHeatmap(
     period: PeriodKey = 'd30',
@@ -1502,20 +1524,17 @@ export class DashboardService {
     custom?: CustomRange,
   ) {
     const w = this.getPeriodWindow(period, custom);
-    const t = this.vnTime(Prisma.sql`i."purchaseDate"`);
+    const t = this.vnTime(Prisma.sql`m.t`);
     const rows = await this.prisma.$queryRaw<
       { dow: number; hour: number; revenue: number | null; cnt: number }[]
     >`
+      WITH ${this.netSalesCtes(w.start, w.end, branchId)}
       SELECT
         EXTRACT(DOW FROM ${t})::int AS dow,
         EXTRACT(HOUR FROM ${t})::int AS hour,
-        SUM(i."grandTotal")::float8 AS revenue,
-        COUNT(*)::int AS cnt
-      FROM invoices i
-      WHERE i."purchaseDate" >= ${utcTs(w.start)}
-        AND i."purchaseDate" <= ${utcTs(w.end)}
-        AND i.status NOT IN (2, 8)
-        ${branchId ? Prisma.sql`AND i."branchId" = ${branchId}` : Prisma.empty}
+        SUM(m.net)::float8 AS revenue,
+        COUNT(DISTINCT m.invoice_id)::int AS cnt
+      FROM ds_mv m
       GROUP BY dow, hour
     `;
     return { cells: toHeatCells(rows) };

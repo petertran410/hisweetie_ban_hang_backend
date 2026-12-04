@@ -1,7 +1,10 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { AnalyticsPrismaService } from './analytics-prisma.service';
-import { AnalyticsReportsService } from '../analytics-reports.service';
+import {
+  AnalyticsReportsService,
+  posLineTotal,
+} from '../analytics-reports.service';
 import {
   CALENDAR_START,
   IsoDate,
@@ -511,8 +514,7 @@ export class AnalyticsDinhKiService {
       LEFT JOIN users su ON su.id = x.user_id
       LEFT JOIN products p ON p.id = dd."productId"
       CROSS JOIN LATERAL (
-        SELECT (COALESCE(dd.quantity, 0) * COALESCE(dd.price, 0)
-                - COALESCE(dd.quantity, 0) * COALESCE(dd.discount, 0))::float8 AS sub_total
+        SELECT ${posLineTotal(Prisma.sql`dd`)} AS sub_total
       ) v
       LEFT JOIN cust cu ON cu.code = x.customer_code
       LEFT JOIN first_p fp ON fp.p = COALESCE(cu.parent_name, ${BLANK})
