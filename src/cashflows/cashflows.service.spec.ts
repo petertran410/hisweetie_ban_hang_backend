@@ -1,7 +1,37 @@
+import 'reflect-metadata';
 import { PassThrough } from 'stream';
 import { Prisma } from '@prisma/client';
+import { plainToInstance } from 'class-transformer';
+import { validateSync } from 'class-validator';
 import * as ExcelJS from 'exceljs';
 import { CashFlowsService, invoiceInfoLines } from './cashflows.service';
+import { CashFlowQueryDto } from './dto';
+
+describe('CashFlowQueryDto.hasInvoiceInfo', () => {
+  // Cùng tùy chọn với ValidationPipe toàn cục (main.ts): bật implicit
+  // conversion thì chuỗi "false" bị Boolean() thành true nếu đọc `value`.
+  const parse = (hasInvoiceInfo: unknown) =>
+    plainToInstance(
+      CashFlowQueryDto,
+      { hasInvoiceInfo },
+      { enableImplicitConversion: true },
+    );
+
+  it.each([
+    ['true', true],
+    [true, true],
+    ['false', false],
+    [false, false],
+  ])('%p → %p', (raw, expected) => {
+    const query = parse(raw);
+    expect(query.hasInvoiceInfo).toBe(expected);
+    expect(validateSync(query)).toEqual([]);
+  });
+
+  it('không gửi thì để trống (không lọc)', () => {
+    expect(parse(undefined).hasInvoiceInfo).toBeUndefined();
+  });
+});
 
 describe('CashFlowsService.findAll', () => {
   const prisma = {
@@ -220,6 +250,113 @@ describe('CashFlowsService.findAll', () => {
     expect(listWhere.amount).toEqual(range);
     expect(periodCall[0].where.amount).toEqual(range);
     expect(openingCall[0].where.amount).toEqual(range);
+  });
+
+  describe('thông tin xuất hóa đơn: bộ lọc có / không có và ô tìm', () => {
+    // Câu SQL đầy đủ của 1 lần gọi $queryRaw (tagged template) — để soi điều kiện.
+    const sqlOf = (strings: readonly string[], values: unknown[]) =>
+      Prisma.sql(strings, ...(values as Prisma.Sql[]));
+    const invoiceInfoQueries: Prisma.Sql[] = [];
+
+    beforeEach(() => {
+      invoiceInfoQueries.length = 0;
+      prisma.$queryRaw.mockImplementation(
+        (strings: readonly string[], ...values: unknown[]) => {
+          const sql = sqlOf(strings, values);
+          if (sql.text.includes('SELECT id FROM customers WHERE CASE')) {
+            invoiceInfoQueries.push(sql);
+            return Promise.resolve([{ id: 5 }, { id: 6 }]);
+          }
+          if (sql.text.includes('SELECT id FROM suppliers WHERE')) {
+            invoiceInfoQueries.push(sql);
+            return Promise.resolve([{ id: 8 }]);
+          }
+          return Promise.resolve([]); // tìm khách theo tên (customer-search.util)
+        },
+      );
+    });
+
+    it('"Có thông tin": phiếu của khách / NCC có thông tin, ở cả danh sách lẫn tổng', async () => {
+      await service.findAll({
+        hasInvoiceInfo: true,
+        includeSummary: true,
+        pageSize: 15,
+        currentItem: 0,
+      });
+
+      const expected = {
+        OR: [
+          { partnerType: 'C', partnerId: { in: [5, 6] } },
+          { partnerType: 'S', partnerId: { in: [8] } },
+        ],
+      };
+      const listWhere = prisma.cashFlow.findMany.mock.calls[0][0].where;
+      const [periodCall, openingCall] = prisma.cashFlow.groupBy.mock.calls;
+      expect(listWhere.AND).toContainEqual(expected);
+      expect(periodCall[0].where.AND).toContainEqual(expected);
+      expect(openingCall[0].where.AND).toContainEqual(expected);
+      // Vẫn ẩn phiếu bản sao TTTU / PCTU.
+      expect(listWhere.AND).toContainEqual({
+        code: { not: { startsWith: 'TTTU' } },
+      });
+
+      // Khách xét trường theo loại (1 = tổ chức), bỏ trường chỉ có khoảng trắng;
+      // không giới hạn số id để lọc luôn đủ.
+      const customerSql = invoiceInfoQueries[0];
+      expect(customerSql.text).toContain('CASE WHEN type = 1 THEN');
+      expect(customerSql.text).toContain(`btrim("organization") <> ''`);
+      expect(customerSql.text).toContain(`btrim("invoiceCccdCmnd") <> ''`);
+      expect(customerSql.text).not.toContain('LIMIT');
+    });
+
+    it('"Không có thông tin": gồm cả phiếu không gắn khách / NCC', async () => {
+      await service.findAll({
+        hasInvoiceInfo: false,
+        pageSize: 15,
+        currentItem: 0,
+      });
+
+      const listWhere = prisma.cashFlow.findMany.mock.calls[0][0].where;
+      expect(listWhere.AND).toContainEqual({
+        OR: [
+          { partnerType: null },
+          { partnerType: { notIn: ['C', 'S'] } },
+          { partnerId: null },
+          { partnerType: 'C', partnerId: { notIn: [5, 6] } },
+          { partnerType: 'S', partnerId: { notIn: [8] } },
+        ],
+      });
+    });
+
+    it('không chọn bộ lọc thì không truy vấn thông tin xuất hóa đơn', async () => {
+      await service.findAll({ pageSize: 15, currentItem: 0 });
+
+      expect(invoiceInfoQueries).toHaveLength(0);
+    });
+
+    it('ô tìm khớp cả thông tin xuất hóa đơn (tên công ty, MST…)', async () => {
+      await service.findAll({
+        search: ' Công ty 50%_ ',
+        pageSize: 15,
+        currentItem: 0,
+      });
+
+      const searchOr =
+        prisma.cashFlow.findMany.mock.calls[0][0].where.AND[2].OR;
+      expect(searchOr).toEqual(
+        expect.arrayContaining([
+          { partnerType: 'C', partnerId: { in: [5, 6] } },
+          { partnerType: 'S', partnerId: { in: [8] } },
+        ]),
+      );
+
+      const [customerSql, supplierSql] = invoiceInfoQueries;
+      expect(customerSql.text).toContain(`"taxCode" ILIKE $`);
+      expect(supplierSql.text).toContain(`"organization" ILIKE $`);
+      // Bỏ khoảng trắng 2 đầu, thoát ký tự đại diện của LIKE, giới hạn số id.
+      expect(customerSql.values).toContain('%Công ty 50\\%\\_%');
+      expect(customerSql.text).toContain('LIMIT');
+    });
   });
 
   it('kèm thông tin xuất hóa đơn của khách / NCC là người nộp nhận', async () => {
@@ -592,6 +729,39 @@ describe('CashFlowsService.exportOverview → cột Thông tin xuất hóa đơn
     const codeCol = headers.indexOf('Mã KH/NCC') + 1;
     expect(sheet.getRow(2).getCell(codeCol).value).toBe('KH5');
     expect(sheet.getRow(3).getCell(codeCol).value).toBe('NCC8');
+  });
+
+  it('theo bộ lọc thông tin xuất hóa đơn, thứ tự cố định giữa các lô', async () => {
+    prisma.cashFlow.findMany.mockClear();
+    prisma.cashFlow.findMany.mockResolvedValue([]);
+    prisma.$queryRaw.mockImplementation((strings: readonly string[]) => {
+      const sql = strings.join('?');
+      if (sql.includes('SELECT id FROM customers')) {
+        return Promise.resolve([{ id: 5 }]);
+      }
+      if (sql.includes('SELECT id FROM suppliers')) {
+        return Promise.resolve([{ id: 8 }]);
+      }
+      return Promise.resolve([]);
+    });
+
+    const res = new PassThrough();
+    res.resume();
+    const done = new Promise((resolve) => res.on('end', resolve));
+    await service.exportOverview({ hasInvoiceInfo: true }, res as any, {
+      canViewOtherStaffData: true,
+    });
+    await done;
+
+    const { where, orderBy } = prisma.cashFlow.findMany.mock.calls[0][0];
+    expect(where.AND).toContainEqual({
+      OR: [
+        { partnerType: 'C', partnerId: { in: [5] } },
+        { partnerType: 'S', partnerId: { in: [8] } },
+      ],
+    });
+    // Nhiều phiếu trùng transDate: thiếu id thì skip/take lặp hoặc sót phiếu.
+    expect(orderBy).toEqual([{ transDate: 'desc' }, { id: 'desc' }]);
   });
 });
 

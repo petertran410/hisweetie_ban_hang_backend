@@ -1583,6 +1583,8 @@ export class AnalyticsQuanTriService {
     const nmP = this.netMargin(p);
     return {
       revenue: this.card(c.amount, p.amount),
+      /** Doanh thu thuần = doanh số − giảm giá hoá đơn − hàng trả. */
+      netRevenue: this.card(this.netRevenue(c), this.netRevenue(p)),
       quantity: this.card(c.quantity, p.quantity),
       aov: this.card(
         this.div(c.revenue, c.inv_orders),

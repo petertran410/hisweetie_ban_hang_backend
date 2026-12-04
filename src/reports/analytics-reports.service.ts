@@ -73,6 +73,41 @@ export const OTHER_TEAM_NAME = '6.Khác';
 export const RETURN_COUNTED_STATUS = [2, 4];
 /** Giá vốn hàng trả: bỏ tồn kho chi nhánh có mã KiotViet 631163 (Văn phòng Hà Nội). */
 const RETURN_COST_EXCLUDED_BRANCH_KIOT_ID = '631163';
+
+/**
+ * Giá vốn lúc bán theo (hoá đơn, sản phẩm) từ thẻ kho: bình quân giá vốn các dòng xuất kho
+ * của hoá đơn, theo số lượng. invoiceIds: câu SELECT id hoá đơn POS cần lấy.
+ * Dùng chung cho sổ bán hàng (Phân tích) và trang Tổng quan.
+ */
+export const saleUnitCostCte = (
+  name: string,
+  invoiceIds: Prisma.Sql,
+): Prisma.Sql => Prisma.sql`
+      ${Prisma.raw(name)} AS (
+        SELECT g."refId" AS invoice_id, g."productId" AS product_id,
+               SUM(-g.quantity * g."costPrice") / NULLIF(SUM(-g.quantity), 0) AS unit_cost
+        FROM inventory_logs g
+        WHERE g."refType" = 'invoice' AND g."costPrice" > 0 AND g.quantity < 0
+          AND g."refId" IN (${invoiceIds})
+        GROUP BY g."refId", g."productId"
+      )`;
+
+/**
+ * Giá vốn hiện tại theo mã hàng: cost_price = MAX giá vốn tồn kho các chi nhánh;
+ * return_cost_price = như trên nhưng bỏ chi nhánh RETURN_COST_EXCLUDED_BRANCH_KIOT_ID.
+ * Dùng chung cho sổ bán hàng (Phân tích) và trang Tổng quan.
+ */
+export const productCostSql = (name: string): Prisma.Sql => Prisma.sql`
+      ${Prisma.raw(name)} AS (
+        SELECT p.code, MAX(iv.cost)::float8 AS cost_price,
+               MAX(iv.cost) FILTER (
+                 WHERE COALESCE(b.kiot_viet_id::text, '') <> ${RETURN_COST_EXCLUDED_BRANCH_KIOT_ID}
+               )::float8 AS return_cost_price
+        FROM inventories iv
+        JOIN products p ON p.id = iv."productId"
+        LEFT JOIN branches b ON b.id = iv."branchId"
+        GROUP BY p.code
+      )`;
 /**
  * Đánh dấu trong SQL: câu có dấu này chạy với enable_nestloop = off (chỉ trong
  * transaction của câu đó). baseCtes luôn gắn dấu này.
@@ -140,9 +175,18 @@ export function analyticsSettings(sql: Prisma.Sql): Prisma.Sql {
  */
 export const ACTIVE_CUSTOMER = Prisma.sql`(c.id IS NULL OR c."isActive")`;
 export const ACTIVE_PRODUCT = Prisma.sql`(p.id IS NULL OR p."isActive")`;
-/** Cột gom theo hoá đơn: tiền + số dòng của sản phẩm ngừng hoạt động, tổng số dòng (alias dòng = t, sản phẩm = p). */
-const INACT_COLS = (t: Prisma.Sql) => Prisma.sql`
-  COALESCE(SUM(ROUND(COALESCE(${t}.quantity, 0) * COALESCE(${t}.price, 0) - COALESCE(${t}.quantity, 0) * COALESCE(${t}.discount, 0)))
+/**
+ * Doanh số 1 dòng hàng = THÀNH TIỀN đã lưu trên hoá đơn (không tự tính lại từ đơn giá / giảm giá,
+ * vì có hoá đơn lưu "giảm giá" cho cả dòng thay vì từng đơn vị).
+ * posLineTotal: invoice_details."totalPrice" (alias t); lakeLineTotal: data_lake.invoice_detail."subTotal".
+ */
+export const posLineTotal = (t: Prisma.Sql): Prisma.Sql =>
+  Prisma.sql`COALESCE(${t}."totalPrice", 0)::float8`;
+export const lakeLineTotal = (t: Prisma.Sql): Prisma.Sql =>
+  Prisma.sql`COALESCE(${t}."subTotal", COALESCE(${t}.quantity, 0) * (COALESCE(${t}.price, 0) - COALESCE(${t}.discount, 0)))::float8`;
+/** Cột gom theo hoá đơn: tiền + số dòng của sản phẩm ngừng hoạt động, tổng số dòng (amount = thành tiền dòng, sản phẩm = p). */
+const INACT_COLS = (amount: Prisma.Sql) => Prisma.sql`
+  COALESCE(SUM(ROUND((${amount})::numeric))
     FILTER (WHERE p."isActive" IS FALSE), 0)::float8 AS off_amount,
   COUNT(*)::int AS n_all,
   COUNT(*) FILTER (WHERE p."isActive" IS FALSE)::int AS n_off`;
@@ -246,7 +290,7 @@ export class AnalyticsReportsService implements OnApplicationBootstrap {
     const sameYear = this.sameYearRanges(period, q.year, axis);
 
     const axisExpr = this.axisExpr(axis);
-    const { invCur, lineCur, invCmp, lineCmp, invSy, lineSy } =
+    const { invCur, lineCur, invCmp, lineCmp, invSy, lineSy, deduct } =
       await this.overviewAggregates(q, curDate, cmpDate, sameYear, axisExpr);
 
     // Ghép số cấp hoá đơn + cấp dòng cho từng biểu đồ.
@@ -276,8 +320,14 @@ export class AnalyticsReportsService implements OnApplicationBootstrap {
       ? (lineTotalCur?.amount ?? 0)
       : (invTotalCur?.amount ?? 0);
     const revCmp = productFilter ? lineCmp.amount : invCmp.amount;
+    // Doanh thu thuần = doanh số − giảm giá trên hoá đơn (chia về dòng) − hàng trả (theo ngày nhận
+    // hàng trả) — cùng công thức thẻ Lợi nhuận / bảng kết quả kinh doanh.
     const cards = {
       revenue: this.card(revCur, revCmp),
+      netRevenue: this.card(
+        revCur - deduct.discCur - deduct.retCur,
+        revCmp - deduct.discCmp - deduct.retCmp,
+      ),
       quantity: this.card(lineTotalCur?.quantity ?? 0, lineCmp.quantity),
       aov: this.card(
         this.div(invTotalCur?.amount ?? 0, invTotalCur?.orders ?? 0),
@@ -772,7 +822,7 @@ export class AnalyticsReportsService implements OnApplicationBootstrap {
         UNION ALL
         SELECT ${lineCols}, od."productCode" AS product_code,
                COALESCE(od.quantity, 0)::float8 AS quantity,
-               (COALESCE(od.quantity, 0) * COALESCE(od.price, 0) - COALESCE(od.quantity, 0) * COALESCE(od.discount, 0))::float8 AS sub_total
+               ${lakeLineTotal(Prisma.sql`od`)} AS sub_total
         FROM data_lake.invoice_detail od
         JOIN invx x ON NOT x.is_new AND x.code = od."invoiceCode"
         LEFT JOIN products p ON p.code = od."productCode"
@@ -825,7 +875,7 @@ export class AnalyticsReportsService implements OnApplicationBootstrap {
       line_raw AS (
         SELECT ${lineCols}, p.code AS product_code,
                COALESCE(d.quantity, 0)::float8 AS quantity,
-               (COALESCE(d.quantity, 0) * COALESCE(d.price, 0) - COALESCE(d.quantity, 0) * COALESCE(d.discount, 0))::float8 AS sub_total
+               ${posLineTotal(Prisma.sql`d`)} AS sub_total
         FROM invoice_details d
         JOIN invx x ON x.is_new AND x.id = d."invoiceId"
         LEFT JOIN products p ON p.id = d."productId"
@@ -852,9 +902,10 @@ export class AnalyticsReportsService implements OnApplicationBootstrap {
    *    của nhân viên gắn dòng); không khớp → người bán + team của họ. Giữ hoá đơn không có khách.
    *  • Phạm vi là bộ lọc: q.productTypes (loại hàng), q.excludeInternal (mặc định bật: bỏ
    *    khách / nhân viên trong analytics_management_exclusions), q.channel, q.saleTeamId (0 = Khác).
-   *  • Tiền hoá đơn (invx.total) = tổng tiền các dòng hàng còn hoạt động thuộc phạm vi loại hàng
-   *    (ROUND từng dòng, trước giảm giá hoá đơn); hoá đơn không còn dòng nào trong phạm vi bị bỏ.
-   *  • Dòng hàng có thêm: gross (sl × giá), line_disc (giảm giá dòng), disc_alloc (giảm giá hoá
+   *  • Tiền dòng (sub_total) = THÀNH TIỀN đã lưu (posLineTotal / lakeLineTotal), ROUND từng dòng.
+   *    Tiền hoá đơn (invx.total) = tổng thành tiền các dòng còn hoạt động thuộc phạm vi loại hàng
+   *    (trước giảm giá hoá đơn); hoá đơn không còn dòng nào trong phạm vi bị bỏ.
+   *  • Dòng hàng có thêm: gross (sl × đơn giá), line_disc (= gross − thành tiền), disc_alloc (giảm giá hoá
    *    đơn chia theo tiền dòng), cost (giá vốn lúc bán từ thẻ kho; thiếu thì giá vốn hiện tại =
    *    MAX tồn kho các chi nhánh), team / người bán / kênh.
    *  • returns: ret_raw / ret_line = dòng phiếu trả đã nhận hàng (RETURN_COUNTED_STATUS), ngày =
@@ -952,7 +1003,8 @@ export class AnalyticsReportsService implements OnApplicationBootstrap {
       ? Prisma.sql`
         UNION ALL
         SELECT false, NULL::int, x.code, p.id, od."productCode",
-               COALESCE(od.quantity, 0)::float8, COALESCE(od.price, 0)::float8, COALESCE(od.discount, 0)::float8
+               COALESCE(od.quantity, 0)::float8, COALESCE(od.price, 0)::float8, COALESCE(od.discount, 0)::float8,
+               ${lakeLineTotal(Prisma.sql`od`)}
         FROM data_lake.invoice_detail od
         JOIN inv_rng x ON NOT x.is_new AND x.code = od."invoiceCode"
         LEFT JOIN products p ON p.code = od."productCode"
@@ -1005,7 +1057,7 @@ export class AnalyticsReportsService implements OnApplicationBootstrap {
         SELECT x.return_id, x.return_code, x.d, x.customer_code, x.product_code, x.invoice_id,
                x.team_id, x.team_name, x.owner_name, x.channel,
                ROUND(x.quantity)::float8 AS quantity, ROUND(x.price)::float8 AS price,
-               ROUND(x.quantity * x.price)::float8 AS amount,
+               ROUND((x.quantity * x.price)::numeric)::float8 AS amount,
                ROUND(x.quantity) * COALESCE(pc.return_cost_price, 0) AS cost,
                cu.parent_name, cu.customer_type, cu.is_vip, cu.region,
                pr.product_type, pr.brand, pr.category, pr.group2026, pr.visual_group
@@ -1068,7 +1120,8 @@ export class AnalyticsReportsService implements OnApplicationBootstrap {
         SELECT true AS is_new, x.id AS invoice_id, x.code, d."productId" AS product_id,
                p.code AS product_code,
                COALESCE(d.quantity, 0)::float8 AS quantity, COALESCE(d.price, 0)::float8 AS price,
-               COALESCE(d.discount, 0)::float8 AS discount
+               COALESCE(d.discount, 0)::float8 AS discount,
+               ${posLineTotal(Prisma.sql`d`)} AS line_total
         FROM invoice_details d
         JOIN inv_rng x ON x.is_new AND x.id = d."invoiceId"
         LEFT JOIN products p ON p.id = d."productId"
@@ -1076,7 +1129,8 @@ export class AnalyticsReportsService implements OnApplicationBootstrap {
         ${oldLines}
       ),
       lg_line1 AS MATERIALIZED (
-        SELECT l.*, ROUND(l.quantity * l.price - l.quantity * l.discount)::float8 AS sub_total,
+        -- Làm tròn trên numeric (0.5 → lên); ROUND(float8) của Postgres làm tròn 0.5 về số chẵn.
+        SELECT l.*, ROUND(l.line_total::numeric)::float8 AS sub_total,
                ${scope} AS in_scope
         FROM lg_line0 l
         LEFT JOIN prod pr ON pr.code = l.product_code
@@ -1103,20 +1157,14 @@ export class AnalyticsReportsService implements OnApplicationBootstrap {
         LEFT JOIN cust cu ON cu.code = x.customer_code
         WHERE true ${custAnd}
       ),
-      lg_cost AS (
-        SELECT g."refId" AS invoice_id, g."productId" AS product_id,
-               SUM(-g.quantity * g."costPrice") / NULLIF(SUM(-g.quantity), 0) AS unit_cost
-        FROM inventory_logs g
-        WHERE g."refType" = 'invoice' AND g."costPrice" > 0 AND g.quantity < 0
-          AND g."refId" IN (SELECT id FROM invx WHERE is_new)
-        GROUP BY g."refId", g."productId"
-      ),
+      ${saleUnitCostCte('lg_cost', Prisma.sql`SELECT id FROM invx WHERE is_new`)},
       ${this.productCostCte('lg_pcost')},
       line_raw AS (
         SELECT x.code, x.d, x.ok, x.customer_code, x.parent_name, x.customer_type, x.is_vip,
                l.product_code, l.quantity, l.sub_total,
-               ROUND(l.quantity * l.price)::float8 AS gross,
-               ROUND(l.quantity * l.discount)::float8 AS line_disc,
+               ROUND((l.quantity * l.price)::numeric)::float8 AS gross,
+               -- Giảm giá dòng = tiền trước giảm − thành tiền (đúng cả khi giảm giá lưu cho cả dòng).
+               (ROUND((l.quantity * l.price)::numeric) - l.sub_total)::float8 AS line_disc,
                (CASE WHEN x.lines_total > 0 THEN x.discount * l.sub_total / x.lines_total ELSE 0 END)::float8 AS disc_alloc,
                (ROUND(l.quantity) * COALESCE(lc.unit_cost, pc.cost_price, 0))::float8 AS cost,
                x.id AS invoice_id, x.is_new, x.team_id, x.team_name, x.owner_name, x.channel, x.region
@@ -1152,22 +1200,9 @@ export class AnalyticsReportsService implements OnApplicationBootstrap {
       )`;
   }
 
-  /**
-   * Giá vốn hiện tại theo mã hàng: cost_price = MAX giá vốn tồn kho các chi nhánh;
-   * return_cost_price = như trên nhưng bỏ chi nhánh RETURN_COST_EXCLUDED_BRANCH_KIOT_ID.
-   */
+  /** Giá vốn hiện tại theo mã hàng (xem productCostSql). */
   productCostCte(name: string): Prisma.Sql {
-    return Prisma.sql`
-      ${Prisma.raw(name)} AS (
-        SELECT p.code, MAX(iv.cost)::float8 AS cost_price,
-               MAX(iv.cost) FILTER (
-                 WHERE COALESCE(b.kiot_viet_id::text, '') <> ${RETURN_COST_EXCLUDED_BRANCH_KIOT_ID}
-               )::float8 AS return_cost_price
-        FROM inventories iv
-        JOIN products p ON p.id = iv."productId"
-        LEFT JOIN branches b ON b.id = iv."branchId"
-        GROUP BY p.code
-      )`;
+    return productCostSql(name);
   }
 
   /**
@@ -1179,7 +1214,7 @@ export class AnalyticsReportsService implements OnApplicationBootstrap {
     const old = lake
       ? Prisma.sql`,
       inact_old AS (
-        SELECT od."invoiceCode" AS code, ${INACT_COLS(Prisma.sql`od`)}
+        SELECT od."invoiceCode" AS code, ${INACT_COLS(lakeLineTotal(Prisma.sql`od`))}
         FROM data_lake.invoice_detail od
         JOIN ${r} x ON NOT x.is_new AND x.code = od."invoiceCode"
         LEFT JOIN products p ON p.code = od."productCode"
@@ -1188,7 +1223,7 @@ export class AnalyticsReportsService implements OnApplicationBootstrap {
       : Prisma.empty;
     return Prisma.sql`
       inact_new AS (
-        SELECT d."invoiceId" AS id, ${INACT_COLS(Prisma.sql`d`)}
+        SELECT d."invoiceId" AS id, ${INACT_COLS(posLineTotal(Prisma.sql`d`))}
         FROM invoice_details d
         JOIN ${r} x ON x.is_new AND x.id = d."invoiceId"
         LEFT JOIN products p ON p.id = d."productId"
@@ -1268,6 +1303,29 @@ export class AnalyticsReportsService implements OnApplicationBootstrap {
         FROM ${src} x WHERE ${curDate}
       ) x`;
     const noQty = Prisma.sql`NULL::float8 AS quantity`;
+    // Phần trừ ra để có doanh thu thuần (để ở cột amount): giảm giá hoá đơn chia về dòng, hàng trả.
+    const retProd: Prisma.Sql[] = [];
+    if (q.productGroup)
+      retProd.push(Prisma.sql`AND x.group2026 = ${q.productGroup}`);
+    if (q.visualProductGroup)
+      retProd.push(Prisma.sql`AND x.visual_group = ${q.visualProductGroup}`);
+    const retAnd = retProd.length ? Prisma.join(retProd, ' ') : Prisma.empty;
+    const deductPart = (
+      src: 'disc' | 'ret',
+      win: 'cur' | 'cmp',
+      date: Prisma.Sql,
+    ) => {
+      const tag = Prisma.raw(`'${src}', '${win}'`);
+      return src === 'disc'
+        ? Prisma.sql`
+      SELECT ${tag}, 'total', NULL,
+        COALESCE(SUM(x.disc_alloc) FILTER (WHERE x.ok), 0)::float8, 0::int, 0::int, ${noQty}
+      FROM line x WHERE ${date}`
+        : Prisma.sql`
+      SELECT ${tag}, 'total', NULL,
+        COALESCE(SUM(x.amount), 0)::float8, 0::int, 0::int, ${noQty}
+      FROM ret_line x WHERE ${date} ${retAnd}`;
+    };
     const parts: Prisma.Sql[] = [
       Prisma.sql`
       SELECT 'inv' AS src, 'cur' AS win, ${invDims} AS dim,
@@ -1288,6 +1346,10 @@ export class AnalyticsReportsService implements OnApplicationBootstrap {
       Prisma.sql`
       SELECT 'line', 'cmp', 'total', NULL, ${this.lineMetrics()}
       FROM line x WHERE ${cmpDate}`,
+      deductPart('disc', 'cur', curDate),
+      deductPart('disc', 'cmp', cmpDate),
+      deductPart('ret', 'cur', curDate),
+      deductPart('ret', 'cmp', cmpDate),
     ];
     if (rs) {
       parts.push(
@@ -1303,7 +1365,7 @@ export class AnalyticsReportsService implements OnApplicationBootstrap {
     }
     const rows = await this.q<(AggRow & { src: string; win: string })[]>(
       Prisma.sql`
-      WITH ${await this.baseCtes(q, anyDate, { ledger: true })}
+      WITH ${await this.baseCtes(q, anyDate, { ledger: true, returns: true })}
       ${Prisma.join(parts, ' UNION ALL ')}`,
     );
     const pickRows = (src: string, win: string) =>
@@ -1319,6 +1381,12 @@ export class AnalyticsReportsService implements OnApplicationBootstrap {
       lineCmp: this.num(pickRows('line', 'cmp')[0]) as LineAgg,
       invSy: byKey('inv') as Map<string, InvAgg>,
       lineSy: byKey('line') as Map<string, LineAgg>,
+      deduct: {
+        discCur: this.num(pickRows('disc', 'cur')[0]).amount,
+        discCmp: this.num(pickRows('disc', 'cmp')[0]).amount,
+        retCur: this.num(pickRows('ret', 'cur')[0]).amount,
+        retCmp: this.num(pickRows('ret', 'cmp')[0]).amount,
+      },
     };
   }
 

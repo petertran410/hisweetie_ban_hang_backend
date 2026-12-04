@@ -7,6 +7,8 @@ import { Prisma } from '@prisma/client';
 import { AnalyticsPrismaService } from './analytics-prisma.service';
 import {
   AnalyticsReportsService,
+  lakeLineTotal,
+  posLineTotal,
   rangeDaysJoin,
   ACTIVE_CUSTOMER,
   ACTIVE_PRODUCT,
@@ -1118,7 +1120,7 @@ export class AnalyticsKhachHangDlclService {
                x.discount, x.lines_total,
                od."productCode" AS product_code,
                COALESCE(od.quantity, 0)::float8, COALESCE(od.price, 0)::float8, COALESCE(od.discount, 0)::float8,
-               (COALESCE(od.quantity, 0) * COALESCE(od.price, 0) - COALESCE(od.quantity, 0) * COALESCE(od.discount, 0))::float8
+               ${lakeLineTotal(Prisma.sql`od`)}
         FROM data_lake.invoice_detail od
         JOIN inv x ON NOT x.is_new AND x.code = od."invoiceCode"
         LEFT JOIN products p ON p.code = od."productCode"
@@ -1149,7 +1151,7 @@ export class AnalyticsKhachHangDlclService {
                p.code AS product_code,
                COALESCE(d.quantity, 0)::float8 AS quantity, COALESCE(d.price, 0)::float8 AS price,
                COALESCE(d.discount, 0)::float8 AS discount,
-               (COALESCE(d.quantity, 0) * COALESCE(d.price, 0) - COALESCE(d.quantity, 0) * COALESCE(d.discount, 0))::float8 AS sub_total
+               ${posLineTotal(Prisma.sql`d`)} AS sub_total
         FROM invoice_details d
         JOIN inv x ON x.is_new AND x.id = d."invoiceId"
         LEFT JOIN products p ON p.id = d."productId"
@@ -1161,10 +1163,10 @@ export class AnalyticsKhachHangDlclService {
                l.customer_type, l.is_vip, l.rep, l.product_code, pn.name AS product_name,
                pr.product_type, pr.brand, pr.category,
                ROUND(l.quantity)::float8 AS quantity, ROUND(l.price)::float8 AS price,
-               ROUND(l.discount)::float8 AS discount, ROUND(l.sub_total)::float8 AS sub_total,
+               ROUND(l.discount)::float8 AS discount, ROUND(l.sub_total::numeric)::float8 AS sub_total,
                (ROUND(l.quantity) * COALESCE(pn.base_price, 0))::float8 AS general_amount,
                -- Giảm giá hóa đơn chia theo tiền hàng (lines_total = mọi dòng của hóa đơn, như sổ bán hàng).
-               (CASE WHEN l.lines_total > 0 THEN l.inv_discount * ROUND(l.sub_total) / l.lines_total ELSE 0 END)::float8 AS disc_alloc
+               (CASE WHEN l.lines_total > 0 THEN l.inv_discount * ROUND(l.sub_total::numeric) / l.lines_total ELSE 0 END)::float8 AS disc_alloc
         FROM dl_raw l
         LEFT JOIN prod pr ON pr.code = l.product_code
         LEFT JOIN dl_pname pn ON pn.code = l.product_code
