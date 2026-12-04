@@ -5,6 +5,9 @@ import { utcTs } from '../common/sql-time';
 import {
   EXCLUDED_SELLER_IDS,
   RETURN_COUNTED_STATUS,
+  costAsOf,
+  firstCostCte,
+  logStartCte,
   productCostSql,
   saleUnitCostCte,
 } from '../reports/analytics-reports.service';
@@ -223,16 +226,16 @@ export class DashboardService {
   }
 
   /**
-   * Lọc chi nhánh cho số liệu doanh thu / lợi nhuận / số hóa đơn của trang Tổng quan:
-   * chọn 1 chi nhánh → chi nhánh đó; "Tất cả chi nhánh" → mọi chi nhánh đang hoạt động.
+   * Lọc chi nhánh cho số liệu doanh thu / lợi nhuận / số hóa đơn / sản lượng của trang Tổng quan:
+   * chọn 1 chi nhánh → chi nhánh đó; "Tất cả chi nhánh" → MỌI chi nhánh, kể cả đã ngừng hoạt động
+   * (doanh thu đã phát sinh giữ nguyên, khớp Phân tích › Kinh Doanh). Ô chọn chi nhánh vẫn chỉ hiện
+   * chi nhánh đang hoạt động.
    */
   private branchSql(
     branchId?: number,
     col: Prisma.Sql = Prisma.raw('i."branchId"'),
   ): Prisma.Sql {
-    return branchId
-      ? Prisma.sql`AND ${col} = ${branchId}`
-      : Prisma.sql`AND ${col} IN (SELECT id FROM branches WHERE "isActive" = true)`;
+    return branchId ? Prisma.sql`AND ${col} = ${branchId}` : Prisma.empty;
   }
 
   private pct(curr: number, prev: number): number {
@@ -244,17 +247,17 @@ export class DashboardService {
    * "Doanh thu thuần" trang Tổng quan — cùng công thức thẻ Doanh thu thuần của Phân tích › Kinh Doanh:
    *   Thành tiền dòng hàng − giảm giá trên hóa đơn (chia về dòng theo Thành tiền) − hàng trả.
    * • Hóa đơn: bỏ Đã hủy, người bán bị loại (EXCLUDED_SELLER_IDS), khách / nhân viên trong
-   *   Cấu hình › Loại trừ nội bộ, khách ngừng hoạt động; chỉ dòng sản phẩm còn hoạt động;
-   *   không gồm phí giao hàng.
+   *   Cấu hình › Loại trừ nội bộ; tính cả khách / sản phẩm đã ngừng hoạt động; không gồm phí giao hàng.
    * • Hàng trả: phiếu đã nhận hàng (RETURN_COUNTED_STATUS), theo ngày nhận hàng trả (thiếu thì ngày
    *   tạo phiếu), chi nhánh của phiếu; phiếu gắn hóa đơn chỉ tính khi hóa đơn đó được tính doanh thu;
    *   nội bộ xét theo hóa đơn gốc (không gắn hóa đơn → người tạo phiếu) + khách của phiếu.
-   * • Giá vốn (như Lợi nhuận gộp của Phân tích): số lượng (làm tròn) × giá vốn lúc bán từ thẻ kho,
-   *   thiếu thì giá vốn hiện tại (MAX tồn kho các chi nhánh); hàng trả trừ lại theo giá vốn trả.
+   * • Giá vốn (như Lợi nhuận gộp của Phân tích): số lượng (làm tròn) × giá vốn lúc bán từ thẻ kho, thiếu
+   *   thì bậc 1 → 2 → 3 (costAsOf / firstCostCte / giá vốn hiện tại); hàng trả theo giá vốn lúc bán của
+   *   dòng gốc (không gắn hoá đơn: bậc 1 theo ngày nhận trả → 2 → giá vốn trả hiện tại).
    * • Chi nhánh: branchSql (1 chi nhánh → chi nhánh đó; "Tất cả" → chi nhánh đang hoạt động).
    * CTE ds_mv: mỗi dòng bán (+) / dòng trả (−): t, branch_id, customer_id, seller_id, channel_id,
    * product_id, invoice_id
-   * (dòng trả = NULL), qty, net (doanh thu thuần), cost. Mọi khối cộng từ ds_mv nên cộng theo
+   * (dòng trả = NULL), qty (số lượng thuần: dòng có tiền − trả lại), net (doanh thu thuần), cost. Mọi khối cộng từ ds_mv nên cộng theo
    * chiều nào cũng ra đúng thẻ Doanh thu thuần / Lợi nhuận.
    */
   private netSalesCtes(lo: Date, hi: Date, branchId?: number): Prisma.Sql {
@@ -274,7 +277,6 @@ export class DashboardService {
           AND i."purchaseDate" <= ${utcTs(hi)}
           AND i.status <> 2
           AND lower(COALESCE(i."statusValue", '')) <> lower('Đã hủy')
-          AND (c.id IS NULL OR c."isActive")
           AND (i."soldById" IS NULL OR i."soldById" NOT IN (${sellers}))
           AND NOT EXISTS (SELECT 1 FROM ds_excl e WHERE e.kind = 'seller' AND e.code = i."soldById"::text)
           AND NOT EXISTS (SELECT 1 FROM ds_excl e WHERE e.kind = 'customer' AND e.code = c.code)
@@ -287,8 +289,6 @@ export class DashboardService {
                ROUND(COALESCE(d."totalPrice", 0))::float8 AS amount
         FROM invoice_details d
         JOIN ds_inv x ON x.id = d."invoiceId"
-        LEFT JOIN products p ON p.id = d."productId"
-        WHERE p.id IS NULL OR p."isActive"
       ),
       ds_ret AS (
         SELECT ${retAt} AS t, ro."branchId" AS branch_id,
@@ -296,22 +296,19 @@ export class DashboardService {
                (CASE WHEN li.id IS NOT NULL THEN li."soldById" ELSE ro."createdBy" END) AS seller_id,
                li."saleChannelId" AS channel_id,
                rd."productId" AS product_id,
+               li.id AS invoice_id, li."purchaseDate" AS inv_t, li."branchId" AS inv_branch_id,
                COALESCE(rd."confirmedQuantity", 0)::float8 AS qty,
                ROUND(COALESCE(rd."confirmedQuantity", 0) * COALESCE(rd."returnPrice", 0))::float8 AS amount
         FROM return_orders ro
         JOIN return_order_details rd ON rd."returnOrderId" = ro.id
         LEFT JOIN customers c ON c.id = ro."customerId"
-        LEFT JOIN products p ON p.id = rd."productId"
         LEFT JOIN invoices li ON li.id = COALESCE(rd."invoiceId", ro."invoiceId")
         LEFT JOIN customers lc ON lc.id = li."customerId"
         WHERE ro.status IN (${Prisma.join(RETURN_COUNTED_STATUS)})
           AND ${retAt} >= ${utcTs(lo)}
           AND ${retAt} <= ${utcTs(hi)}
-          AND (c.id IS NULL OR c."isActive")
-          AND (p.id IS NULL OR p."isActive")
           AND (COALESCE(rd."invoiceId", ro."invoiceId") IS NULL OR (
             li.id IS NOT NULL AND li.status <> 2
-            AND (lc.id IS NULL OR lc."isActive")
             AND (li."soldById" IS NULL OR li."soldById" NOT IN (${sellers}))))
           AND NOT EXISTS (
             SELECT 1 FROM ds_excl e WHERE e.kind = 'seller'
@@ -323,24 +320,41 @@ export class DashboardService {
       ),
       ${saleUnitCostCte('ds_cost', Prisma.sql`SELECT id FROM ds_inv`)},
       ${productCostSql('ds_pcost')},
+      ${firstCostCte('ds_first')},
+      ${logStartCte('ds_start')},
+      ${saleUnitCostCte('ds_rcost', Prisma.sql`SELECT invoice_id FROM ds_ret WHERE invoice_id IS NOT NULL`)},
       ds_mv AS (
         SELECT l.t, l.branch_id, l.customer_id, l.seller_id, l.channel_id, l.product_id,
-               l.invoice_id, l.qty,
+               l.invoice_id,
+               -- Số lượng thuần (như Sản lượng của Phân tích): chỉ dòng có tiền, làm tròn từng dòng.
+               (CASE WHEN l.amount <> 0 THEN ROUND(l.qty) ELSE 0 END)::float8 AS qty,
                (l.amount - CASE WHEN SUM(l.amount) OVER (PARTITION BY l.invoice_id) > 0
                                 THEN l.discount * l.amount / SUM(l.amount) OVER (PARTITION BY l.invoice_id)
                                 ELSE 0 END)::float8 AS net,
-               (ROUND(l.qty) * COALESCE(lc.unit_cost, pc.cost_price, 0))::float8 AS cost
+               (ROUND(l.qty) * COALESCE(
+                 lc.unit_cost,
+                 ${costAsOf('ds_start', Prisma.raw('l.product_id'), Prisma.raw('l.branch_id'), Prisma.raw('l.t'))},
+                 df.cost, pc.cost_price, 0))::float8 AS cost
         FROM ds_line l
         LEFT JOIN products p ON p.id = l.product_id
         LEFT JOIN ds_cost lc ON lc.invoice_id = l.invoice_id AND lc.product_id = l.product_id
         LEFT JOIN ds_pcost pc ON pc.code = p.code
+        LEFT JOIN ds_first df ON df.product_id = l.product_id
         UNION ALL
         SELECT r.t, r.branch_id, r.customer_id, r.seller_id, r.channel_id, r.product_id,
-               NULL::int, -r.qty, -r.amount,
-               (-ROUND(r.qty) * COALESCE(pc.return_cost_price, 0))::float8
+               NULL::int, (CASE WHEN r.amount <> 0 THEN -ROUND(r.qty) ELSE 0 END)::float8,
+               -r.amount,
+               (-ROUND(r.qty) * COALESCE(
+                 rc.unit_cost,
+                 CASE WHEN r.invoice_id IS NOT NULL
+                   THEN ${costAsOf('ds_start', Prisma.raw('r.product_id'), Prisma.raw('r.inv_branch_id'), Prisma.raw('r.inv_t'))}
+                   ELSE ${costAsOf('ds_start', Prisma.raw('r.product_id'), Prisma.raw('r.branch_id'), Prisma.raw('r.t'))} END,
+                 df.cost, pc.return_cost_price, 0))::float8
         FROM ds_ret r
         LEFT JOIN products p ON p.id = r.product_id
         LEFT JOIN ds_pcost pc ON pc.code = p.code
+        LEFT JOIN ds_rcost rc ON rc.invoice_id = r.invoice_id AND rc.product_id = r.product_id
+        LEFT JOIN ds_first df ON df.product_id = r.product_id
       )`;
   }
 
@@ -903,7 +917,8 @@ export class DashboardService {
   // ──────────────────────── Branch comparison ────────────────────────
 
   /**
-   * So sánh các chi nhánh đang hoạt động theo trục thời gian (stacked bar).
+   * So sánh các chi nhánh theo trục thời gian (stacked bar); chi nhánh đã ngừng chỉ hiện khi có số
+   * trong kỳ (nhãn "(ngừng hoạt động)").
    * Trả { labels, branches: [{ id, name, data[] }] }.
    */
   async getBranchComparison(
@@ -936,13 +951,13 @@ export class DashboardService {
       WITH ${this.netSalesCtes(w.start, w.end)}
       SELECT
         m.branch_id AS "branchId",
-        b.name AS "branchName",
+        -- Chi nhánh đã ngừng chỉ hiện khi có số trong kỳ → cộng các chi nhánh = thẻ (Tất cả chi nhánh).
+        CASE WHEN b."isActive" THEN b.name ELSE b.name || ' (ngừng hoạt động)' END AS "branchName",
         date_trunc(${trunc}, ${this.vnTime(Prisma.sql`m.t`)}) AS bucket,
         ${valueCol}::float8 AS value
       FROM ds_mv m
-      -- Chỉ chi nhánh đang hoạt động (như "Tất cả chi nhánh" ở các khối khác).
-      INNER JOIN branches b ON b.id = m.branch_id AND b."isActive" = true
-      GROUP BY m.branch_id, b.name, bucket
+      INNER JOIN branches b ON b.id = m.branch_id
+      GROUP BY m.branch_id, b.name, b."isActive", bucket
       ORDER BY bucket ASC
     `;
 
