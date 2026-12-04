@@ -21,6 +21,21 @@ export const GPS_STOPPED_SPEED_KMH = 5;
 export const GPS_TRAIL_POINTS = 50;
 export const GPS_RETENTION_DAYS_DEFAULT = 180;
 
+// ── Bù đoạn GPS thiếu (LocationService?method=playback) ────────────
+/** Số điểm tối đa mỗi request playback (như app VN Track); trang sau bắt đầu từ gpstime điểm cuối */
+export const PLAYBACK_PAGE_SIZE = 1000;
+/** Chặn vòng lặp phân trang (20 × 1.000 điểm) */
+export const PLAYBACK_MAX_PAGES = 20;
+/** Đoạn thiếu cần bù: 2 điểm liên tiếp cách nhau ≥ 3' và xe dời ≥ 300 m (đứng yên thì thiết bị không gửi điểm) */
+export const GPS_BACKFILL_MIN_GAP_MS = 3 * 60_000;
+export const GPS_BACKFILL_MIN_MOVE_M = 300;
+/** Bù ngay lúc poll: đoạn ≤ 6h, tối đa 5 thiết bị / lượt (không làm chậm vòng poll); dài hơn để job đêm */
+export const GPS_BACKFILL_LIVE_MAX_GAP_MS = 6 * 60 * 60_000;
+export const GPS_BACKFILL_LIVE_MAX_DEVICES = 5;
+/** Job đêm: quét lại N ngày gần nhất, tối đa M đoạn / lần chạy */
+export const GPS_BACKFILL_LOOKBACK_DAYS = 7;
+export const GPS_BACKFILL_NIGHTLY_MAX_GAPS = 300;
+
 // ── Lập kế hoạch (planning/) ────────────────────────────────────────
 /** Hai phương án chênh thời gian ≤ mức này → chọn quãng đường ngắn hơn */
 export const ROUTE_TIE_SECONDS = 2 * 60;
@@ -28,9 +43,9 @@ export const ROUTE_TIE_SECONDS = 2 * 60;
 export const ROUTE_EXACT_MAX_STOPS = 10;
 export const ROUTE_HEURISTIC_BUDGET_MS = 200;
 /** Thời gian dừng trả hàng mỗi điểm (phút) — cộng vào ETA điểm kế tiếp */
-export const DEFAULT_DWELL_MIN = 10;
-/** Điểm gộp nhiều bên nhận (nhiều chành cùng bến / nhiều khách chung địa chỉ): mỗi bên thêm cộng ngần này phút */
-export const EXTRA_PARTY_DWELL_MIN = 5;
+export const DEFAULT_DWELL_MIN = 15;
+/** Mỗi đơn (hoá đơn / ký gửi) thêm cùng điểm cộng ngần này phút */
+export const EXTRA_ORDER_DWELL_MIN = 10;
 /** Điểm dừng cùng loại cách nhau ≤ mức này (mét) → gộp thành 1 điểm (nhiều khách chung 1 địa chỉ / 1 bến) */
 export const STOP_MERGE_RADIUS_M = 30;
 export const CUSTOMER_RADIUS_M = 200;

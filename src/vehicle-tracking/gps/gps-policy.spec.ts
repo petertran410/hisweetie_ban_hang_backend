@@ -1,7 +1,10 @@
 import {
+  backfillTrackerCalls,
   countLogin,
   customersToPoll,
+  findBackfillGaps,
   gpsConfig,
+  isBackfillGap,
   loginDecision,
   lastRefreshSlot,
   loginsTodayOf,
@@ -243,5 +246,38 @@ describe('làm mới token định kỳ (06:00 / 20:00 giờ VN)', () => {
     expect(refreshDue({ tokenAt: before, lastLoginAt: after }, NOW)).toBe(
       false,
     );
+  });
+});
+
+describe('bù đoạn GPS thiếu', () => {
+  const p = (min: number, lat: number) => ({
+    lat,
+    lng: 106.7,
+    gpsTime: new Date(NOW.getTime() + min * MIN),
+  });
+
+  it("isBackfillGap: cách ≥ 3' và dời ≥ 300 m; đứng yên / sát nhau / quá dài thì không", () => {
+    expect(isBackfillGap(p(0, 10.8), p(5, 10.81))).toBe(true); // ~1,1 km
+    expect(isBackfillGap(p(0, 10.8), p(60, 10.801))).toBe(false); // ~110 m — đứng yên
+    expect(isBackfillGap(p(0, 10.8), p(2, 10.81))).toBe(false); // < 3'
+    expect(isBackfillGap(p(0, 10.8), p(400, 10.81), 6 * 60 * MIN)).toBe(false);
+  });
+
+  it('findBackfillGaps: liệt kê đoạn thiếu trong chuỗi tick', () => {
+    expect(
+      findBackfillGaps([p(0, 10.8), p(1, 10.801), p(30, 10.83), p(31, 10.831)]),
+    ).toEqual([{ from: p(1, 0).gpsTime, to: p(30, 0).gpsTime }]);
+  });
+
+  it('backfillTrackerCalls: mỗi điểm 1 lượt; đứng lâu tới điểm sau → thêm 1 lượt ngay trước điểm sau', () => {
+    const pts = [p(0, 10.8), p(0.1, 10.801), p(10, 10.81)]; // 0s, 6s, 10'
+    const calls = backfillTrackerCalls(pts, p(12, 10.82).gpsTime);
+    expect(calls.map((c) => [pts.indexOf(c.point), c.now.getTime()])).toEqual([
+      [0, pts[0].gpsTime.getTime()],
+      [1, pts[1].gpsTime.getTime()],
+      [1, pts[2].gpsTime.getTime() - 10_000],
+      [2, pts[2].gpsTime.getTime()],
+      [2, NOW.getTime() + 12 * MIN - 10_000],
+    ]);
   });
 });

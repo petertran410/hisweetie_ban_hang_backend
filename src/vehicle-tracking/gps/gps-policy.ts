@@ -1,6 +1,10 @@
 import { retryDelayMs } from '../../message-intel/providers/backoff';
+import { haversineM } from '../geo';
 import {
+  GPS_BACKFILL_MIN_GAP_MS,
+  GPS_BACKFILL_MIN_MOVE_M,
   GPS_OFFLINE_AFTER_MS,
+  GPS_POLL_INTERVAL_MS,
   GPS_RETENTION_DAYS_DEFAULT,
   GPS_STOPPED_SPEED_KMH,
   VNTRACK_LOGIN_COOLDOWN_MS,
@@ -229,4 +233,56 @@ export function motionOf(
   const last = s.heartTime ?? s.gpsTime;
   if (now.getTime() - last.getTime() > GPS_OFFLINE_AFTER_MS) return 'offline';
   return s.speed >= GPS_STOPPED_SPEED_KMH ? 'moving' : 'stopped';
+}
+
+type GapPoint = { lat: number; lng: number; gpsTime: Date };
+
+/**
+ * 2 điểm GPS liên tiếp của 1 thiết bị là đoạn thiếu cần bù (playback): cách nhau ≥ 3' (≤ `maxGapMs`) và xe dời
+ * ≥ 300 m. Đứng yên thì thiết bị không gửi điểm mới (khoảng trống bình thường, không bù).
+ */
+export function isBackfillGap(
+  prev: GapPoint,
+  cur: GapPoint,
+  maxGapMs = Infinity,
+): boolean {
+  const gap = cur.gpsTime.getTime() - prev.gpsTime.getTime();
+  return (
+    gap >= GPS_BACKFILL_MIN_GAP_MS &&
+    gap <= maxGapMs &&
+    haversineM(prev, cur) >= GPS_BACKFILL_MIN_MOVE_M
+  );
+}
+
+/** Các đoạn thiếu trong chuỗi tick (tăng dần theo giờ) của 1 thiết bị */
+export function findBackfillGaps(
+  ticks: GapPoint[],
+  maxGapMs = Infinity,
+): { from: Date; to: Date }[] {
+  const gaps: { from: Date; to: Date }[] = [];
+  for (let i = 1; i < ticks.length; i++) {
+    if (isBackfillGap(ticks[i - 1], ticks[i], maxGapMs))
+      gaps.push({ from: ticks[i - 1].gpsTime, to: ticks[i].gpsTime });
+  }
+  return gaps;
+}
+
+/**
+ * Điểm vừa bù → các lượt gọi tracker giả lập vòng poll: mỗi điểm 1 lượt (now = giờ điểm); điểm sau cách
+ * ≥ 2 chu kỳ poll (xe đứng ở đó) thì thêm 1 lượt cùng vị trí ngay trước điểm sau — tracker cần ≥ 2 tick đứng
+ * trong geofence mới tính là đã tới. `nextAt` = giờ điểm GPS kế tiếp sau đoạn bù.
+ */
+export function backfillTrackerCalls<T extends { gpsTime: Date }>(
+  points: T[],
+  nextAt: Date,
+): { point: T; now: Date }[] {
+  const calls: { point: T; now: Date }[] = [];
+  points.forEach((point, i) => {
+    const t = point.gpsTime.getTime();
+    const next = (points[i + 1]?.gpsTime ?? nextAt).getTime();
+    calls.push({ point, now: new Date(t) });
+    if (next - t >= 2 * GPS_POLL_INTERVAL_MS)
+      calls.push({ point, now: new Date(next - GPS_POLL_INTERVAL_MS) });
+  });
+  return calls;
 }

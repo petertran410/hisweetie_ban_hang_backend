@@ -45,6 +45,7 @@ import {
 import { USER_PUBLIC_SELECT } from '../common/user-select.util';
 import { PushService } from '../push/push.service';
 import { buildDeliveryPushes } from '../push/delivery-push.util';
+import { LarkLoadingPackagesNotificationService } from '../lark-sync/services/lark-loading-packages-notification.service';
 import { TripTrackerService } from '../vehicle-tracking/tracker/trip-tracker.service';
 
 @Injectable()
@@ -57,6 +58,7 @@ export class PackingSlipsService {
     private internalFinanceService: InternalFinanceService,
     private pushService: PushService,
     private tripTracker: TripTrackerService,
+    private larkLoadingPackages: LarkLoadingPackagesNotificationService,
   ) {}
 
   async findAll(query: PackingSlipQueryDto) {
@@ -447,6 +449,11 @@ export class PackingSlipsService {
     void this.dispatchDeliveryNotifications(packingSlip.id);
     // Báo người bán của từng hóa đơn: hàng đã giao (thông báo đẩy về điện thoại).
     void this.pushSellersDelivered(packingSlip.id, userId);
+    // Số kiện giao hàng khác số kiện đã loading → cảnh báo nhóm Lark
+    this.larkLoadingPackages.notifyAsync(packingSlip.id, {
+      action: 'create',
+      actorId: userId,
+    });
 
     return packingSlip;
   }
@@ -535,6 +542,8 @@ export class PackingSlipsService {
 
   async update(id: number, dto: UpdatePackingSlipDto, userId?: number) {
     const packingSlip = await this.findOne(id);
+    // Lệch số kiện so với loading trước khi sửa: sửa mà lệch y như cũ thì không báo lại
+    const loadingPkgSignature = await this.larkLoadingPackages.signatureOf(id);
     // Hóa đơn đã có trong phiếu trước khi sửa: người bán đã được báo rồi.
     const invoiceIdsBefore = (packingSlip.invoices || [])
       .map((row) => row.invoiceId)
@@ -763,6 +772,25 @@ export class PackingSlipsService {
     if (dto.invoiceIds) {
       void this.pushSellersDelivered(id, userId, invoiceIdsBefore);
     }
+
+    // Tracking: sửa danh sách hoá đơn / ký gửi → đánh dấu điểm dừng đã giao như lúc tạo (không chờ, không ném lỗi)
+    if (dto.invoiceIds || dto.consignmentIds) {
+      void this.tripTracker.onDelivered(
+        updated.invoices
+          .map((i) => i.invoiceId)
+          .filter((invId): invId is number => invId != null),
+        updated.invoices
+          .map((i) => i.consignmentId)
+          .filter((conId): conId is number => conId != null),
+        new Date(),
+      );
+    }
+
+    this.larkLoadingPackages.notifyAsync(id, {
+      action: 'update',
+      actorId: userId,
+      previousSignature: loadingPkgSignature,
+    });
 
     return updated;
   }

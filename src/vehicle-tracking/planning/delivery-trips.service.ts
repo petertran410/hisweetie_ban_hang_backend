@@ -13,11 +13,9 @@ import { AuditLogsService } from '../../audit-logs/audit-logs.service';
 import { branchRegion } from '../../carriers/carriers.service';
 import { CARRIER_BRIEF_SELECT } from '../../carriers/delivery-choice';
 import { outsideRegionCore } from './area';
-import {
-  CARRIER_RADIUS_M,
-  DEFAULT_DWELL_MIN,
-} from '../vehicle-tracking.constants';
-import { normalizeAddressKey } from './stop-builder';
+import { CARRIER_RADIUS_M } from '../vehicle-tracking.constants';
+import { dedupeKey } from '../tracker/trip-tracker';
+import { dwellFor, normalizeAddressKey } from './stop-builder';
 import { TripPlannerService } from './trip-planner.service';
 
 const VN_OFFSET_MS = 7 * 3_600_000;
@@ -665,14 +663,17 @@ export class DeliveryTripsService {
       },
     });
     if (same) {
+      const invoiceIds = [...new Set([...same.invoiceIds, ...stop.invoiceIds])];
+      const consignmentIds = [
+        ...new Set([...same.consignmentIds, ...stop.consignmentIds]),
+      ];
       await this.prisma.$transaction([
         this.prisma.deliveryTripStop.update({
           where: { id: same.id },
           data: {
-            invoiceIds: [...new Set([...same.invoiceIds, ...stop.invoiceIds])],
-            consignmentIds: [
-              ...new Set([...same.consignmentIds, ...stop.consignmentIds]),
-            ],
+            invoiceIds,
+            consignmentIds,
+            dwellMin: dwellFor(invoiceIds.length + consignmentIds.length),
           },
         }),
         this.prisma.deliveryTripStop.delete({ where: { id: stop.id } }),
@@ -692,7 +693,7 @@ export class DeliveryTripsService {
         lat: hasCoords ? carrier.latitude : null,
         lng: hasCoords ? carrier.longitude : null,
         radiusM: CARRIER_RADIUS_M,
-        dwellMin: DEFAULT_DWELL_MIN,
+        dwellMin: dwellFor(stop.invoiceIds.length + stop.consignmentIds.length),
         geocodeStatus: hasCoords ? 'ok' : 'missing',
         flag: hasCoords ? null : 'no_coords',
       },
@@ -707,6 +708,57 @@ export class DeliveryTripsService {
       );
     await this.planner.replan(id);
     await this.audit('DELIVERY_TRIP_REPLAN', trip, actor, 'Lập lại kế hoạch');
+    return this.detail(id);
+  }
+
+  /**
+   * Ép hoàn thành chuyến planned / running (GPS mất, xe đã về mà tracker không đóng được…): done, giờ về = lúc
+   * bấm. Điểm dừng giữ nguyên. Ghi TRIP_DONE (reason forced) + audit log
+   */
+  async forceComplete(id: number, note: string | undefined, actor: Actor) {
+    const trip = await this.getTrip(id);
+    this.assertEditable(trip);
+    const now = new Date();
+    const updated = await this.prisma.$transaction(async (tx) => {
+      // Điều kiện status cũ: tracker có thể vừa đổi trạng thái chuyến cùng lúc
+      const { count } = await tx.deliveryTrip.updateMany({
+        where: { id, status: trip.status },
+        data: { status: 'done', actualReturnAt: now },
+      });
+      if (!count) return false;
+      await tx.deliveryTripEvent.createMany({
+        data: [
+          {
+            tripId: id,
+            stopId: null,
+            type: 'TRIP_DONE',
+            at: now,
+            detail: {
+              reason: 'forced',
+              note: note || null,
+              userId: actor?.id ?? null,
+              userName: actor?.name || actor?.email || null,
+              prevStatus: trip.status,
+            },
+            dedupeKey: dedupeKey(id, null, 'TRIP_DONE'),
+          },
+        ],
+        skipDuplicates: true,
+      });
+      return true;
+    });
+    if (!updated)
+      throw new BadRequestException(
+        'Trạng thái chuyến vừa thay đổi, tải lại rồi thử lại',
+      );
+    this.planner.emit(id, trip.branchId);
+    await this.audit(
+      'DELIVERY_TRIP_FORCE_COMPLETE',
+      trip,
+      actor,
+      'Ép hoàn thành',
+      { prevStatus: trip.status, note: note || null },
+    );
     return this.detail(id);
   }
 
@@ -907,7 +959,11 @@ export class DeliveryTripsService {
     const [loadings, vehicles, drivers, carriers] = await Promise.all([
       this.prisma.packingLoading.findMany({
         where: { id: { in: uniq(trips.map((t) => t.packingLoadingId)) } },
-        select: { id: true, code: true },
+        select: {
+          id: true,
+          code: true,
+          creator: { select: { name: true, avatar: true } },
+        },
       }),
       this.prisma.vehicle.findMany({
         where: { id: { in: uniq(trips.map((t) => t.vehicleId)) } },
@@ -941,7 +997,7 @@ export class DeliveryTripsService {
       }),
     ]);
     return {
-      loading: new Map(loadings.map((l) => [l.id, l.code])),
+      loading: new Map(loadings.map((l) => [l.id, l])),
       vehicle: new Map(vehicles.map((v) => [v.id, v])),
       driver: new Map(drivers.map((d) => [d.id, d.name])),
       carrier: new Map<number, CarrierFees>(carriers.map((c) => [c.id, c])),
@@ -956,10 +1012,15 @@ export class DeliveryTripsService {
   ) {
     const vehicle = refs.vehicle.get(trip.vehicleId);
     const fees = entryFees(vehicle?.vehicleType, stops, refs.carrier);
+    const loading = refs.loading.get(trip.packingLoadingId);
     return {
       id: trip.id,
       packingLoadingId: trip.packingLoadingId,
-      packingLoadingCode: refs.loading.get(trip.packingLoadingId) ?? '',
+      packingLoadingCode: loading?.code ?? '',
+      /** Người tạo phiếu loading (avatar thay icon xe ở thẻ đội xe) */
+      loadingCreator: loading
+        ? { name: loading.creator.name, avatar: loading.creator.avatar }
+        : null,
       branchId: trip.branchId,
       vehicle: {
         id: trip.vehicleId,

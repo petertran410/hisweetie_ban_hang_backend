@@ -152,7 +152,7 @@ describe('groupStops', () => {
     expect(stops[3].flag).toBe('no_coords');
   });
 
-  it('thời gian dừng: 10 phút + 5 phút mỗi bên nhận thêm (chành cùng bến / khách chung địa chỉ)', () => {
+  it('thời gian dừng: 15 phút + 10 phút mỗi đơn thêm cùng điểm (chành cùng bến / khách chung địa chỉ)', () => {
     // Bến 29 Tố Hữu: 3 chành khác nhau cùng toạ độ, chành 7 có 2 khách → 3 bên nhận
     const ben = {
       pickupAddress: '29 Tố Hữu',
@@ -174,12 +174,13 @@ describe('groupStops', () => {
       item({ id: 6, customerAddressId: 500 }),
       item({ id: 7, customerAddressId: 700 }),
     ]);
+    // 15' cho đơn đầu + 10' mỗi đơn thêm cùng điểm
     expect(stops.map((s) => [s.kind, s.invoiceIds, s.dwellMin])).toEqual([
-      ['carrier', [1, 2, 3, 4], 20],
-      ['customer', [5, 6], 15],
-      ['customer', [7], 10],
+      ['carrier', [1, 2, 3, 4], 45],
+      ['customer', [5, 6], 25],
+      ['customer', [7], 15],
     ]);
-    expect([dwellFor(0), dwellFor(1), dwellFor(12)]).toEqual([10, 10, 65]);
+    expect([dwellFor(0), dwellFor(1), dwellFor(3)]).toEqual([15, 15, 35]);
   });
 
   it('geocodeStatusOf: WARD / APPROXIMATE → approx, manual → manual', () => {

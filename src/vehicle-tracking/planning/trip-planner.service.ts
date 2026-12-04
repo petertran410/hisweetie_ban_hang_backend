@@ -1233,7 +1233,8 @@ export class TripPlannerService {
     return loadPeakFactors(runtime?.peakFactors);
   }
 
-  private emit(tripId: number, branchId: number) {
+  /** Báo client (socket) chuyến vừa đổi */
+  emit(tripId: number, branchId: number) {
     this.realtime.emitVehicleTracking(branchId, DELIVERY_TRIP_CHANGED_EVENT, {
       tripId,
       branchId,

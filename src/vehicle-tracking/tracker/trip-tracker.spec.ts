@@ -1,7 +1,9 @@
 import {
   applyDelivered,
   applyTrackResult,
+  closeForNextTrip,
   dedupeKey,
+  lastDepotArrival,
   pickTrackedTrips,
   replay,
   trackTick,
@@ -370,15 +372,108 @@ describe('trip-tracker — quy tắc riêng', () => {
       full: [b],
       timeOnly: [a, c],
     });
-    const r = { id: 4, status: 'running', plannedDepartAt: at(-30) };
+    // Có running: chỉ thêm chuyến planned lập sau lúc chuyến running rời kho
+    const r = {
+      id: 4,
+      status: 'running',
+      plannedDepartAt: at(-60),
+      actualDepartAt: at(-30),
+    };
     expect(pickTrackedTrips([a, b, r], at(10))).toEqual({
-      full: [r],
-      timeOnly: [a, b],
+      full: [r, b],
+      timeOnly: [a],
     });
+    const early = { id: 5, status: 'planned', plannedDepartAt: at(-40) };
+    expect(pickTrackedTrips([early, r], at(10))).toEqual({
+      full: [r],
+      timeOnly: [early],
+    });
+  });
+
+  it('xe còn chuyến running: chuyến mới chỉ rời kho sau khi đã thấy xe trong kho', () => {
+    const opts = { afterRunningTrip: true };
+    // Phiếu loading lập lúc xe còn đang giao chuyến trước (ngoài kho) → chưa rời kho
+    const r1 = trackTick(
+      makeTrip(),
+      tick(5, 10.83, 106.7),
+      at(5),
+      undefined,
+      opts,
+    );
+    expect(r1.trip).toBeNull();
+    // Xe về kho → rồi ra khỏi kho → rời kho
+    const r2 = trackTick(
+      makeTrip(),
+      tick(30, 10.8, 106.7, 0),
+      at(30),
+      r1.memory,
+      opts,
+    );
+    expect(r2.trip).toBeNull();
+    const r3 = trackTick(
+      makeTrip(),
+      tick(40, 10.81, 106.7),
+      at(40),
+      r2.memory,
+      opts,
+    );
+    expect(r3.trip).toEqual({ status: 'running', actualDepartAt: at(40) });
+  });
+
+  it('lastDepotArrival: tick đầu của đợt ở trong kho cuối cùng; không vào kho → null', () => {
+    const p = (min: number, lat: number) => ({
+      lat,
+      lng: 106.7,
+      gpsTime: at(min),
+    });
+    const ticks = [
+      p(0, 10.81), // ngoài kho (~1.1 km)
+      p(5, 10.801), // vào kho
+      p(6, 10.8),
+      p(10, 10.82), // đi tiếp
+      p(20, 10.802), // vào kho lần cuối
+      p(25, 10.8),
+    ];
+    expect(lastDepotArrival(ticks, DEPOT, 500)).toEqual(at(20));
+    expect(lastDepotArrival([p(0, 10.81), p(5, 10.9)], DEPOT, 500)).toBeNull();
+  });
+
+  it('closeForNextTrip: chuyến running → done + về kho lúc returnAt; điểm chưa tới giữ nguyên', () => {
+    const r = closeForNextTrip(runningTrip(), at(90), 8);
+    expect(r.trip).toEqual({ status: 'done', actualReturnAt: at(90) });
+    expect(r.stops).toEqual([
+      {
+        id: 5,
+        prevStatus: 'pending',
+        patch: { status: 'arrived', actualArriveAt: at(90) },
+      },
+    ]);
+    expect(r.events).toEqual([
+      {
+        type: 'TRIP_DONE',
+        stopId: null,
+        at: at(90),
+        detail: { reason: 'next_trip', nextTripId: 8 },
+        dedupeKey: '7:trip:TRIP_DONE',
+      },
+    ]);
+    expect(closeForNextTrip(makeTrip(), at(90), 8).trip).toBeNull();
   });
 });
 
 describe('applyDelivered', () => {
+  it('chuyến đã xong (báo đơn nhập trễ) → chỉ ghi giờ giao + DELIVERED, không đổi trạng thái điểm', () => {
+    const trip = runningTrip({ status: 'done', actualReturnAt: at(90) });
+    const r = applyDelivered(trip, [11, 12], [], at(120));
+    expect(r.stops).toEqual([
+      { id: 2, prevStatus: 'pending', patch: { deliveredAt: at(120) } },
+    ]);
+    expect(r.events.map((e) => [e.type, e.stopId, e.detail.full])).toEqual([
+      ['DELIVERED', 2, true],
+    ]);
+    expect(r.effects).toEqual([]);
+  });
+
   it('giao 1 phần → deliveredAt + DELIVERED; giao đủ → arrived, không lặp event', () => {
     let trip = runningTrip();
     const r1 = applyDelivered(trip, [11], [], at(40));
@@ -415,10 +510,11 @@ describe('applyDelivered', () => {
     expect(r.events[0].dedupeKey).toBe('7:4:DELIVERED');
   });
 
-  it('hoá đơn không thuộc chuyến / chuyến đã xong → không làm gì', () => {
+  it('hoá đơn không thuộc chuyến / chuyến đã huỷ → không làm gì', () => {
     expect(applyDelivered(runningTrip(), [99], [], at(40)).events).toEqual([]);
     expect(
-      applyDelivered(makeTrip({ status: 'done' }), [11, 12], [], at(40)).stops,
+      applyDelivered(makeTrip({ status: 'cancelled' }), [11, 12], [], at(40))
+        .stops,
     ).toEqual([]);
   });
 });
@@ -525,5 +621,53 @@ describe('trip-tracker — đến sai thứ tự (tối ưu lại lộ trình)',
       [],
     );
     expect(applyDelivered(makeTrip(), [13], [], at(40)).effects).toEqual([]);
+  });
+});
+
+describe('trip-tracker — điểm giao nằm trong geofence kho', () => {
+  // Toạ độ thật chuyến 41 (2/12): khách cách kho 223 m, geofence kho 500 m — xe giao rồi về mà không ra khỏi 500 m
+  const KHO = { lat: 10.77125346830817, lng: 106.6226569819384 };
+  const KHACH = { lat: 10.769607, lng: 106.623828 };
+  const nearTrip = (): TrackTrip => ({
+    id: 41,
+    status: 'planned',
+    plannedDepartAt: T0,
+    actualDepartAt: null,
+    actualReturnAt: null,
+    emittedKeys: [],
+    route: [KHO, KHACH, KHO],
+    stops: [
+      stop({ id: 1, seq: 0, kind: 'depot_out', ...KHO, radiusM: 500 }),
+      stop({ id: 2, seq: 1, kind: 'customer', ...KHACH, radiusM: 200 }),
+      stop({ id: 3, seq: 2, kind: 'depot_in', ...KHO, radiusM: 500 }),
+    ],
+  });
+
+  it('vào geofence điểm khách (gần điểm hơn kho) → rời kho; giao xong về kho → xong chuyến', () => {
+    const { events, trip } = replay(nearTrip(), [
+      tick(0, 10.77104, 106.62261, 0), // đỗ ở kho (~26 m)
+      tick(8, 10.76946, 106.62375, 9), // vào điểm khách (~19 m), cách kho ~214 m
+      tick(9, 10.76946, 106.62375, 0),
+      tick(10, 10.76946, 106.62375, 0),
+      tick(40, 10.7714, 106.62283, 7), // về kho (~29 m)
+      tick(41, 10.7714, 106.62283, 0),
+    ]);
+    expect(events.map((e) => `${e.type}@${e.stopId ?? '-'}`)).toEqual([
+      'DEPARTED_DEPOT@1',
+      'ARRIVED@2',
+      'DEPARTED@2',
+      'TRIP_DONE@-',
+    ]);
+    expect(events[0].detail).toMatchObject({ reason: 'at_stop', stopId: 2 });
+    expect(trip.status).toBe('done');
+    expect(trip.actualDepartAt).toEqual(at(8));
+    expect(trip.actualReturnAt).toEqual(at(41));
+  });
+
+  it('đỗ ở kho nhưng vẫn lọt geofence điểm khách (gần kho hơn) → chưa rời kho', () => {
+    // ~196 m tới khách (< 200) nhưng chỉ ~30 m tới kho
+    const r = trackTick(nearTrip(), tick(0, 10.77098, 106.62269, 0), at(0));
+    expect(r.trip).toBeNull();
+    expect(r.events).toEqual([]);
   });
 });

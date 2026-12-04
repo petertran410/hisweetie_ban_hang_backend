@@ -180,13 +180,13 @@ describe('TripPlannerService', () => {
     expect(data.flatMap((r: any) => r.invoiceIds ?? [])).not.toContain(3);
     const approx = data.find((r: any) => r.consignmentIds?.includes(4));
     expect(approx.geocodeStatus).toBe('approx');
-    // ETA: rời kho 10:00, chặng 600s, dừng trả hàng 10' (DEFAULT_DWELL_MIN)
+    // ETA: rời kho 10:00, chặng 600s, dừng trả hàng 15' (DEFAULT_DWELL_MIN, 1 đơn)
     expect(data[0].plannedDepartAt).toEqual(DEPART);
     expect(data[1].plannedArriveAt).toEqual(
       new Date(DEPART.getTime() + 600_000),
     );
     expect(data[1].plannedDepartAt).toEqual(
-      new Date(DEPART.getTime() + 1_200_000),
+      new Date(DEPART.getTime() + 1_500_000),
     );
 
     const tripUpdate = prisma.deliveryTrip.update.mock.calls.at(-1)[0].data;
@@ -297,7 +297,7 @@ describe('TripPlannerService', () => {
     expect(m.durations).toHaveLength(3);
     expect(m.durations[0][0]).toBe(0);
     expect(m.distances[1][2]).toBe(3300);
-    expect(service).toEqual([600, 600]);
+    expect(service).toEqual([900, 900]);
     expect(prisma.deliveryTrip.update.mock.calls.at(-1)[0].data).toMatchObject({
       planStatus: 'partial',
     });

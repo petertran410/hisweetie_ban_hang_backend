@@ -9,6 +9,7 @@ import {
   CreatePackingLoadingDto,
   UpdatePackingLoadingDto,
   PackingLoadingQueryDto,
+  LoadingDocPackagesDto,
 } from './dto';
 import { AuditLogsService } from '../audit-logs/audit-logs.service';
 import {
@@ -32,7 +33,7 @@ import {
   InventoryLogActor,
 } from '../common/inventory-log.util';
 import { assertCanDeliverForCustomers } from '../common/debt-delivery.util';
-import { resolveActivePackingInvoiceIds } from '../common/packing-invoice-target.util';
+import { resolveActivePackingInvoiceTargets } from '../common/packing-invoice-target.util';
 import { buildColdCargoWarning } from '../common/cold-cargo.util';
 import { USER_PUBLIC_SELECT } from '../common/user-select.util';
 import { CARRIER_BRIEF_SELECT } from '../carriers/delivery-choice';
@@ -44,6 +45,70 @@ export const LOADING_VEHICLE_SELECT = {
   plate: true,
   vehicleType: true,
 } as const;
+
+/**
+ * Số kiện từng chứng từ gửi lên theo id dòng sẽ ghi: hoá đơn đã huỷ → cộng vào bản còn hiệu lực (targetOf).
+ * Không gửi `packages` → null (giữ cách cũ: chỉ có tổng số kiện).
+ */
+export function docPackages(
+  packages: LoadingDocPackagesDto[] | undefined,
+  targetOf: Map<number, number>,
+): { invoice: Map<number, number>; consignment: Map<number, number> } | null {
+  if (!packages) return null;
+  const invoice = new Map<number, number>();
+  const consignment = new Map<number, number>();
+  for (const p of packages) {
+    if (p.invoiceId != null) {
+      const target = targetOf.get(p.invoiceId) ?? p.invoiceId;
+      invoice.set(target, (invoice.get(target) ?? 0) + p.numberOfPackages);
+    } else if (p.consignmentId != null)
+      consignment.set(p.consignmentId, p.numberOfPackages);
+  }
+  return { invoice, consignment };
+}
+
+/** Tổng số kiện phiếu = cộng số kiện từng chứng từ; chứng từ nào thiếu → lỗi */
+export function packagesTotal(
+  rows: { numberOfPackages: number | null }[],
+): number {
+  if (rows.some((r) => r.numberOfPackages == null || r.numberOfPackages < 1))
+    throw new BadRequestException(
+      'Nhập số kiện cho từng hoá đơn / phiếu ký gửi',
+    );
+  return rows.reduce((sum, r) => sum + r.numberOfPackages!, 0);
+}
+
+/**
+ * Chứng từ (khoá `invoice:id` / `consignment:id`) đã có báo đơn giao hàng còn hiệu lực —
+ * số kiện của chứng từ đó trên phiếu loading không được sửa nữa.
+ */
+export async function deliveredDocKeys(
+  db: any,
+  rows: { invoiceId: number | null; consignmentId: number | null }[],
+): Promise<Set<string>> {
+  const invoiceIds = rows
+    .map((r) => r.invoiceId)
+    .filter((x): x is number => x != null);
+  const consignmentIds = rows
+    .map((r) => r.consignmentId)
+    .filter((x): x is number => x != null);
+  if (!invoiceIds.length && !consignmentIds.length) return new Set();
+  const slips: { invoiceId: number | null; consignmentId: number | null }[] =
+    await db.packingSlipInvoice.findMany({
+      where: {
+        packingSlip: { cancelledAt: null },
+        OR: [
+          { invoiceId: { in: invoiceIds } },
+          { consignmentId: { in: consignmentIds } },
+        ],
+      },
+      select: { invoiceId: true, consignmentId: true },
+    });
+  return new Set(slips.map(docKeyOf));
+}
+
+const docKeyOf = (r: { invoiceId: number | null; consignmentId: number | null }) =>
+  r.invoiceId != null ? `invoice:${r.invoiceId}` : `consignment:${r.consignmentId}`;
 
 @Injectable()
 export class PackingLoadingsService {
@@ -207,8 +272,17 @@ export class PackingLoadingsService {
       throw new NotFoundException(`Packing loading with ID ${id} not found`);
     }
 
+    // Chứng từ đã có báo đơn giao hàng → form khoá ô số kiện
+    const delivered = await deliveredDocKeys(
+      this.prisma,
+      packingLoading.invoices,
+    );
     return {
       ...packingLoading,
+      invoices: packingLoading.invoices.map((r) => ({
+        ...r,
+        hasDeliverySlip: delivered.has(docKeyOf(r)),
+      })),
       ...buildColdCargoWarning(packingLoading.invoices),
     };
   }
@@ -225,9 +299,9 @@ export class PackingLoadingsService {
     const packingLoading = await this.prisma.$transaction(async (tx) => {
       await this.assertVehicle(tx, dto.vehicleId, dto.branchId);
 
-      const invoiceIds = hasInvoices
-        ? await resolveActivePackingInvoiceIds(tx, dto.invoiceIds!)
-        : [];
+      const { ids: invoiceIds, targetOf } = hasInvoices
+        ? await resolveActivePackingInvoiceTargets(tx, dto.invoiceIds!)
+        : { ids: [] as number[], targetOf: new Map<number, number>() };
       let invoiceBranchId: number | null | undefined;
       if (hasInvoices) {
         const invoices = await tx.invoice.findMany({
@@ -297,21 +371,31 @@ export class PackingLoadingsService {
 
       const code = await this.generateCode(tx);
 
+      // Số kiện từng chứng từ (có `packages`) → tổng số kiện phiếu = cộng các dòng
+      const pk = docPackages(dto.packages, targetOf);
+      const docRows = [
+        ...invoiceIds.map((invoiceId) => ({
+          invoiceId,
+          numberOfPackages: pk?.invoice.get(invoiceId) ?? null,
+        })),
+        ...consignmentIds.map((consignmentId) => ({
+          consignmentId,
+          numberOfPackages: pk?.consignment.get(consignmentId) ?? null,
+        })),
+      ];
+
       const created = await tx.packingLoading.create({
         data: {
           code,
           branchId: dto.branchId,
           loadingById: dto.loadingById,
           vehicleId: dto.vehicleId,
-          numberOfPackages: dto.numberOfPackages,
+          numberOfPackages: pk
+            ? packagesTotal(docRows)
+            : dto.numberOfPackages,
           note: dto.note,
           createdBy: userId,
-          invoices: {
-            create: [
-              ...invoiceIds.map((invoiceId) => ({ invoiceId })),
-              ...consignmentIds.map((consignmentId) => ({ consignmentId })),
-            ],
-          },
+          invoices: { create: docRows },
           images: dto.imageUrls
             ? { create: dto.imageUrls.map((url) => ({ imageUrl: url })) }
             : undefined,
@@ -470,9 +554,10 @@ export class PackingLoadingsService {
           'Không thêm / bớt phiếu ký gửi khi sửa loading (đã xuất kho lúc tạo phiếu)',
         );
       }
-      const invoiceIds = dto.invoiceIds
-        ? await resolveActivePackingInvoiceIds(tx, dto.invoiceIds)
+      const resolved = dto.invoiceIds
+        ? await resolveActivePackingInvoiceTargets(tx, dto.invoiceIds)
         : undefined;
+      const invoiceIds = resolved?.ids;
       if (invoiceIds && invoiceIds.length === 0 && !consignmentIds.length) {
         throw new BadRequestException(
           'Chọn ít nhất 1 hóa đơn hoặc phiếu ký gửi',
@@ -499,11 +584,78 @@ export class PackingLoadingsService {
         }
       }
 
+      // Số kiện từng chứng từ (có `packages`): dòng hoá đơn (gửi lại / giữ nguyên) + dòng ký gửi (giữ nguyên)
+      const pk = docPackages(dto.packages, resolved?.targetOf ?? new Map());
+      const oldRows = packingLoading.invoices || [];
+      const invoiceRows = invoiceIds
+        ? invoiceIds.map((invoiceId) => ({
+            invoiceId,
+            numberOfPackages:
+              pk?.invoice.get(invoiceId) ??
+              oldRows.find((r) => r.invoiceId === invoiceId)
+                ?.numberOfPackages ??
+              null,
+          }))
+        : oldRows
+            .filter((r) => r.invoiceId != null)
+            .map((r) => ({
+              invoiceId: r.invoiceId!,
+              numberOfPackages:
+                pk?.invoice.get(r.invoiceId!) ?? r.numberOfPackages,
+            }));
+      const consignmentRows = oldRows
+        .filter((r) => r.consignmentId != null)
+        .map((r) => ({
+          consignmentId: r.consignmentId!,
+          numberOfPackages:
+            pk?.consignment.get(r.consignmentId!) ?? r.numberOfPackages,
+        }));
+
+      // Chứng từ đã có báo đơn giao hàng: không sửa số kiện (phiếu cũ chưa có số kiện từng chứng từ thì được điền)
+      const delivered = await deliveredDocKeys(tx, oldRows);
+      if (delivered.size) {
+        const changed = [...invoiceRows, ...consignmentRows].filter((r) => {
+          const key = docKeyOf({
+            invoiceId: 'invoiceId' in r ? r.invoiceId : null,
+            consignmentId: 'consignmentId' in r ? r.consignmentId : null,
+          });
+          const old = oldRows.find((o) => docKeyOf(o) === key);
+          return (
+            delivered.has(key) &&
+            old?.numberOfPackages != null &&
+            old.numberOfPackages !== r.numberOfPackages
+          );
+        });
+        if (changed.length) {
+          const codes = changed.map((r) => {
+            const old = oldRows.find((o) =>
+              'invoiceId' in r
+                ? o.invoiceId === r.invoiceId
+                : o.consignmentId === r.consignmentId,
+            );
+            return old?.invoice?.code ?? old?.consignment?.code ?? '';
+          });
+          throw new BadRequestException(
+            `Không sửa được số kiện ${codes.join(', ')}: đã có báo đơn giao hàng`,
+          );
+        }
+        if (
+          !pk &&
+          dto.numberOfPackages !== undefined &&
+          dto.numberOfPackages !== packingLoading.numberOfPackages
+        )
+          throw new BadRequestException(
+            'Không sửa được số kiện: chứng từ trong phiếu đã có báo đơn giao hàng',
+          );
+      }
+
       const updateData: any = {
         branchId: dto.branchId,
         loadingById: dto.loadingById,
         vehicleId: dto.vehicleId,
-        numberOfPackages: dto.numberOfPackages,
+        numberOfPackages: pk
+          ? packagesTotal([...invoiceRows, ...consignmentRows])
+          : dto.numberOfPackages,
         note: dto.note,
       };
 
@@ -512,9 +664,20 @@ export class PackingLoadingsService {
         await tx.packingLoadingInvoice.deleteMany({
           where: { packingLoadingId: id, invoiceId: { not: null } },
         });
-        updateData.invoices = {
-          create: invoiceIds.map((invoiceId) => ({ invoiceId })),
-        };
+        updateData.invoices = { create: invoiceRows };
+      }
+      if (pk) {
+        const keep = invoiceIds ? consignmentRows : [...invoiceRows, ...consignmentRows];
+        for (const r of keep)
+          await tx.packingLoadingInvoice.updateMany({
+            where: {
+              packingLoadingId: id,
+              ...('invoiceId' in r
+                ? { invoiceId: r.invoiceId }
+                : { consignmentId: r.consignmentId }),
+            },
+            data: { numberOfPackages: r.numberOfPackages },
+          });
       }
 
       if (dto.imageUrls) {

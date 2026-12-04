@@ -17,6 +17,7 @@ import {
 import { type Actor, DeliveryTripsService } from './delivery-trips.service';
 import {
   DeliveryTripQueryDto,
+  ForceCompleteTripDto,
   MissingCarriersQueryDto,
   ReorderStopsDto,
   SkipStopDto,
@@ -26,6 +27,7 @@ import {
 
 const VIEW = 'vehicle_tracking:view';
 const MANAGE = 'vehicle_tracking:manage';
+const FORCE_COMPLETE = 'vehicle_tracking:force_complete';
 type User = NonNullable<Actor> & BranchUser;
 
 /**
@@ -74,6 +76,21 @@ export class DeliveryTripsController {
   ) {
     await this.access.assert(user, await this.trips.tripBranch(id), MANAGE);
     return this.trips.replan(id, user);
+  }
+
+  @Post(':id/force-complete')
+  @RequirePermissions(FORCE_COMPLETE)
+  async forceComplete(
+    @Param('id', ParseIntPipe) id: number,
+    @Body() dto: ForceCompleteTripDto,
+    @CurrentUser() user: User,
+  ) {
+    await this.access.assert(
+      user,
+      await this.trips.tripBranch(id),
+      FORCE_COMPLETE,
+    );
+    return this.trips.forceComplete(id, dto.note?.trim(), user);
   }
 
   @Post(':id/reorder')

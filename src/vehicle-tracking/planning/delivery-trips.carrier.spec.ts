@@ -131,7 +131,8 @@ describe('DeliveryTripsService.assignStopCarrier', () => {
     await t.svc.assignStopCarrier(5, 7, { id: 1 } as any);
     expect(t.prisma.deliveryTripStop.update).toHaveBeenCalledWith({
       where: { id: 8 },
-      data: { invoiceIds: [200, 101, 102], consignmentIds: [] },
+      // 3 đơn → 15' + 2 × 10'
+      data: { invoiceIds: [200, 101, 102], consignmentIds: [], dwellMin: 35 },
     });
     expect(t.prisma.deliveryTripStop.delete).toHaveBeenCalledWith({
       where: { id: 5 },
