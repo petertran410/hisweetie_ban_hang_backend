@@ -108,6 +108,10 @@ export class PriceBooksController {
         parentName: query.parentName,
         middleName: query.middleName,
         childName: query.childName,
+        parentNames: query.parentNames,
+        middleNames: query.middleNames,
+        childNames: query.childNames,
+        tradeMarkIds: query.tradeMarkIds,
         stockStatus: query.stockStatus,
       },
     );

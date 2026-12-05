@@ -39,20 +39,31 @@ const CARRIER_PRINT_SELECT = {
  * gộp vào danh sách biến DB (DB cùng key được ưu tiên), mẫu mặc định tạo một lần
  * khi mở danh sách mẫu của loại đó mà chưa có mẫu nào.
  */
-const BUILTIN_PRINT_TYPES: Record<string, {
-  variables: BuiltinPrintVariable[];
-  itemKeys: string[];
-  defaultTemplate: { name: string; code: string; content: string };
-}> = {
+const BUILTIN_PRINT_TYPES: Record<
+  string,
+  {
+    variables: BuiltinPrintVariable[];
+    itemKeys: string[];
+    defaultTemplate: { name: string; code: string; content: string };
+  }
+> = {
   [PRODUCTION_EXTERNAL]: {
     variables: PRODUCTION_EXTERNAL_VARIABLES,
     itemKeys: PRODUCTION_EXTERNAL_ITEM_KEYS,
-    defaultTemplate: { name: 'Phiếu gửi sản xuất mặc định', code: 'GSX_DEFAULT', content: PRODUCTION_EXTERNAL_DEFAULT_TEMPLATE },
+    defaultTemplate: {
+      name: 'Phiếu gửi sản xuất mặc định',
+      code: 'GSX_DEFAULT',
+      content: PRODUCTION_EXTERNAL_DEFAULT_TEMPLATE,
+    },
   },
   [MANUFACTURER_STOCK]: {
     variables: MANUFACTURER_STOCK_VARIABLES,
     itemKeys: MANUFACTURER_STOCK_ITEM_KEYS,
-    defaultTemplate: { name: 'Phiếu nguyên liệu NSX mặc định', code: 'GNL_DEFAULT', content: MANUFACTURER_STOCK_DEFAULT_TEMPLATE },
+    defaultTemplate: {
+      name: 'Phiếu nguyên liệu NSX mặc định',
+      code: 'GNL_DEFAULT',
+      content: MANUFACTURER_STOCK_DEFAULT_TEMPLATE,
+    },
   },
 };
 
@@ -112,7 +123,11 @@ export class PrintTemplatesService {
     params: { templateFor?: string; isActive?: boolean },
     userId?: number,
   ) {
-    if (params.templateFor && BUILTIN_PRINT_TYPES[params.templateFor] && userId) {
+    if (
+      params.templateFor &&
+      BUILTIN_PRINT_TYPES[params.templateFor] &&
+      userId
+    ) {
       await this.ensureBuiltinDefault(params.templateFor, userId);
     }
     return this.prisma.printTemplate.findMany({
@@ -307,7 +322,8 @@ export class PrintTemplatesService {
       select: { key: true },
     });
     const keys = new Set(vars.map((v) => v.key));
-    for (const key of BUILTIN_PRINT_TYPES[templateFor]?.itemKeys ?? []) keys.add(key);
+    for (const key of BUILTIN_PRINT_TYPES[templateFor]?.itemKeys ?? [])
+      keys.add(key);
     return keys;
   }
 
@@ -466,9 +482,7 @@ export class PrintTemplatesService {
           await this.loadProductionExternal(entityId),
         );
       case MANUFACTURER_STOCK:
-        return mapManufacturerStock(
-          await this.loadManufacturerStock(entityId),
-        );
+        return mapManufacturerStock(await this.loadManufacturerStock(entityId));
       default:
         throw new BadRequestException(
           `Unsupported templateFor: ${templateFor}`,
@@ -923,6 +937,10 @@ export class PrintTemplatesService {
     };
   }
 
+  /**
+   * Mẫu "print" của VietQR in sẵn dưới mã QR: số tiền, nội dung CK, tên chủ TK
+   * (accountName), số TK và tên đầy đủ ngân hàng — lấy từ chính các param của link.
+   */
   private generateVietQRUrl(
     bank: any,
     amount: number,
@@ -937,7 +955,7 @@ export class PrintTemplatesService {
     if (bank.accountHolder) params.append('accountName', bank.accountHolder);
     return `https://img.vietqr.io/image/${encodeURIComponent(
       bank.bankCode,
-    )}-${encodeURIComponent(bank.accountNumber)}-compact1.png?${params.toString()}`;
+    )}-${encodeURIComponent(bank.accountNumber)}-compact2.png?${params.toString()}`;
   }
 
   private qrVars(
@@ -957,16 +975,12 @@ export class PrintTemplatesService {
     }
 
     const amt = Math.round(Number(amount || 0));
-    const url = this.generateVietQRUrl(
-      bank,
-      amt,
-      addInfo,
-      includeZeroAmount,
-    );
+    const url = this.generateVietQRUrl(bank, amt, addInfo, includeZeroAmount);
 
     return {
+      // Ảnh "print" là ảnh dọc có chữ bên trong → chỉnh cỡ bằng width, height:auto giữ tỉ lệ
       Ma_QR_Code: trustedHtml(
-        `<img src="${escapeHtml(url)}" alt="QR thanh toan" style="width:160px;height:160px;" />`,
+        `<img src="${escapeHtml(url)}" alt="QR thanh toan" style="width:180px;height:auto;" />`,
       ),
       Ten_Ngan_Hang_QR: bank.bankName || '',
       So_Tai_Khoan_QR: bank.accountNumber || '',

@@ -4,6 +4,7 @@ import {
   IsNumber,
   IsBoolean,
   IsArray,
+  IsInt,
 } from 'class-validator';
 import { Transform, Type } from 'class-transformer';
 
@@ -102,6 +103,39 @@ export class ProductsWithPricesQueryDto {
   @Transform(({ value }) => (value && value.trim() !== '' ? value : undefined))
   childName?: string;
 
+  // ── Multi-select (sidebar Thiết lập giá) ──
+  // Gửi dạng lặp key (?parentNames=A&parentNames=B). Một giá trị lẻ đến dưới
+  // dạng string → bọc thành mảng, KHÔNG tách theo dấu phẩy vì tên có thể chứa ",".
+  @IsOptional()
+  @IsArray()
+  @IsString({ each: true })
+  @Transform(({ value }) => toNameArray(value))
+  parentNames?: string[];
+
+  @IsOptional()
+  @IsArray()
+  @IsString({ each: true })
+  @Transform(({ value }) => toNameArray(value))
+  middleNames?: string[];
+
+  @IsOptional()
+  @IsArray()
+  @IsString({ each: true })
+  @Transform(({ value }) => toNameArray(value))
+  childNames?: string[];
+
+  @IsOptional()
+  @IsArray()
+  @IsInt({ each: true })
+  @Transform(({ value }) => {
+    if (value === undefined || value === null || value === '') return undefined;
+    const raw = Array.isArray(value) ? value : String(value).split(',');
+    return raw
+      .map((v) => Number(String(v).trim()))
+      .filter((n) => Number.isInteger(n));
+  })
+  tradeMarkIds?: number[];
+
   @IsOptional()
   @IsString()
   @Transform(({ value }) => (value && value.trim() !== '' ? value : undefined))
@@ -116,6 +150,13 @@ export class ProductsWithPricesQueryDto {
   @Type(() => Number)
   @IsNumber()
   limit?: number = 15;
+}
+
+function toNameArray(value: unknown): string[] | undefined {
+  if (value === undefined || value === null) return undefined;
+  const raw = Array.isArray(value) ? value : [value];
+  const names = raw.map((v) => String(v).trim()).filter(Boolean);
+  return names.length > 0 ? names : undefined;
 }
 
 export class ApplicablePriceBooksDto {

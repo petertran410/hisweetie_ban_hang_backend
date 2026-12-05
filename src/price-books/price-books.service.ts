@@ -1151,6 +1151,10 @@ export class PriceBooksService {
           parentName: query.parentName,
           middleName: query.middleName,
           childName: query.childName,
+          parentNames: query.parentNames,
+          middleNames: query.middleNames,
+          childNames: query.childNames,
+          tradeMarkIds: query.tradeMarkIds,
           stockStatus: query.stockStatus,
         },
       );
@@ -1202,6 +1206,10 @@ export class PriceBooksService {
       parentName?: string;
       middleName?: string;
       childName?: string;
+      parentNames?: string[];
+      middleNames?: string[];
+      childNames?: string[];
+      tradeMarkIds?: number[];
       stockStatus?: string;
     },
   ) {
@@ -1230,9 +1238,28 @@ export class PriceBooksService {
       }
     }
 
-    if (extraFilters?.parentName) where.parentName = extraFilters.parentName;
-    if (extraFilters?.middleName) where.middleName = extraFilters.middleName;
-    if (extraFilters?.childName) where.childName = extraFilters.childName;
+    // Gộp giá trị lẻ (URL cũ) + mảng (multi-select) → một điều kiện `in`.
+    const mergeNames = (single?: string, many?: string[]) => {
+      const all = [...(single ? [single] : []), ...(many || [])];
+      return all.length > 0 ? { in: Array.from(new Set(all)) } : undefined;
+    };
+    const parentFilter = mergeNames(
+      extraFilters?.parentName,
+      extraFilters?.parentNames,
+    );
+    const middleFilter = mergeNames(
+      extraFilters?.middleName,
+      extraFilters?.middleNames,
+    );
+    const childFilter = mergeNames(
+      extraFilters?.childName,
+      extraFilters?.childNames,
+    );
+    if (parentFilter) where.parentName = parentFilter;
+    if (middleFilter) where.middleName = middleFilter;
+    if (childFilter) where.childName = childFilter;
+    if (extraFilters?.tradeMarkIds && extraFilters.tradeMarkIds.length > 0)
+      where.tradeMarkId = { in: extraFilters.tradeMarkIds };
 
     if (extraFilters?.stockStatus === 'instock') {
       where.inventories = { some: { onHand: { gt: 0 } } };
