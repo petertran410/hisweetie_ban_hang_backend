@@ -889,9 +889,10 @@ describe('SmaxChatService', () => {
       expect(waitingOf(second).zlw1005).toEqual({ minutes: 120, since: at('08:00'), upset: false });
       expect(api.getMessages).toHaveBeenCalledTimes(2);
 
-      // "Bỏ qua" đúng tin đang chờ → hết báo; bỏ qua tin cũ hơn (khách đã nhắn tiếp) → vẫn báo
+      // "Bỏ qua" đúng tin đang chờ → hết báo (mốc lệch vài giây, vd bỏ qua từ app Olaz lấy giờ theo Zalo);
+      // bỏ qua tin cũ hơn (khách đã nhắn tiếp) → vẫn báo
       (service as any).prisma.auditLog.findMany = jest.fn().mockResolvedValue([
-        { entityId: `${PAGE}:zlw1001`, metadata: { since: at('08:30') } },
+        { entityId: `${PAGE}:zlw1001`, metadata: { since: new Date(new Date(at('08:30')).getTime() + 3_000).toISOString() } },
         { entityId: `${PAGE}:zlw1005`, metadata: { since: at('07:00') } },
       ]);
       const third = await service.recentChats(1);
@@ -1407,5 +1408,278 @@ describe('SmaxChatService', () => {
       service.sendMessage(5, actor, { pagePid: PAGE, contactId: 10, stickerId: '1', replyToPid: 'zlw1', confirmed: true }),
     ).rejects.toBeInstanceOf(BadRequestException);
     await expect(service.fetchZaloMedia('https://evil.com/a.jpg')).rejects.toBeInstanceOf(BadRequestException);
+  });
+  describe('threadMatch (client chat ngoài POS, vd Olaz)', () => {
+    const contact = (id: number, zaloId: string, customerId: number, pagePid: string | null = null, kind = 'user') => ({
+      id, kind, zaloId, pagePid, customer: { id: customerId, code: `KH${customerId}`, name: `Khách ${customerId}` },
+    });
+
+    it('Zalo cá nhân: khớp theo số Zalo, trả mọi khách gắn cùng hội thoại', async () => {
+      const { service } = makeService();
+      const prisma = (service as any).prisma;
+      prisma.customerZaloContact.findMany = jest.fn().mockResolvedValue([contact(11, '555', 5), contact(12, '555', 6)]);
+      prisma.leadConversation.findFirst = jest.fn().mockResolvedValue(null);
+      const r = await service.threadMatch(1, PAGE, 'zlw555');
+      expect(prisma.customerZaloContact.findMany.mock.calls[0][0].where).toEqual({ zaloId: '555' });
+      expect(r).toMatchObject({
+        zaloId: '555',
+        lead: null,
+        match: { type: 'linked', customer: { id: 5 }, contactId: 11, customers: [{ id: 5, contactId: 11 }, { id: 6, contactId: 12 }] },
+      });
+    });
+
+    it('chưa gắn: gợi ý theo mã KH trong tên nhóm, kèm lead của hội thoại', async () => {
+      const { service } = makeService();
+      const prisma = (service as any).prisma;
+      prisma.customerZaloContact.findMany = jest.fn().mockResolvedValue([]);
+      prisma.leadConversation.findFirst = jest.fn().mockResolvedValue({ lead: { id: 3, name: 'Lead A', status: 'new' } });
+      prisma.customer.findMany = jest.fn().mockResolvedValue([{ id: 9, code: 'KH009', name: 'Quán A' }]);
+      const r = await service.threadMatch(1, PAGE, 'zlw777', 'Nhóm đặt hàng kh009 - Quán A');
+      expect(prisma.customer.findMany.mock.calls[0][0].where).toEqual({ code: { in: ['KH009'] } });
+      expect(r.match).toEqual({ type: 'byCode', customer: { id: 9, code: 'KH009', name: 'Quán A' } });
+      expect(r.lead).toEqual({ id: 3, name: 'Lead A', status: 'new' });
+    });
+
+    it('kênh khác Zalo cá nhân: chỉ khớp ID lưu cho đúng trang', async () => {
+      const { service } = makeService();
+      const prisma = (service as any).prisma;
+      prisma.customerZaloContact.findMany = jest
+        .fn()
+        .mockResolvedValue([contact(21, 'fb123', 5, 'fbOTHER'), contact(22, 'fb123', 6, 'fbPAGE')]);
+      prisma.leadConversation.findFirst = jest.fn().mockResolvedValue(null);
+      const r = await service.threadMatch(1, 'fbPAGE', 'fb123');
+      expect(r.match).toMatchObject({ type: 'linked', customer: { id: 6 }, customers: [{ id: 6, contactId: 22 }] });
+    });
+
+    it('chưa gắn, chưa có lead: tự gắn như danh sách chat POS (autoLink) và báo autoLinked', async () => {
+      const { service } = makeService();
+      const prisma = (service as any).prisma;
+      prisma.customerZaloContact.findMany = jest.fn().mockResolvedValue([]);
+      prisma.leadConversation.findFirst = jest.fn().mockResolvedValue(null);
+      prisma.customer.findMany = jest.fn().mockResolvedValue([{ id: 9, code: 'KH009', name: 'Quán A' }]);
+      const autoLink = jest.fn().mockResolvedValue([contact(31, '777', 9, PAGE, 'group')]);
+      (service as any).autoLink = autoLink;
+      const r = await service.threadMatch(1, PAGE, 'zlw777', ' Nhóm KH009 - Quán A ', true);
+      expect(autoLink).toHaveBeenCalledWith(
+        1,
+        [expect.objectContaining({ tid: 'zlw777', pagePid: PAGE, name: 'Nhóm KH009 - Quán A', isGroup: true, isComment: false })],
+        [{ id: 9, code: 'KH009', name: 'Quán A' }],
+      );
+      expect(r).toMatchObject({ autoLinked: true, match: { type: 'linked', customer: { id: 9 }, contactId: 31 } });
+    });
+
+    it('không tự gắn khi đã gắn, đã có lead, hoặc thiếu tên; autoLink không chắc chắn → gợi ý', async () => {
+      const { service } = makeService();
+      const prisma = (service as any).prisma;
+      const autoLink = jest.fn().mockResolvedValue([]);
+      (service as any).autoLink = autoLink;
+      prisma.leadConversation.findFirst = jest.fn().mockResolvedValue(null);
+      prisma.customerZaloContact.findMany = jest.fn().mockResolvedValue([contact(11, '555', 5)]);
+      await expect(service.threadMatch(1, PAGE, 'zlw555', 'Khách A')).resolves.toMatchObject({ autoLinked: false });
+      prisma.customerZaloContact.findMany = jest.fn().mockResolvedValue([]);
+      prisma.leadConversation.findFirst = jest.fn().mockResolvedValue({ lead: { id: 3, name: 'L', status: 'new' } });
+      await service.threadMatch(1, PAGE, 'zlw556', 'Khách B');
+      prisma.leadConversation.findFirst = jest.fn().mockResolvedValue(null);
+      await service.threadMatch(1, PAGE, 'zlw557');
+      expect(autoLink).not.toHaveBeenCalled();
+      prisma.customer.findMany = jest.fn().mockResolvedValue([{ id: 9, code: 'KH009', name: 'Quán A' }]);
+      const r = await service.threadMatch(1, PAGE, 'zlw558', 'KH009 + KH010');
+      expect(autoLink).toHaveBeenCalledTimes(1);
+      expect(r).toMatchObject({ autoLinked: false, match: { type: 'byCode', customer: { id: 9 } } });
+    });
+
+    it('tên khớp đúng 1 cặp mã A1/A2 cùng gốc → tự gắn cả cặp; khác gốc mã thì không', async () => {
+      const { service, audit } = makeService();
+      const prisma = (service as any).prisma;
+      prisma.customerZaloContact.findMany = jest.fn().mockResolvedValue([]);
+      prisma.customerZaloContact.create = jest.fn(({ data }) => Promise.resolve({ id: 200 + data.customerId, ...data }));
+      prisma.leadConversation.findFirst = jest.fn().mockResolvedValue(null);
+      prisma.user.findUnique = jest.fn().mockResolvedValue({ name: 'Admin' });
+      prisma.customer.findUnique = jest.fn().mockResolvedValue({ id: 1 });
+      prisma.smaxMessage = { findMany: jest.fn().mockResolvedValue([]) };
+      prisma.auditLog.findMany = jest.fn().mockResolvedValue([]);
+      prisma.customer.findMany = jest.fn(({ where }) =>
+        Promise.resolve(
+          where.name?.contains
+            ? [
+                { id: 10, code: 'KH002453', name: 'NLPC Hưng Thưởng - Hưng Yên (Sale 1 - A1)' },
+                { id: 11, code: 'KH002453.1', name: 'NLPC Hưng Thưởng - Hưng Yên (Sale 2 - A2)' },
+                { id: 85, code: 'KH85', name: 'Mr Tí - Q1 (Sale 1)' },
+                { id: 86, code: 'KH86', name: 'Mr Tí - Q1 (Sale 2 - A2)' },
+              ]
+            : [],
+        ),
+      );
+
+      const r = await service.threadMatch(1, PAGE, 'zlw77010001', 'Diệp trà - NLPC Hưng Thưởng - Hưng Yên', true);
+      expect(r.autoLinked).toBe(true);
+      expect(r.match?.customers?.map((c: { id: number }) => c.id)).toEqual([10, 11]);
+      expect(prisma.customerZaloContact.create.mock.calls.map((c: any[]) => [c[0].data.customerId, c[0].data.kind, c[0].data.zaloId])).toEqual([
+        [10, 'group', '77010001'],
+        [11, 'group', '77010001'],
+      ]);
+      const logs = audit.create.mock.calls.filter((c: any[]) => c[0].actionCode === 'SMAX_AUTO_LINK');
+      expect(logs.map((c: any[]) => c[0].metadata.reason)).toEqual([
+        'tên trùng khít (bỏ "Diệp Trà", nhãn Sale), cặp mã A1/A2',
+        'tên trùng khít (bỏ "Diệp Trà", nhãn Sale), cặp mã A1/A2',
+      ]);
+
+      // 2 khách khác gốc mã (KH85 / KH86) → không chắc là 1 khách → không gắn
+      prisma.customerZaloContact.create.mockClear();
+      const other = await service.threadMatch(1, PAGE, 'zlw77020001', 'Mr Tí - Q1', true);
+      expect(other).toMatchObject({ autoLinked: false, match: null });
+      // Nhóm nội bộ không tự gắn, kể cả cặp A1/A2
+      const internal = await service.threadMatch(1, PAGE, 'zlw77030001', 'NLPC Hưng Thưởng - Hưng Yên (nội bộ)', true);
+      expect(internal.autoLinked).toBe(false);
+      expect(prisma.customerZaloContact.create).not.toHaveBeenCalled();
+    });
+
+    it('kênh không liên kết với user / tid sai → từ chối, không đọc khách', async () => {
+      const { service } = makeService();
+      const prisma = (service as any).prisma;
+      prisma.customerZaloContact.findMany = jest.fn();
+      await expect(service.threadMatch(1, 'zlwOTHER', 'zlw555')).rejects.toThrow('Kênh này không liên kết');
+      await expect(service.threadMatch(1, PAGE, 'not a tid!')).rejects.toThrow('Hội thoại không hợp lệ');
+      expect(prisma.customerZaloContact.findMany).not.toHaveBeenCalled();
+    });
+  });
+  describe('số Zalo cá nhân theo kênh (mỗi tài khoản Zalo thấy 1 số khác)', () => {
+    const OTHER = 'zlwBROKEN'; // kênh Zalo cá nhân khác, cũng liên kết với user 1
+
+    it('gửi tin / kết bạn / quét nhóm: số của kênh khác bị chặn, số cũ chưa rõ kênh vẫn dùng như trước', async () => {
+      const { service, api } = makeService();
+      const prisma = (service as any).prisma;
+      const mine = { id: 20, customerId: 5, kind: 'user', zaloId: '1111111', pagePid: PAGE };
+      const other = { id: 21, customerId: 5, kind: 'user', zaloId: '2222222', pagePid: OTHER };
+      prisma.customerZaloContact.findUnique = jest.fn(({ where }) =>
+        Promise.resolve([mine, other, contacts[0]].find((c) => c.id === where.id) ?? null),
+      );
+      await service.sendMessage(5, actor, { pagePid: PAGE, contactId: 20, text: 'a', confirmed: true });
+      await service.sendMessage(5, actor, { pagePid: PAGE, contactId: 10, text: 'b', confirmed: true }); // ID cũ (null)
+      expect(api.sendZaloweb.mock.calls.map((c: any[]) => c[1])).toEqual([{ uid: '1111111' }, { uid: '1239621715347596858' }]);
+      await expect(
+        service.sendMessage(5, actor, { pagePid: PAGE, contactId: 21, text: 'c', confirmed: true }),
+      ).rejects.toThrow('ID Zalo này của kênh khác');
+      expect(api.sendZaloweb).toHaveBeenCalledTimes(2);
+      await expect(service.friendAction(5, actor, { pagePid: PAGE, contactId: 21, action: 'request' })).rejects.toThrow(
+        'ID Zalo này của kênh khác',
+      );
+      expect(api.requestFriend).not.toHaveBeenCalled();
+
+      // Quét nhóm chung: lấy số của đúng kênh; chỉ có số kênh khác → báo tra SĐT trên kênh này
+      prisma.customerZaloContact.findMany = jest.fn().mockResolvedValue([other, mine]);
+      await service.scanSharedGroups(5, 1, PAGE, true);
+      expect(api.listGroupThreads).toHaveBeenCalled();
+      prisma.customerZaloContact.findMany = jest.fn().mockResolvedValue([other]);
+      await expect(service.scanSharedGroups(5, 1, PAGE, true)).rejects.toThrow('thuộc kênh khác');
+    });
+
+    it('gắn số Zalo cá nhân: ghi kèm kênh, mỗi kênh 1 số; số của kênh khác giữ nguyên', async () => {
+      const { service } = makeService();
+      const prisma = (service as any).prisma;
+      prisma.customer.findUnique = jest.fn().mockResolvedValue({ id: 5 });
+      prisma.customerZaloContact.create = jest.fn(({ data }) => Promise.resolve({ id: 99, ...data }));
+      prisma.customerZaloContact.update = jest.fn(({ where, data }) => Promise.resolve({ id: where.id, ...data }));
+      const saved = (rows: object[]) => (prisma.customerZaloContact.findMany = jest.fn().mockResolvedValue(rows));
+      const actorA = { id: 1, name: 'A' };
+
+      // Khách đã có số trên kênh khác → thêm dòng mới cho kênh này, không thay
+      saved([{ id: 30, kind: 'user', zaloId: '2222222', pagePid: OTHER }]);
+      await expect(service.createContact(5, actorA, { kind: 'user', zaloId: 'zlw1111111', pagePid: PAGE })).resolves.toMatchObject({
+        zaloId: '1111111',
+        pagePid: PAGE,
+      });
+      expect(prisma.customerZaloContact.update).not.toHaveBeenCalled();
+
+      // Cùng kênh → thay số của kênh đó
+      saved([{ id: 31, kind: 'user', zaloId: '3333333', pagePid: PAGE }]);
+      await service.createContact(5, actorA, { kind: 'user', zaloId: '1111111', pagePid: PAGE });
+      expect(prisma.customerZaloContact.update).toHaveBeenLastCalledWith({
+        where: { id: 31 },
+        data: { zaloId: '1111111', pagePid: PAGE, name: null },
+      });
+
+      // Chính số cũ chưa rõ kênh → ghi thêm kênh cho nó
+      saved([{ id: 32, kind: 'user', zaloId: '1111111', pagePid: null }]);
+      await service.createContact(5, actorA, { kind: 'user', zaloId: '1111111', pagePid: PAGE });
+      expect(prisma.customerZaloContact.update).toHaveBeenLastCalledWith({
+        where: { id: 32 },
+        data: { zaloId: '1111111', pagePid: PAGE, name: null },
+      });
+    });
+
+    it('khớp hội thoại / tự gắn: số chỉ khớp trên kênh của nó; khách có số ở kênh khác vẫn tự gắn được ở kênh này', async () => {
+      const { service, audit } = makeService();
+      const prisma = (service as any).prisma;
+      const other = { id: 41, kind: 'user', zaloId: '5555555', pagePid: OTHER, customer: { id: 5, code: 'KH5', name: 'Khách A' } };
+      prisma.customerZaloContact.findMany = jest.fn(({ where }) =>
+        Promise.resolve(where.customerId?.in ? [{ customerId: 5, zaloId: '7777777', pagePid: OTHER }] : where.zaloId === '5555555' ? [other] : []),
+      );
+      prisma.leadConversation.findFirst = jest.fn().mockResolvedValue(null);
+      // Số 5555555 của kênh khác: hội thoại zlw5555555 trên PAGE là người khác → không khớp
+      await expect(service.threadMatch(1, PAGE, 'zlw5555555')).resolves.toMatchObject({ match: null });
+      await expect(service.threadMatch(1, OTHER, 'zlw5555555')).resolves.toMatchObject({ match: { type: 'linked', customer: { id: 5 } } });
+
+      // Tự gắn chat 1-1 trên PAGE: khách A chỉ có số ở kênh khác → vẫn gắn số của PAGE
+      prisma.customerZaloContact.create = jest.fn(({ data }) => Promise.resolve({ id: 100, ...data }));
+      prisma.customer.findUnique = jest.fn().mockResolvedValue({ id: 5 });
+      prisma.customer.findMany = jest.fn(({ where }) =>
+        Promise.resolve(where.name?.in ? [{ id: 5, code: 'KH5', name: 'Khách A' }] : []),
+      );
+      prisma.smaxMessage = { findMany: jest.fn().mockResolvedValue([]) };
+      prisma.auditLog.findMany = jest.fn().mockResolvedValue([]);
+      prisma.user.findUnique = jest.fn().mockResolvedValue({ name: 'Admin' });
+      const r = await service.threadMatch(1, PAGE, 'zlw88888888', 'Khách A');
+      expect(r.autoLinked).toBe(true);
+      expect(prisma.customerZaloContact.create.mock.calls[0][0].data).toMatchObject({
+        customerId: 5,
+        kind: 'user',
+        zaloId: '88888888',
+        pagePid: PAGE,
+      });
+      expect(audit.create).toHaveBeenCalledWith(expect.objectContaining({ actionCode: 'SMAX_AUTO_LINK' }));
+    });
+
+    it('getContext trả mọi số cá nhân kèm tên kênh (giữ `user` cho client cũ)', async () => {
+      const { service } = makeService();
+      const prisma = (service as any).prisma;
+      prisma.smaxChannelUser.findMany = jest.fn().mockResolvedValue([]);
+      prisma.order = { findMany: jest.fn().mockResolvedValue([]) };
+      prisma.invoice.findMany = jest.fn().mockResolvedValue([]);
+      prisma.customerZaloContact.findMany = jest.fn().mockResolvedValue([]);
+      prisma.customer.findUnique = jest.fn().mockResolvedValue({
+        id: 5, code: 'KH5', name: 'Khách', contactNumber: null, phone: null, totalDebt: 0, debtPolicy: null,
+        zaloContacts: [
+          { id: 50, customerId: 5, kind: 'user', zaloId: '1111111', pagePid: PAGE },
+          { id: 51, customerId: 5, kind: 'user', zaloId: '2222222', pagePid: null },
+        ],
+      });
+      const ctx = await service.getContext(5, actor);
+      expect(ctx.contacts.user).toMatchObject({ id: 50 });
+      expect(ctx.contacts.users.map((u: any) => [u.id, u.pageName])).toEqual([
+        [50, 'Diệp Trà Cs'],
+        [51, null],
+      ]);
+    });
+  });
+  it('waitSkips: hội thoại đã "Bỏ qua" của kênh (mốc mới nhất mỗi hội thoại); kênh không liên kết → từ chối', async () => {
+    const { service } = makeService();
+    const prisma = (service as any).prisma;
+    prisma.auditLog.findMany = jest.fn().mockResolvedValue([
+      { entityId: `${PAGE}:zlw1`, metadata: { since: '2026-12-05T01:00:00.000Z' }, createdAt: new Date('2026-12-05T02:00:00Z') },
+      { entityId: `${PAGE}:zlw1`, metadata: { since: '2026-12-05T03:00:00.000Z' }, createdAt: new Date('2026-12-05T04:00:00Z') },
+      { entityId: `${PAGE}:zlw2`, metadata: { since: '2026-12-05T05:00:00.000Z' }, createdAt: new Date('2026-12-05T06:00:00Z') },
+      { entityId: `${PAGE}:zlw3`, metadata: null, createdAt: new Date('2026-12-05T06:00:00Z') },
+    ]);
+    const r = await service.waitSkips(1, PAGE);
+    expect(prisma.auditLog.findMany.mock.calls[0][0].where).toMatchObject({
+      actionCode: 'SMAX_WAIT_SKIP',
+      entityId: { startsWith: `${PAGE}:` },
+    });
+    expect(r.skips.map((x: any) => [x.tid, x.since])).toEqual([
+      ['zlw1', '2026-12-05T03:00:00.000Z'],
+      ['zlw2', '2026-12-05T05:00:00.000Z'],
+    ]);
+    await expect(service.waitSkips(1, 'zlwOTHER')).rejects.toThrow('Kênh này không liên kết');
   });
 });

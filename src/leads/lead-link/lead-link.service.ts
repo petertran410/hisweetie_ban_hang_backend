@@ -98,7 +98,8 @@ export class LeadLinkService {
           })
         : Promise.resolve([] as Brief[]);
     const [zalo, conv, phone, thread] = await Promise.all([
-      uids.length ? byContact({ zaloId: { in: uids }, pagePid: null }) : Promise.resolve([] as Brief[]),
+      // Số Zalo khác nhau theo tài khoản nên trùng số = cùng người trên cùng tài khoản: khớp mọi kênh đã ghi
+      uids.length ? byContact({ zaloId: { in: uids } }) : Promise.resolve([] as Brief[]),
       others.length
         ? byContact({ OR: others.map((c) => ({ zaloId: c.tid, pagePid: c.pagePid })) })
         : Promise.resolve([] as Brief[]),
@@ -143,7 +144,8 @@ export class LeadLinkService {
     actor: LinkActor,
   ) {
     if (contact.kind !== 'user') return null;
-    const zalo = /^\d+$/.test(contact.zaloId) && !contact.pagePid;
+    // Số Zalo cá nhân (có thể kèm kênh thấy số đó); không phải số = tid hội thoại kênh khác
+    const zalo = /^\d+$/.test(contact.zaloId);
     const leads = await this.prisma.lead.findMany({
       where: {
         customerId: null,
@@ -155,7 +157,11 @@ export class LeadLinkService {
                 {
                   OR: [
                     { zaloUid: contact.zaloId },
-                    { conversations: { some: { tid: `zlw${contact.zaloId}`, isGroup: false } } },
+                    {
+                      conversations: {
+                        some: { tid: `zlw${contact.zaloId}`, isGroup: false, pagePid: contact.pagePid ?? undefined },
+                      },
+                    },
                   ],
                 },
               ],
@@ -194,13 +200,14 @@ export class LeadLinkService {
     for (const c of lead.conversations) {
       const zalo = ZALOWEB_TID.exec(c.tid);
       const data = zalo
-        ? // ID nhóm Zalo khác nhau theo tài khoản → nhóm ghi kèm kênh
-          { kind: c.isGroup ? 'group' : 'user', zaloId: zalo[1], pagePid: c.isGroup ? c.pagePid : null }
+        ? // Số Zalo (người / nhóm) khác nhau theo tài khoản → ghi kèm kênh
+          { kind: c.isGroup ? 'group' : 'user', zaloId: zalo[1], pagePid: c.pagePid }
         : { kind: 'user', zaloId: c.tid, pagePid: c.pagePid };
-      // Không ghi đè ID Zalo cá nhân / hội thoại cùng kênh khách đã có
+      // Không ghi đè ID Zalo cá nhân / hội thoại cùng kênh khách đã có (số cũ chưa rõ kênh: coi như đã có)
       const taken = existing.some((e) =>
         data.kind === 'user'
-          ? e.kind === 'user' && (zalo ? /^\d+$/.test(e.zaloId) : e.pagePid === c.pagePid)
+          ? e.kind === 'user' &&
+            (zalo ? /^\d+$/.test(e.zaloId) && (!e.pagePid || e.pagePid === c.pagePid) : e.pagePid === c.pagePid)
           : e.kind === 'group' && e.zaloId === data.zaloId,
       );
       if (taken) continue;
