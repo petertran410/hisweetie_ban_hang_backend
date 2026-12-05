@@ -799,6 +799,25 @@ describe('LeadsService', () => {
     expect(await link.linkByContact(5, { kind: 'group', zaloId: '1', pagePid: null }, CSKH)).toBeNull();
   });
 
+  it('số Zalo cá nhân ghi kèm kênh (mỗi tài khoản Zalo thấy 1 số khác): vẫn khớp / gắn lead theo số', async () => {
+    const { prisma } = makeService();
+    const link = new LeadLinkService(prisma, { create: jest.fn() } as any);
+    // Khách vừa được gắn số của kênh zlwA → lead có cùng số / hội thoại 1-1 trên zlwA tự gắn
+    prisma.lead.findMany.mockResolvedValue([{ id: 21 }]);
+    prisma.customer.findUnique.mockResolvedValue({ id: 5, code: 'KH5', name: 'Ms Kim Duyên' });
+    await link.linkByContact(5, { kind: 'user', zaloId: '8676', pagePid: 'zlwA' }, CSKH);
+    const where = JSON.stringify(prisma.lead.findMany.mock.calls[0][0].where);
+    expect(where).toContain('"zaloUid":"8676"');
+    expect(where).toContain('"tid":"zlw8676","isGroup":false,"pagePid":"zlwA"');
+
+    // candidates: số đã lưu kèm kênh vẫn khớp theo số
+    prisma.customerZaloContact.findMany.mockClear();
+    prisma.customerZaloContact.findMany.mockResolvedValue([{ customer: { id: 5, code: 'KH5', name: 'A' } }]);
+    const out = await link.candidates({ ...baseLead, zaloUid: '8676', conversations: [] });
+    expect(prisma.customerZaloContact.findMany.mock.calls[0][0].where).toEqual({ kind: 'user', zaloId: { in: ['8676'] } });
+    expect(out[0]).toMatchObject({ id: 5, reason: 'zalo', auto: true });
+  });
+
   it('handover: lưu hội thoại Zalo của Sale với khách làm kênh kết nối của lead', async () => {
     const { service, prisma } = makeService();
     await service.handover(7, HANDOVER, CSKH);

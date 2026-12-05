@@ -58,12 +58,32 @@ describe('MobileAuthController (iOS app)', () => {
     const sessionService = {
       revokeOwnSession: jest.fn().mockResolvedValue(true),
     };
+    const handoffService = {
+      start: jest.fn().mockReturnValue({
+        code: 'handoff-code',
+        redirectUri: 'http://127.0.0.1:53111/callback',
+        expiresIn: 120,
+      }),
+      exchange: jest.fn().mockResolvedValue({
+        accessToken: 'at4',
+        expiresIn: 900,
+        refresh,
+        user: { id: 7 },
+      }),
+    };
     const controller = new MobileAuthController(
       authService as any,
       larkAuthService as any,
       sessionService as any,
+      handoffService as any,
     );
-    return { controller, authService, larkAuthService, sessionService };
+    return {
+      controller,
+      authService,
+      larkAuthService,
+      sessionService,
+      handoffService,
+    };
   };
 
   it('login works without Origin/cookies and returns the refresh token in the body', async () => {
@@ -253,5 +273,46 @@ describe('MobileAuthController (iOS app)', () => {
       accessToken: 'at3',
       refreshToken: 'raw-refresh-token',
     });
+  });
+  it('handoff start passes the signed-in user to the service', () => {
+    const { controller, handoffService } = setup();
+    const input = {
+      codeChallenge: 'x'.repeat(43),
+      redirectUri: 'http://127.0.0.1:53111/callback',
+    };
+    const body = controller.startHandoff(input, {
+      ...makeReq(),
+      user: { id: 7 },
+    } as any);
+    expect(handoffService.start).toHaveBeenCalledWith(7, input);
+    expect(body).toMatchObject({ code: 'handoff-code' });
+  });
+
+  it('handoff exchange returns the refresh token in the body', async () => {
+    const { controller, handoffService } = setup();
+    const body = await controller.exchangeHandoff(
+      { code: 'c', codeVerifier: 'v' },
+      makeReq(),
+    );
+    expect(handoffService.exchange).toHaveBeenCalledWith(
+      'c',
+      'v',
+      expect.objectContaining({ deviceId: DEVICE, userAgent: APP_UA }),
+    );
+    expect(body).toMatchObject({
+      accessToken: 'at4',
+      refreshToken: 'raw-refresh-token',
+    });
+  });
+
+  it('handoff exchange refuses a request without a device id before using the code', async () => {
+    const { controller, handoffService } = setup();
+    await expect(
+      controller.exchangeHandoff(
+        { code: 'c', codeVerifier: 'v' },
+        makeReq({ 'x-device-id': '' }),
+      ),
+    ).rejects.toBeInstanceOf(BadRequestException);
+    expect(handoffService.exchange).not.toHaveBeenCalled();
   });
 });

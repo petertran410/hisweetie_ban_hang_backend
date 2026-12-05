@@ -4,6 +4,7 @@ import { PassportModule } from '@nestjs/passport';
 import { ConfigModule, ConfigService } from '@nestjs/config';
 import { AuthController } from './auth.controller';
 import { MobileAuthController } from './mobile/mobile-auth.controller';
+import { MobileHandoffService } from './mobile/mobile-handoff.service';
 import { AuthService } from './auth.service';
 import { LarkAuthService } from './lark-auth.service';
 import { FinanceAccessService } from './finance-access.service';
@@ -54,6 +55,7 @@ import { AuditLogsModule } from '../audit-logs/audit-logs.module';
   providers: [
     AuthService,
     LarkAuthService,
+    MobileHandoffService,
     JwtStrategy,
     FinanceAccessService,
     LoginAttemptsService,

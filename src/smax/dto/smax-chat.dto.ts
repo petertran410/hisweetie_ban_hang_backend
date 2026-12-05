@@ -406,6 +406,29 @@ export class ThreadQueryDto {
   isGroup?: string;
 }
 
+/** Tra khách POS của 1 hội thoại (client chat ngoài POS, vd app Olaz). */
+export class ThreadMatchQueryDto {
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(80)
+  pagePid: string;
+
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(80)
+  tid: string;
+
+  // Tên hội thoại: tự gắn / gợi ý khách theo mã KH… hoặc tên (như danh sách chat POS)
+  @IsOptional()
+  @IsString()
+  @MaxLength(255)
+  name?: string;
+
+  @IsOptional()
+  @IsIn(['true', 'false'])
+  isGroup?: string;
+}
+
 export class MediaQueryDto {
   @IsString()
   @IsNotEmpty()
