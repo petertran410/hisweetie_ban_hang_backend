@@ -7,9 +7,9 @@ import { Prisma } from '@prisma/client';
 import { AnalyticsPrismaService } from './analytics-prisma.service';
 import {
   AnalyticsReportsService,
+  lakeLineTotal,
+  posLineTotal,
   rangeDaysJoin,
-  ACTIVE_CUSTOMER,
-  ACTIVE_PRODUCT,
   notExcludedSeller,
   RETURN_COUNTED_STATUS,
 } from '../analytics-reports.service';
@@ -308,8 +308,8 @@ export class AnalyticsKhachHangDlclService {
     >(Prisma.sql`
       WITH ${ctes}
       SELECT COALESCE(x.customer_code, '') AS code, x.category, x.product_name AS product,
-             COALESCE(SUM(x.quantity), 0)::float8 AS v
-      FROM ln x
+             COALESCE(SUM(x.qty_net), 0)::float8 AS v
+      FROM lnq x
       GROUP BY 1, 2, 3`);
 
     const matchers = selected.map((d) => {
@@ -955,8 +955,10 @@ export class AnalyticsKhachHangDlclService {
   private async ctes(
     q: AnalyticsDlclQueryDto,
     dateCond: Prisma.Sql,
-    o: CteOpts,
+    opts: CteOpts,
   ): Promise<Prisma.Sql> {
+    // Luôn dựng phiếu trả (rt): Sản lượng = sản lượng thuần (bán có tiền − trả có tiền) ở mọi trang.
+    const o: CteOpts = { ...opts, returns: true };
     // Bộ lọc Người đại diện: cần bảng dl_rep (khách → người đại diện) dù trang không hiện cột này.
     const repSel = (q.representatives ?? []).filter(Boolean);
     const repsOn = !!o.reps || repSel.length > 0;
@@ -1051,9 +1053,9 @@ export class AnalyticsKhachHangDlclService {
                  COALESCE(rd."invoiceId", ro."invoiceId") AS invoice_id
           FROM return_orders ro
           JOIN return_order_details rd ON rd."returnOrderId" = ro.id
-          JOIN customers c ON c.id = ro."customerId" AND c."isActive"
+          JOIN customers c ON c.id = ro."customerId"
           LEFT JOIN products p ON p.id = rd."productId"
-          WHERE ro.status IN (${retStatus}) AND ${ACTIVE_PRODUCT}
+          WHERE ro.status IN (${retStatus})
         ) x
         WHERE ${dateCond}
           AND (x.invoice_id IS NULL OR x.invoice_id IN (SELECT id FROM inv_all WHERE is_new))
@@ -1118,11 +1120,10 @@ export class AnalyticsKhachHangDlclService {
                x.discount, x.lines_total,
                od."productCode" AS product_code,
                COALESCE(od.quantity, 0)::float8, COALESCE(od.price, 0)::float8, COALESCE(od.discount, 0)::float8,
-               (COALESCE(od.quantity, 0) * COALESCE(od.price, 0) - COALESCE(od.quantity, 0) * COALESCE(od.discount, 0))::float8
+               ${lakeLineTotal(Prisma.sql`od`)}
         FROM data_lake.invoice_detail od
         JOIN inv x ON NOT x.is_new AND x.code = od."invoiceCode"
-        LEFT JOIN products p ON p.code = od."productCode"
-        WHERE ${ACTIVE_PRODUCT}`
+        LEFT JOIN products p ON p.code = od."productCode"`
       : Prisma.empty;
 
     return Prisma.sql`
@@ -1149,11 +1150,10 @@ export class AnalyticsKhachHangDlclService {
                p.code AS product_code,
                COALESCE(d.quantity, 0)::float8 AS quantity, COALESCE(d.price, 0)::float8 AS price,
                COALESCE(d.discount, 0)::float8 AS discount,
-               (COALESCE(d.quantity, 0) * COALESCE(d.price, 0) - COALESCE(d.quantity, 0) * COALESCE(d.discount, 0))::float8 AS sub_total
+               ${posLineTotal(Prisma.sql`d`)} AS sub_total
         FROM invoice_details d
         JOIN inv x ON x.is_new AND x.id = d."invoiceId"
         LEFT JOIN products p ON p.id = d."productId"
-        WHERE ${ACTIVE_PRODUCT}
         ${oldLines}
       ),
       ln AS (
@@ -1161,16 +1161,30 @@ export class AnalyticsKhachHangDlclService {
                l.customer_type, l.is_vip, l.rep, l.product_code, pn.name AS product_name,
                pr.product_type, pr.brand, pr.category,
                ROUND(l.quantity)::float8 AS quantity, ROUND(l.price)::float8 AS price,
-               ROUND(l.discount)::float8 AS discount, ROUND(l.sub_total)::float8 AS sub_total,
+               ROUND(l.discount)::float8 AS discount, ROUND(l.sub_total::numeric)::float8 AS sub_total,
                (ROUND(l.quantity) * COALESCE(pn.base_price, 0))::float8 AS general_amount,
                -- Giảm giá hóa đơn chia theo tiền hàng (lines_total = mọi dòng của hóa đơn, như sổ bán hàng).
-               (CASE WHEN l.lines_total > 0 THEN l.inv_discount * ROUND(l.sub_total) / l.lines_total ELSE 0 END)::float8 AS disc_alloc
+               (CASE WHEN l.lines_total > 0 THEN l.inv_discount * ROUND(l.sub_total::numeric) / l.lines_total ELSE 0 END)::float8 AS disc_alloc,
+               -- Sản lượng thuần: chỉ dòng có tiền (dòng 0 đồng = hàng tặng, không tính).
+               (CASE WHEN l.ok AND ROUND(l.sub_total::numeric) <> 0 THEN ROUND(l.quantity) ELSE 0 END)::float8 AS qty_net
         FROM dl_raw l
         LEFT JOIN prod pr ON pr.code = l.product_code
         LEFT JOIN dl_pname pn ON pn.code = l.product_code
         ${q.productPhase ? Prisma.sql`LEFT JOIN dl_phase ph ON ph.code = l.product_code` : Prisma.empty}
         WHERE true ${lineAnd}
-      )${rtCte}`;
+      )${rtCte},
+      -- Dòng bán + dòng trả có tiền (ok = false, không tiền, qty_net âm): nguồn của cube cấp dòng.
+      lnq AS (
+        SELECT code, d, ok, inv_total, customer_code, customer_name, parent_name, customer_type,
+               is_vip, rep, product_code, product_name, product_type, brand, category, quantity,
+               price, discount, sub_total, general_amount, disc_alloc, qty_net
+        FROM ln
+        UNION ALL
+        SELECT return_code, d, false, 0::float8, customer_code, customer_name, parent_name, customer_type,
+               is_vip, rep, product_code, product_name, product_type, brand, category, 0::float8,
+               0::float8, 0::float8, 0::float8, 0::float8, 0::float8, (-quantity)::float8
+        FROM rt WHERE amount <> 0
+      )`;
   }
 
   /**
@@ -1184,9 +1198,8 @@ export class AnalyticsKhachHangDlclService {
         SELECT od."productCode", (o."purchaseDate" + interval '7 hour')::date
         FROM data_lake.invoice_detail od
         JOIN data_lake.invoice o ON o.code = od."invoiceCode"
-        JOIN customers c ON c.code = o."customerCode" AND c."isActive"
-        WHERE o.status <> 2 AND NOT EXISTS (SELECT 1 FROM dl_internal di WHERE di.code = c.code)
-          AND od."productCode" NOT IN (SELECT code FROM products WHERE NOT "isActive")`
+        JOIN customers c ON c.code = o."customerCode"
+        WHERE o.status <> 2 AND NOT EXISTS (SELECT 1 FROM dl_internal di WHERE di.code = c.code)`
       : Prisma.empty;
     return Prisma.sql`
       -- Khách nội bộ: Cấu hình › Loại trừ nội bộ (cùng danh sách với sổ bán hàng).
@@ -1199,8 +1212,8 @@ export class AnalyticsKhachHangDlclService {
           SELECT p.code AS product_code, (i."purchaseDate" + interval '7 hour')::date AS d
           FROM invoice_details dd
           JOIN invoices i ON i.id = dd."invoiceId"
-          JOIN products p ON p.id = dd."productId" AND p."isActive"
-          JOIN customers c ON c.id = i."customerId" AND c."isActive"
+          JOIN products p ON p.id = dd."productId"
+          JOIN customers c ON c.id = i."customerId"
           WHERE i.status <> 2 AND ${notExcludedSeller(Prisma.raw('i."soldById"'))}
             AND NOT EXISTS (SELECT 1 FROM dl_internal di WHERE di.code = c.code)
           ${old}
@@ -1248,7 +1261,7 @@ export class AnalyticsKhachHangDlclService {
       return Prisma.sql`(
         SELECT ${idx}::int AS part, b.k AS bucket, ${Prisma.join(sel)}, ${this.metricsSql(sp.src, sp.need)}
         FROM (SELECT x.*${inner.length ? Prisma.sql`, ${Prisma.join(inner)}` : Prisma.empty}
-              FROM ${Prisma.raw(sp.src === 'line' ? 'ln' : sp.src === 'ret' ? 'rt' : 'inv')} x) x
+              FROM ${Prisma.raw(sp.src === 'line' ? 'lnq' : sp.src === 'ret' ? 'rt' : 'inv')} x) x
         ${rangeDaysJoin(values, Prisma.raw('x.d'), 'b')}
         ${sp.where ? Prisma.sql`WHERE ${sp.where}` : Prisma.empty}
         GROUP BY GROUPING SETS (${sets}))`;
@@ -1296,7 +1309,7 @@ export class AnalyticsKhachHangDlclService {
     if (src === 'ret') {
       return Prisma.sql`
         COALESCE(SUM(x.amount), 0)::float8 AS amount, 0::int AS orders, 0::int AS customers,
-        COALESCE(SUM(x.quantity), 0)::float8 AS quantity, 0::float8 AS general`;
+        COALESCE(SUM(x.quantity) FILTER (WHERE x.amount <> 0), 0)::float8 AS quantity, 0::float8 AS general`;
     }
     if (src === 'inv') {
       return Prisma.sql`
@@ -1309,7 +1322,7 @@ export class AnalyticsKhachHangDlclService {
       COALESCE(SUM(x.sub_total) FILTER (WHERE x.ok), 0)::float8 AS amount,
       ${cnt(need.orders, Prisma.sql`x.code`)} AS orders,
       ${cnt(need.customers, Prisma.sql`COALESCE(x.customer_code, ${BLANK})`)} AS customers,
-      COALESCE(SUM(x.quantity), 0)::float8 AS quantity,
+      COALESCE(SUM(x.qty_net), 0)::float8 AS quantity,
       COALESCE(SUM(x.general_amount) FILTER (WHERE x.ok), 0)::float8 AS general`;
   }
 
@@ -1572,12 +1585,12 @@ export class AnalyticsKhachHangDlclService {
   ): Prisma.Sql {
     const order: Record<DlclMetric, Prisma.Sql> = {
       amount: Prisma.sql`COALESCE(SUM(x.sub_total) FILTER (WHERE x.ok), 0)`,
-      quantity: Prisma.sql`COALESCE(SUM(x.quantity), 0)`,
+      quantity: Prisma.sql`COALESCE(SUM(x.qty_net), 0)`,
       orders: Prisma.sql`COUNT(DISTINCT (x.code) COLLATE "C") FILTER (WHERE x.ok)`,
       customers: Prisma.sql`COUNT(DISTINCT (COALESCE(x.customer_code, ${BLANK})) COLLATE "C") FILTER (WHERE x.ok)`,
     };
     return Prisma.sql`x.product_name IN (
-      SELECT x.product_name FROM ln x
+      SELECT x.product_name FROM lnq x
       WHERE ${this.base.periodCond(p)} AND x.product_name IS NOT NULL
       GROUP BY x.product_name ORDER BY ${order[metric]} DESC LIMIT ${n})`;
   }
@@ -1614,7 +1627,7 @@ export class AnalyticsKhachHangDlclService {
         UNION ALL
         SELECT c.code, (o."purchaseDate" + interval '7 hour')::date
         FROM data_lake.invoice o LEFT JOIN customers c ON c.code = o."customerCode"
-        WHERE o.status <> 2 AND ${ACTIVE_CUSTOMER}`
+        WHERE o.status <> 2`
       : Prisma.empty;
     const rows = await this.base.q<
       { key: string | null; g: number; n: number }[]
@@ -1624,7 +1637,7 @@ export class AnalyticsKhachHangDlclService {
       nc_all AS (
         SELECT c.code AS customer_code, (i."purchaseDate" + interval '7 hour')::date AS d
         FROM invoices i LEFT JOIN customers c ON c.id = i."customerId"
-        WHERE i.status <> 2 AND ${notExcludedSeller(Prisma.raw('i."soldById"'))} AND ${ACTIVE_CUSTOMER}
+        WHERE i.status <> 2 AND ${notExcludedSeller(Prisma.raw('i."soldById"'))}
         ${oldAll}
       ),
       nc_cust AS (

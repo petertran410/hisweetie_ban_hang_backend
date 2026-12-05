@@ -19,6 +19,7 @@ import {
   groupByMsgPid,
 } from '../rules/rule-engine';
 import { BURST_SETTLE_MS } from '../rules/burst';
+import { runExclusive, LOCK_TTL_SHORT } from '../../redis/redis.service';
 
 /** Giữ job tối đa chừng này; worker chết giữa chừng thì lượt sau lấy lại. */
 export const LEASE_MS = 5 * 60_000;
@@ -64,6 +65,12 @@ export class IntelWorkerService {
   ) {}
 
   @Interval(15_000)
+  tickScheduled() {
+    return runExclusive('message-intel-worker', LOCK_TTL_SHORT, () =>
+      this.tick(),
+    );
+  }
+
   async tick() {
     const cfg = intelConfig();
     if (!cfg.enabled || this.running) return;

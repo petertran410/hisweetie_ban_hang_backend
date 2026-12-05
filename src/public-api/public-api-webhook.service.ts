@@ -14,6 +14,7 @@ import {
   decryptSecret,
   encryptSecret,
 } from './public-api-crypto.util';
+import { runExclusive, LOCK_TTL_SHORT } from '../redis/redis.service';
 
 /** KiotViet yêu cầu endpoint của đối tác phản hồi trong 5 giây. */
 const DELIVERY_TIMEOUT_MS = 5000;
@@ -158,6 +159,12 @@ export class PublicApiWebhookService {
    * báo trễ tối đa bằng chu kỳ chạy.
    */
   @Cron(CronExpression.EVERY_MINUTE)
+  dispatchPendingScheduled() {
+    return runExclusive('public-api-webhook-dispatch', LOCK_TTL_SHORT, () =>
+      this.dispatchPending(),
+    );
+  }
+
   async dispatchPending() {
     const workerId = `${process.env.HOSTNAME || 'worker'}:${process.pid}`;
     const leaseCutoff = new Date(Date.now() - LEASE_MINUTES * 60 * 1000);

@@ -5,7 +5,10 @@ import {
 } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { AnalyticsPrismaService } from './analytics-prisma.service';
-import { AnalyticsReportsService } from '../analytics-reports.service';
+import {
+  AnalyticsReportsService,
+  posLineTotal,
+} from '../analytics-reports.service';
 import {
   VISUAL_GROUP_EXPR,
   visualGroupLateral,
@@ -880,7 +883,7 @@ export class AnalyticsMuaHangService {
         SELECT COALESCE(cm.to_code, p.code) AS code,
                (i."purchaseDate" + interval '7 hour')::date AS d,
                d.quantity::float8 AS qty,
-               (d.quantity * (d.price - d.discount))::float8 AS amount
+               ${posLineTotal(Prisma.sql`d`)} AS amount
         FROM invoice_details d
         JOIN invoices i ON i.id = d."invoiceId"
         ${branchJoin}

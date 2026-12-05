@@ -96,7 +96,13 @@ describe('InvoicesService.exportDetail: cột Giá vốn', () => {
       ['productCode', 'quantity', 'costPrice', 'unitPrice'],
       true,
     );
-    expect(header).toEqual(['STT', 'Mã hàng', 'Số lượng', 'Giá vốn', 'Đơn giá']);
+    expect(header).toEqual([
+      'STT',
+      'Mã hàng',
+      'Số lượng',
+      'Giá vốn',
+      'Đơn giá',
+    ]);
     const cost = Object.fromEntries(body.map((r) => [r[1], r[3]]));
     expect(cost).toEqual({
       SP10: 110, // (2×100 + 1×130) / 3 từ thẻ kho

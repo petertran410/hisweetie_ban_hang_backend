@@ -164,6 +164,53 @@ const KEY_SALE_PIC: Record<string, string> = {
 };
 
 /** Điều kiện cố định theo phạm vi biểu đồ (alias x = kd_inv, kc = kd_cust; pr = prod). */
+/**
+ * Cột của kd_line theo thứ tự (kd_inv x.* + cột dòng hàng + qty_net). kd_ret có đủ các cột này
+ * để ghép vào kd_lineq (UNION theo danh sách cột, không theo vị trí).
+ */
+const KD_LINE_COLS = [
+  'id',
+  'code',
+  'd',
+  'total',
+  'ok',
+  'is_new',
+  'customer_code',
+  'parent_name',
+  'customer_type',
+  'is_vip',
+  'region',
+  'customer_name',
+  'province',
+  'debt',
+  'groups',
+  'sale_pic',
+  'cust_team',
+  'is_key',
+  'is_key_vip',
+  'dlcl_lermao',
+  'dlcl_boduo',
+  'dlcl_ph',
+  'last_d',
+  'sale_admin_pic',
+  'seller_name',
+  'team_name',
+  'is_new_cust',
+  'product_code',
+  'product_name',
+  'convert_qty',
+  'quantity',
+  'sub_total',
+  'product_type',
+  'brand',
+  'category',
+  'group2026',
+  'visual_group',
+  'jam_flavor',
+  'jam_brand',
+  'qty_net',
+].join(', ');
+
 const SCOPE_CUSTOMER: Record<string, string> = {
   keyLermao: 'kc.dlcl_lermao',
   vip: 'x.is_vip',
@@ -263,7 +310,10 @@ export class AnalyticsKinhDoanhService {
     dateCond: Prisma.Sql,
     opts: CteOpts = {},
   ): Promise<Prisma.Sql> {
-    const base = await this.base.baseCtes(q, dateCond, { ledger: true });
+    const base = await this.base.baseCtes(q, dateCond, {
+      ledger: true,
+      returns: true,
+    });
     const lake = await this.base.dataLakeReady();
 
     const custConds: Prisma.Sql[] = [];
@@ -280,6 +330,7 @@ export class AnalyticsKinhDoanhService {
       : Prisma.empty;
 
     const prodAnd = this.prodConds(q, Prisma.raw('l.product_code'));
+    const prodAndRet = this.prodConds(q, Prisma.raw('x.product_code'));
 
     const lastCtes = opts.needLast ? this.lastCte(lake) : Prisma.empty;
 
@@ -377,13 +428,40 @@ export class AnalyticsKinhDoanhService {
         SELECT x.*, l.product_code, kp.name AS product_name, kp.convert_qty,
                ROUND(l.quantity)::float8 AS quantity, ROUND(l.sub_total)::float8 AS sub_total,
                pr.product_type, pr.brand, pr.category, pr.group2026, pr.visual_group,
-               jf.jam_flavor, jf.brand AS jam_brand
+               jf.jam_flavor, jf.brand AS jam_brand,
+               -- Sản lượng thuần: chỉ dòng có tiền (dòng 0 đồng = hàng tặng, không tính).
+               (CASE WHEN x.ok AND ROUND(l.sub_total) <> 0 THEN ROUND(l.quantity) ELSE 0 END)::float8 AS qty_net
         FROM line_raw l
         JOIN kd_inv x ON x.code = l.code
         LEFT JOIN prod pr ON pr.code = l.product_code
         LEFT JOIN kd_prod kp ON kp.code = l.product_code
         LEFT JOIN analytics_kd_jam_flavors jf ON jf.product_code = l.product_code
         WHERE true ${prodAnd}
+      ),
+      -- Dòng trả có tiền theo khuôn kd_line: qty_net âm; không tiền, ok = false nên không vào
+      -- doanh số / số đơn / số khách. Cùng bộ lọc khách (custAnd) + sản phẩm.
+      kd_ret AS (
+        SELECT x.return_id AS id, x.return_code AS code, x.d, 0::float8 AS total, false AS ok,
+               true AS is_new, x.customer_code, x.parent_name, x.customer_type, x.is_vip, x.region,
+               kc.customer_name, kc.province, kc.debt, kc.groups, kc.sale_pic, kc.cust_team,
+               kc.is_key, kc.is_key_vip, kc.dlcl_lermao, kc.dlcl_boduo, kc.dlcl_ph,
+               kc.last_d, kc.sale_admin_pic, x.owner_name AS seller_name, x.team_name,
+               false AS is_new_cust, x.product_code, kp.name AS product_name, kp.convert_qty,
+               0::float8 AS quantity, 0::float8 AS sub_total,
+               pr.product_type, pr.brand, pr.category, pr.group2026, pr.visual_group,
+               jf.jam_flavor, jf.brand AS jam_brand, (-x.quantity)::float8 AS qty_net
+        FROM ret_line x
+        LEFT JOIN kd_cust kc ON kc.code = x.customer_code
+        LEFT JOIN prod pr ON pr.code = x.product_code
+        LEFT JOIN kd_prod kp ON kp.code = x.product_code
+        LEFT JOIN analytics_kd_jam_flavors jf ON jf.product_code = x.product_code
+        WHERE x.amount <> 0 ${custAnd} ${prodAndRet}
+      ),
+      -- Dòng bán + dòng trả: nguồn cộng Sản lượng thuần (SUM qty_net).
+      kd_lineq AS (
+        SELECT ${Prisma.raw(KD_LINE_COLS)} FROM kd_line
+        UNION ALL
+        SELECT ${Prisma.raw(KD_LINE_COLS)} FROM kd_ret
       )`;
   }
 
@@ -425,14 +503,13 @@ export class AnalyticsKinhDoanhService {
       const old = lake
         ? Prisma.sql`UNION ALL
           SELECT o."customerCode", (o."purchaseDate" + interval '7 hour')::date
-          FROM data_lake.invoice o WHERE o.status <> 2 AND o."customerCode" IS NOT NULL
-            AND o."customerCode" NOT IN (SELECT code FROM customers WHERE NOT "isActive")`
+          FROM data_lake.invoice o WHERE o.status <> 2 AND o."customerCode" IS NOT NULL`
         : Prisma.empty;
       const rows = await this.qr<{ p: string; d: string }[]>`
         WITH allinv AS (
           SELECT c.code, MIN((i."purchaseDate" + interval '7 hour')::date) AS d
           FROM invoices i JOIN customers c ON c.id = i."customerId"
-          WHERE i.status <> 2 AND c."isActive" AND ${notExcludedSeller(Prisma.raw('i."soldById"'))}
+          WHERE i.status <> 2 AND ${notExcludedSeller(Prisma.raw('i."soldById"'))}
           GROUP BY c.code
           ${old}
         ),
@@ -535,10 +612,10 @@ export class AnalyticsKinhDoanhService {
           COALESCE(SUM(x.sub_total) FILTER (WHERE x.ok), 0)::float8 AS amount,
           COUNT(DISTINCT (x.code) COLLATE "C") FILTER (WHERE x.ok)::int AS orders,
           COUNT(DISTINCT (COALESCE(x.customer_code, ${BLANK})) COLLATE "C") FILTER (WHERE x.ok)::int AS customers,
-          COALESCE(SUM(x.quantity), 0)::float8 AS quantity,
+          COALESCE(SUM(x.qty_net), 0)::float8 AS quantity,
           0::int AS new_customers, 0::float8 AS new_amount,
           COUNT(DISTINCT (COALESCE(x.customer_code, ${BLANK})) COLLATE "C") FILTER (WHERE x.ok)::int AS codes,
-          MAX(x.d)::text AS max_d`
+          MAX(x.d) FILTER (WHERE x.ok)::text AS max_d`
         : Prisma.sql`
           COALESCE(SUM(x.total) FILTER (WHERE x.ok), 0)::float8 AS amount,
           COUNT(DISTINCT (x.code) COLLATE "C") FILTER (WHERE x.ok)::int AS orders,
@@ -553,7 +630,7 @@ export class AnalyticsKinhDoanhService {
     const baseCols = (level: Level) =>
       Prisma.raw(
         level === 'line'
-          ? 'x.d, x.code, x.ok, x.sub_total, x.quantity, x.customer_code'
+          ? 'x.d, x.code, x.ok, x.sub_total, x.qty_net, x.customer_code'
           : 'x.d, x.code, x.ok, x.total, x.parent_name, x.customer_code, x.is_new_cust',
       );
     const meta: { masks: number[]; sets: string[][] }[] = [];
@@ -607,7 +684,8 @@ export class AnalyticsKinhDoanhService {
             ', ',
           )})::int`
         : Prisma.sql`0`;
-      const table = Prisma.raw(spec.level === 'line' ? 'kd_line' : 'kd_inv');
+      // Cấp dòng: dòng bán + dòng trả (Sản lượng thuần); chỉ số tiền / số đơn lọc theo ok.
+      const table = Prisma.raw(spec.level === 'line' ? 'kd_lineq' : 'kd_inv');
       return Prisma.sql`
         SELECT ${pi}::int AS part, ${gExpr} AS g, r.k${union.length ? Prisma.sql`, ${Prisma.join(outDims, ', ')}` : Prisma.empty},
                ${metricsSql(spec.level)}
@@ -1741,7 +1819,7 @@ export class AnalyticsKinhDoanhService {
     const memberSql = Prisma.sql`
       SELECT c.id, c.code FROM customer_group_details g
       JOIN customers c ON c.id = g."customerId"
-      WHERE g."customerGroupId" = ${q.customerGroupId} AND c."isActive" AND c.code IS NOT NULL`;
+      WHERE g."customerGroupId" = ${q.customerGroupId} AND c.code IS NOT NULL`;
     const famCodes = Prisma.sql`
       SELECT f.code FROM customers f
       WHERE f.code IS NOT NULL
@@ -1795,7 +1873,8 @@ export class AnalyticsKinhDoanhService {
       LEFT JOIN ac_ret r ON r.code = a.code
       WHERE a.base IN (SELECT base FROM ac_base)
         -- Tài khoản đã ngừng hoạt động chỉ hiện khi còn nợ hoặc có số trong kỳ.
-        AND (a.in_group OR a.active OR a.debt <> 0 OR s.code IS NOT NULL OR r.code IS NOT NULL)
+        -- Tài khoản ngừng hoạt động (kể cả trong nhóm) chỉ hiện khi còn nợ / có mua / có trả trong kỳ.
+        AND (a.active OR a.debt <> 0 OR s.code IS NOT NULL OR r.code IS NOT NULL)
       ORDER BY a.base, a.sub_no, a.code`);
 
     const list: AccountRow[] = rows.map((r) => {
@@ -2553,8 +2632,8 @@ export class AnalyticsKinhDoanhService {
           >`
             WITH ${ctes}
             SELECT x.product_code, x.product_name, extract(month FROM x.d)::int AS m,
-                   SUM(${bulk ? Prisma.sql`x.quantity / NULLIF(x.convert_qty, 0)` : Prisma.sql`x.quantity`})::float8 AS qty
-            FROM kd_line x WHERE x.customer_code IN (${Prisma.join(codes)})
+                   SUM(${bulk ? Prisma.sql`x.qty_net / NULLIF(x.convert_qty, 0)` : Prisma.sql`x.qty_net`})::float8 AS qty
+            FROM kd_lineq x WHERE x.customer_code IN (${Prisma.join(codes)})
             GROUP BY 1, 2, 3`;
         })()
       : [];

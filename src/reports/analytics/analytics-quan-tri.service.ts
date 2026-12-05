@@ -73,7 +73,8 @@ const VIP_LABEL = 'Chiến Lược';
 const NORMAL_LABEL = 'Bình Thường';
 
 // ─── Bộ tổng hợp chung ─────────────────────────────────────────────────────
-type Src = 'line' | 'inv' | 'ret' | 'retl';
+/** retq: dòng trả có tiền theo khuôn qline — chỉ góp Sản lượng (âm), tự sinh kèm mỗi spec 'line'. */
+type Src = 'line' | 'inv' | 'ret' | 'retl' | 'retq';
 interface Spec {
   dim: string;
   src: Src;
@@ -111,6 +112,8 @@ const COLS = [
   'ret_amount', // return_amount
   'ret_cost', // cost_return_detail_amount
   'ret_detail', // return_detail_amount
+  'qty_free', // SL dòng 0 đồng (hàng tặng, giảm 100%…)
+  'ret_qty_free', // SL trả lại của dòng trả 0 đồng
 ] as const;
 type Col = (typeof COLS)[number];
 export type QtAgg = Record<Col, number>;
@@ -303,7 +306,7 @@ export class AnalyticsQuanTriService {
       axis,
       metric,
       updatedAt,
-      cards: this.growthCards(r.get('total'), r.get('cmp')),
+      cards: this.growthCards(r.get('total'), r.get('cmp'), true),
       charts: {
         byYear: rows('year').sort((a, b) => Number(a.key) - Number(b.key)),
         byPeriod: this.base.axisKeys(period, q.year, axis).map((k) => ({
@@ -1105,12 +1108,30 @@ export class AnalyticsQuanTriService {
                r.parent_name, r.customer_type, r.is_vip, r.region,
                r.product_type, r.category, r.brand, r.group2026,
                pi.name AS product_name, pi.origin,
-               r.amount AS sub_total, r.cost::float8 AS cost,
+               r.amount AS sub_total, r.cost::float8 AS cost, r.quantity,
                ${inp} AS inp
         FROM ret_line r
         LEFT JOIN prod pr ON pr.code = r.product_code
         LEFT JOIN pinfo pi ON pi.code = r.product_code
         WHERE true ${custCond('r')}
+      ),
+      -- Dòng trả có tiền theo khuôn qline (alias x để dùng lại statusCols / statusJoin):
+      -- không tiền, ok = false, qty_net âm.
+      qretq AS (
+        SELECT x.return_code AS code, x.d, false AS ok, x.customer_code, x.team_id, x.product_code
+               ${statusCols},
+               0::float8 AS quantity_r, 0::float8 AS sub_total, 0::float8 AS cost, 0::float8 AS disc,
+               0::float8 AS disc_alloc, 0::float8 AS before_disc,
+               ${inp} AS inp,
+               x.parent_name, x.customer_type, x.is_vip, x.region, cu.customer_name,
+               x.team_name, pr.product_type, pr.category, pr.brand, pr.group2026,
+               pi.name AS product_name, pi.origin, (-x.quantity)::float8 AS qty_net
+        FROM ret_line x
+        LEFT JOIN prod pr ON pr.code = x.product_code
+        LEFT JOIN pinfo pi ON pi.code = x.product_code
+        LEFT JOIN qcust cu ON cu.code = x.customer_code
+        ${statusJoin}
+        WHERE x.amount <> 0 ${custCond('x')}
       ),
       qretx AS (
         SELECT id, code, d, customer_code, team_id, team_name, group_source,
@@ -1186,11 +1207,13 @@ export class AnalyticsQuanTriService {
         m.orders = cnt('x.code', 'x.inp AND x.ok');
         m.customers = cnt('x.customer_code', 'x.inp AND x.ok');
       }
-      m.quantity = sum('x.quantity_r', 'x.inp');
+      // Sản lượng thuần: dòng có tiền (hàng tặng / 0 đồng ở qty_free); hàng trả trừ qua spec 'retq'.
+      m.quantity = sum('x.quantity_r', 'x.inp AND x.ok AND x.sub_total <> 0');
       m.cost = sum('x.cost', 'x.inp AND x.ok');
       m.disc = sum('x.disc', 'x.inp AND x.ok');
       m.before_disc = sum('x.before_disc', 'x.inp AND x.ok');
       m.disc_alloc = sum('x.disc_alloc', 'x.inp AND x.ok');
+      m.qty_free = sum('x.quantity_r', 'x.inp AND x.ok AND x.sub_total = 0');
       if (s.all) {
         m.amount_all = sum('x.sub_total', 'x.ok');
         m.cost_all = sum('x.cost', 'x.ok');
@@ -1198,7 +1221,7 @@ export class AnalyticsQuanTriService {
           m.orders_all = cnt('x.code', 'x.ok');
           m.customers_all = cnt('x.customer_code', 'x.ok');
         }
-        m.quantity_all = sum('x.quantity_r');
+        m.quantity_all = sum('x.quantity_r', 'x.ok AND x.sub_total <> 0');
       }
     } else if (s.src === 'inv') {
       m.revenue = sum('x.total', 'x.ok');
@@ -1209,8 +1232,12 @@ export class AnalyticsQuanTriService {
       m.new_revenue = sum('x.total', 'x.ok AND x.is_new_cust');
     } else if (s.src === 'ret') {
       m.ret_amount = sum('x.amount');
+    } else if (s.src === 'retq') {
+      m.quantity = sum('x.qty_net', 'x.inp');
+      if (s.all) m.quantity_all = sum('x.qty_net');
     } else {
       m.ret_cost = sum('x.cost', 'x.inp');
+      m.ret_qty_free = sum('x.quantity', 'x.inp AND x.sub_total = 0');
       m.ret_detail = sum('x.sub_total', 'x.inp');
     }
     return Prisma.join(
@@ -1226,9 +1253,11 @@ export class AnalyticsQuanTriService {
       inv: Prisma.sql`qinvx x`,
       ret: Prisma.sql`qretx x`,
       retl: Prisma.sql`qretl x`,
+      retq: Prisma.sql`qretq x`,
     }[s.src];
     const conds: Prisma.Sql[] = [];
-    if (s.src === 'line' && !s.all) conds.push(Prisma.sql`x.inp`);
+    if ((s.src === 'line' || s.src === 'retq') && !s.all)
+      conds.push(Prisma.sql`x.inp`);
     if (s.where) conds.push(Prisma.sql`(${s.where})`);
     const where = conds.length
       ? Prisma.sql`WHERE ${Prisma.join(conds, ' AND ')}`
@@ -1340,13 +1369,20 @@ export class AnalyticsQuanTriService {
     specs: Spec[],
     o: CteOpts & { extra?: Prisma.Sql } = {},
   ): Promise<AggResult> {
+    // Mỗi spec cấp dòng kèm 1 spec dòng trả (retq) cùng chiều / khoá: AggResult cộng 2 dòng cùng
+    // khoá → Sản lượng thuần (bán có tiền − trả có tiền) ở mọi bảng / biểu đồ.
+    const all = specs.flatMap((s) =>
+      s.src === 'line'
+        ? [s, { ...s, src: 'retq' as const, counts: false }]
+        : [s],
+    );
     const returns =
       o.extra !== undefined ||
-      specs.some((s) => s.src === 'ret' || s.src === 'retl');
+      all.some((s) => s.src === 'ret' || s.src === 'retl' || s.src === 'retq');
     const ctes = await this.ctes(f, dateCond, { ...o, returns });
     const query = this.prisma.$queryRaw<Record<string, unknown>[]>`
       WITH ${ctes} ${o.extra ?? Prisma.empty}
-      ${Prisma.join(this.plan(specs), ' UNION ALL ')}`;
+      ${Prisma.join(this.plan(all), ' UNION ALL ')}`;
     // Ước lượng số dòng của CTE rất lệch → planner chọn nested loop và để CTE
     // tràn ra đĩa. Chỉ trong giao dịch này: tăng work_mem, tắt nested loop
     // (và JIT — chi phí ước lượng khổng lồ khiến JIT biên dịch mất vài giây).
@@ -1577,13 +1613,28 @@ export class AnalyticsQuanTriService {
     }
   }
 
-  /** 6 thẻ + % so kỳ trước (growth_*_samePeriod). */
-  private growthCards(c: QtAgg, p: QtAgg) {
+  /** Hàng tặng / 0 đồng = SL dòng 0 đồng − SL trả lại của dòng trả 0 đồng. */
+  private freeQuantity(v: QtAgg): number {
+    return v.qty_free - v.ret_qty_free;
+  }
+
+  /**
+   * Thẻ + % so kỳ trước (growth_*_samePeriod). Sản lượng = sản lượng thuần (run() cộng sẵn
+   * dòng trả); withFree (trang Tổng Quan): thêm thẻ Hàng tặng / 0 đồng.
+   */
+  private growthCards(c: QtAgg, p: QtAgg, withFree = false) {
     const nmC = this.netMargin(c);
     const nmP = this.netMargin(p);
     return {
       revenue: this.card(c.amount, p.amount),
+      /** Doanh thu thuần = doanh số − giảm giá hoá đơn − hàng trả. */
+      netRevenue: this.card(this.netRevenue(c), this.netRevenue(p)),
       quantity: this.card(c.quantity, p.quantity),
+      ...(withFree
+        ? {
+            freeQuantity: this.card(this.freeQuantity(c), this.freeQuantity(p)),
+          }
+        : {}),
       aov: this.card(
         this.div(c.revenue, c.inv_orders),
         this.div(p.revenue, p.inv_orders),

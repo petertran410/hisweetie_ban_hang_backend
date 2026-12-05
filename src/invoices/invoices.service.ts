@@ -7559,7 +7559,10 @@ export class InvoicesService {
       // Giá vốn cả lô: 1 truy vấn thẻ kho; dòng thiếu giá lúc bán thì lấy giá
       // vốn tồn kho hiện tại (1 truy vấn nữa, chỉ cho SP còn thiếu).
       let saleCost = new Map<string, number>();
-      const fallbackInv = new Map<number, { branchId: number; cost: unknown }[]>();
+      const fallbackInv = new Map<
+        number,
+        { branchId: number; cost: unknown }[]
+      >();
       if (needCost) {
         const productIds = [
           ...new Set(

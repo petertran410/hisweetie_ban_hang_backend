@@ -6,6 +6,7 @@ import {
 import { ConfigService } from '@nestjs/config';
 import { Cron } from '@nestjs/schedule';
 import { PrismaService } from '../prisma/prisma.service';
+import { runExclusive, LOCK_TTL_SHORT } from '../redis/redis.service';
 
 /**
  * Thông tin tỉ giá trả về cho client. Kèm `fetchedAt` + cờ `isStale` để
@@ -148,6 +149,12 @@ export class ExchangeRatesService {
    * Hiện tại chỉ refresh CNY→VND (use case chính). Có thể mở rộng.
    */
   @Cron('*/15 * * * *')
+  handleCronRefreshScheduled() {
+    return runExclusive('exchange-rates-refresh', LOCK_TTL_SHORT, () =>
+      this.handleCronRefresh(),
+    );
+  }
+
   async handleCronRefresh() {
     const pairs: Array<[string, string]> = [['CNY', 'VND']];
     for (const [base, target] of pairs) {

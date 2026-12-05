@@ -1,6 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { Cron } from '@nestjs/schedule';
 import { InventorySnapshotService } from './inventory-snapshot.service';
+import { runExclusive, LOCK_TTL_LONG } from '../redis/redis.service';
 
 @Injectable()
 export class InventorySnapshotCron {
@@ -15,6 +16,12 @@ export class InventorySnapshotCron {
    * lùi một ngày để snapshot phản ánh trạng thái cuối ngày thật sự.
    */
   @Cron('15 0 * * *', { timeZone: 'Asia/Ho_Chi_Minh' })
+  handleDailySnapshotScheduled() {
+    return runExclusive('inventory-snapshot', LOCK_TTL_LONG, () =>
+      this.handleDailySnapshot(),
+    );
+  }
+
   async handleDailySnapshot() {
     const yesterday = new Date(Date.now() - 24 * 60 * 60 * 1000);
     try {

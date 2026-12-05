@@ -2,6 +2,7 @@ import { Injectable, Logger } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { PrismaService } from '../prisma/prisma.service';
 import { PublicApiIdempotencyService } from './public-api-idempotency.service';
+import { runExclusive, LOCK_TTL_LONG } from '../redis/redis.service';
 
 /**
  * Dọn nhật ký Public API theo chu kỳ.
@@ -32,6 +33,12 @@ export class PublicApiRetentionService {
   ) {}
 
   @Cron(CronExpression.EVERY_DAY_AT_3AM)
+  purgeExpiredLogsScheduled() {
+    return runExclusive('public-api-retention', LOCK_TTL_LONG, () =>
+      this.purgeExpiredLogs(),
+    );
+  }
+
   async purgeExpiredLogs() {
     const auditCutoff = this.cutoff(this.auditLogRetentionDays);
     const deliveryCutoff = this.cutoff(this.deliveryRetentionDays);

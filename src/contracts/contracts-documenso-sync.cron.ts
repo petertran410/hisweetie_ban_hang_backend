@@ -2,6 +2,7 @@ import { Injectable, Logger } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { SettingsService } from '../settings/settings.service';
 import { ContractsService } from './contracts.service';
+import { runExclusive, LOCK_TTL_LONG } from '../redis/redis.service';
 
 /**
  * Cron mỗi ngày 23h30 (UTC+7) đồng bộ lại trạng thái các HĐ đang kẹt SENT /
@@ -24,6 +25,12 @@ export class ContractsDocumensoSyncCron {
     name: 'contracts-documenso-sync',
     timeZone: 'Asia/Ho_Chi_Minh',
   })
+  handleDailySyncScheduled() {
+    return runExclusive('contracts-documenso-sync', LOCK_TTL_LONG, () =>
+      this.handleDailySync(),
+    );
+  }
+
   async handleDailySync() {
     const settings = await this.settingsService.getSettings();
     if (!settings.contractDocumensoSyncCronEnabled) {

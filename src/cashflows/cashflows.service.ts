@@ -121,46 +121,92 @@ type SupplierInvoiceInfo = {
   taxCode: string | null;
 };
 
+type InvoiceInfoField<T> = readonly [
+  field: keyof T & string,
+  label: string | null,
+];
+
+/**
+ * Trường của ô "Thông tin xuất hóa đơn" theo loại người nộp/nhận, đúng thứ tự
+ * hiển thị; nhãn null = dòng tiêu đề (khách tổ chức: tên công ty, cá nhân: tên
+ * người mua, NCC: tên công ty). Dùng chung cho nội dung ô, bộ lọc "có / không
+ * có" và ô tìm, nên lọc và tìm chỉ xét đúng các trường người dùng nhìn thấy.
+ */
+const INVOICE_INFO_FIELDS: {
+  customerOrg: readonly InvoiceInfoField<CustomerInvoiceInfo>[];
+  customerPerson: readonly InvoiceInfoField<CustomerInvoiceInfo>[];
+  supplier: readonly InvoiceInfoField<SupplierInvoiceInfo>[];
+} = {
+  customerOrg: [
+    ['organization', null],
+    ['invoiceBuyerName', 'Người mua'],
+    ['taxCode', 'MST'],
+    ['invoiceAddress', 'Địa chỉ'],
+    ['invoiceEmail', 'Email'],
+  ],
+  customerPerson: [
+    ['invoiceBuyerName', null],
+    ['taxCode', 'MST'],
+    ['invoiceCccdCmnd', 'CCCD'],
+    ['invoiceAddress', 'Địa chỉ'],
+    ['invoiceEmail', 'Email'],
+  ],
+  supplier: [
+    ['organization', null],
+    ['taxCode', 'MST'],
+  ],
+};
+
 /**
  * Thông tin xuất hóa đơn của người nộp/nhận, mỗi phần tử 1 dòng — cùng luật với
  * cột trên bảng sổ quỹ (`InvoiceInfoCell`) và thẻ "Thông tin xuất hóa đơn" của
- * khách (tổ chức: tên công ty; cá nhân: tên người mua) / NCC. Bỏ trường trống;
- * đối tượng khác → [].
+ * khách / NCC. Bỏ trường trống; đối tượng khác → [].
  */
 export function invoiceInfoLines(
   partnerType: string | null | undefined,
   customer?: CustomerInvoiceInfo | null,
   supplier?: SupplierInvoiceInfo | null,
 ): string[] {
-  let title: string | null = null;
-  let details: Array<[string, string | null]> = [];
+  const lines = <T>(row: T, fields: readonly InvoiceInfoField<T>[]) =>
+    fields.flatMap(([field, label]) => {
+      const value = String(row[field] ?? '').trim();
+      return value ? [label ? `${label}: ${value}` : value] : [];
+    });
   if (partnerType === 'C' && customer) {
-    const isOrg = Number(customer.type) === 1;
-    title = isOrg ? customer.organization : customer.invoiceBuyerName;
-    details = isOrg
-      ? [
-          ['Người mua', customer.invoiceBuyerName],
-          ['MST', customer.taxCode],
-          ['Địa chỉ', customer.invoiceAddress],
-          ['Email', customer.invoiceEmail],
-        ]
-      : [
-          ['MST', customer.taxCode],
-          ['CCCD', customer.invoiceCccdCmnd],
-          ['Địa chỉ', customer.invoiceAddress],
-          ['Email', customer.invoiceEmail],
-        ];
-  } else if (partnerType === 'S' && supplier) {
-    title = supplier.organization;
-    details = [['MST', supplier.taxCode]];
+    return lines(
+      customer,
+      Number(customer.type) === 1
+        ? INVOICE_INFO_FIELDS.customerOrg
+        : INVOICE_INFO_FIELDS.customerPerson,
+    );
   }
-  return [
-    ...(title?.trim() ? [title.trim()] : []),
-    ...details.flatMap(([label, value]) =>
-      value?.trim() ? [`${label}: ${value.trim()}`] : [],
-    ),
-  ];
+  if (partnerType === 'S' && supplier) {
+    return lines(supplier, INVOICE_INFO_FIELDS.supplier);
+  }
+  return [];
 }
+
+/**
+ * Điều kiện SQL "ô thông tin xuất hóa đơn có trường thỏa `test`" — `test` nhận
+ * tên cột. Khách xét theo loại (`type` 1 = tổ chức) như `invoiceInfoLines`.
+ * Tên cột lấy từ hằng INVOICE_INFO_FIELDS, không bao giờ từ input.
+ */
+function invoiceInfoSql(
+  table: 'customers' | 'suppliers',
+  test: (column: Prisma.Sql) => Prisma.Sql,
+): Prisma.Sql {
+  const anyField = (fields: readonly (readonly [string, unknown])[]) =>
+    Prisma.join(
+      fields.map(([field]) => test(Prisma.raw(`"${field}"`))),
+      ' OR ',
+    );
+  return table === 'customers'
+    ? Prisma.sql`CASE WHEN type = 1 THEN (${anyField(INVOICE_INFO_FIELDS.customerOrg)}) ELSE (${anyField(INVOICE_INFO_FIELDS.customerPerson)}) END`
+    : anyField(INVOICE_INFO_FIELDS.supplier);
+}
+
+/** Số id tối đa lấy từ ô tìm (giữ dưới giới hạn 32767 tham số của Postgres). */
+const INVOICE_INFO_SEARCH_LIMIT = 5000;
 
 @Injectable()
 export class CashFlowsService {
@@ -3635,6 +3681,49 @@ export class CashFlowsService {
     ];
   }
 
+  /**
+   * Id khách / NCC có ô "Thông tin xuất hóa đơn" không trống, hoặc — khi có
+   * `search` — có trường trong ô chứa chuỗi tìm (không phân biệt hoa thường).
+   * Không tìm thì lấy đủ, không giới hạn, để lọc "có / không có" luôn đúng.
+   * Danh sách đó vào `IN (...)` nên phải dưới 32767 phần tử (2026-12 local:
+   * khoảng 2.1 nghìn khách).
+   */
+  private async partnersWithInvoiceInfo(
+    search?: string,
+  ): Promise<{ customerIds: number[]; supplierIds: number[] }> {
+    const pattern = search
+      ? `%${search.replace(/[\\%_]/g, '\\$&')}%`
+      : undefined;
+    const test = (column: Prisma.Sql) =>
+      pattern
+        ? Prisma.sql`${column} ILIKE ${pattern}`
+        : Prisma.sql`btrim(${column}) <> ''`;
+    const limit = pattern
+      ? Prisma.sql`LIMIT ${INVOICE_INFO_SEARCH_LIMIT}`
+      : Prisma.empty;
+    const [customers, suppliers] = await Promise.all([
+      this.prisma.$queryRaw<{ id: number }[]>`
+        SELECT id FROM customers WHERE ${invoiceInfoSql('customers', test)} ${limit}`,
+      this.prisma.$queryRaw<{ id: number }[]>`
+        SELECT id FROM suppliers WHERE ${invoiceInfoSql('suppliers', test)} ${limit}`,
+    ]);
+    return {
+      customerIds: customers.map((r) => r.id),
+      supplierIds: suppliers.map((r) => r.id),
+    };
+  }
+
+  /** Phiếu có người nộp/nhận là một trong các khách / NCC đã cho (nối bằng OR). */
+  private partnerIdConditions(ids: {
+    customerIds: number[];
+    supplierIds: number[];
+  }): Prisma.CashFlowWhereInput[] {
+    return [
+      { partnerType: 'C', partnerId: { in: ids.customerIds } },
+      { partnerType: 'S', partnerId: { in: ids.supplierIds } },
+    ];
+  }
+
   // ─── BUILD WHERE ─────────────────────────────────────────────────────────
   private async buildCashFlowExportWhere(
     query: CashFlowQueryDto,
@@ -3658,6 +3747,7 @@ export class CashFlowsService {
       status,
       minAmount,
       maxAmount,
+      hasInvoiceInfo,
     } = query;
 
     const where: any = {};
@@ -3673,6 +3763,12 @@ export class CashFlowsService {
     if (code && code.length > 0) {
       where.code = { in: code };
     } else if (search) {
+      const [partnerConditions, invoiceInfoMatches] = await Promise.all([
+        this.partnerNameConditions(search),
+        search.trim()
+          ? this.partnersWithInvoiceInfo(search.trim())
+          : { customerIds: [], supplierIds: [] },
+      ]);
       where.AND = [
         { code: { not: { startsWith: 'TTTU' } } },
         { code: { not: { startsWith: 'PCTU' } } },
@@ -3685,7 +3781,9 @@ export class CashFlowsService {
                 mode: 'insensitive',
               },
             },
-            ...(await this.partnerNameConditions(search)),
+            ...partnerConditions,
+            // Thông tin xuất hóa đơn của người nộp/nhận (tên công ty, MST...).
+            ...this.partnerIdConditions(invoiceInfoMatches),
           ],
         },
       ];
@@ -3727,6 +3825,34 @@ export class CashFlowsService {
       where.amount = {};
       if (minAmount != null) where.amount.gte = minAmount;
       if (maxAmount != null) where.amount.lte = maxAmount;
+    }
+
+    // Có / không có thông tin xuất hóa đơn. `String()` vì /opening-balance
+    // nhận query thô (chuỗi "true" / "false"), không qua DTO.
+    if (hasInvoiceInfo != null) {
+      const withInfo = await this.partnersWithInvoiceInfo();
+      where.AND = [
+        ...(where.AND ?? []),
+        String(hasInvoiceInfo) === 'true'
+          ? { OR: this.partnerIdConditions(withInfo) }
+          : {
+              // Viết dạng khẳng định thay vì NOT(...): NOT gặp NULL (phiếu không
+              // gắn đối tượng) cho ra NULL và làm rơi mất phiếu đó.
+              OR: [
+                { partnerType: null },
+                { partnerType: { notIn: ['C', 'S'] } },
+                { partnerId: null },
+                {
+                  partnerType: 'C',
+                  partnerId: { notIn: withInfo.customerIds },
+                },
+                {
+                  partnerType: 'S',
+                  partnerId: { notIn: withInfo.supplierIds },
+                },
+              ],
+            },
+      ];
     }
 
     if (status !== undefined) where.status = status;
@@ -3788,7 +3914,10 @@ export class CashFlowsService {
         where,
         skip: cursor,
         take: BATCH_SIZE,
-        orderBy: { transDate: 'desc' },
+        // Thêm id để thứ tự cố định giữa các lô (cùng thứ tự với danh sách):
+        // nhiều phiếu trùng transDate, chỉ sắp theo transDate thì skip/take có
+        // thể lặp phiếu này, sót phiếu kia.
+        orderBy: [{ transDate: 'desc' }, { id: 'desc' }],
         select: {
           id: true,
           code: true,

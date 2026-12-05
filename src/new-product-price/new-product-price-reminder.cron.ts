@@ -13,6 +13,7 @@ import {
 import { leadtimeDays } from './new-product-price.calc';
 import { NewProductPriceConfigService } from './new-product-price-config.service';
 import { NewProductPriceNotifyService } from './new-product-price-notify.service';
+import { runExclusive, LOCK_TTL_LONG } from '../redis/redis.service';
 
 const TZ = 'Asia/Ho_Chi_Minh';
 
@@ -28,6 +29,12 @@ export class NewProductPriceReminderCron {
   ) {}
 
   @Cron('0 17 * * *', { name: 'new-product-price-reminder-17h', timeZone: TZ })
+  remindAt17Scheduled() {
+    return runExclusive('new-product-price-reminder-17h', LOCK_TTL_LONG, () =>
+      this.remindAt17(),
+    );
+  }
+
   async remindAt17() {
     await this.runStages([
       NPP_STAGE.PURCHASING,
@@ -37,6 +44,12 @@ export class NewProductPriceReminderCron {
   }
 
   @Cron('0 16 * * *', { name: 'new-product-price-reminder-16h', timeZone: TZ })
+  remindAt16Scheduled() {
+    return runExclusive('new-product-price-reminder-16h', LOCK_TTL_LONG, () =>
+      this.remindAt16(),
+    );
+  }
+
   async remindAt16() {
     await this.runStages([NPP_STAGE.ACCOUNTING]);
   }
