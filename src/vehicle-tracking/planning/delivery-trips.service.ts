@@ -17,6 +17,7 @@ import { CARRIER_RADIUS_M } from '../vehicle-tracking.constants';
 import { dedupeKey } from '../tracker/trip-tracker';
 import { dwellFor, normalizeAddressKey } from './stop-builder';
 import { TripPlannerService } from './trip-planner.service';
+import { actualLegs, type ActualLeg } from './actual-legs';
 
 const VN_OFFSET_MS = 7 * 3_600_000;
 const DAY_MS = 86_400_000;
@@ -65,7 +66,10 @@ export function tripSummary(
 }
 
 /** Điểm dừng dạng gọn cho stepper tiến độ ở danh sách chuyến (theo thứ tự tuyến) */
-export function tripSteps(stops: DeliveryTripStop[]) {
+export function tripSteps(
+  stops: DeliveryTripStop[],
+  legs: Map<number, ActualLeg> = new Map(),
+) {
   return [...stops]
     .sort((a, b) => a.seq - b.seq)
     .map((s) => ({
@@ -75,6 +79,9 @@ export function tripSteps(stops: DeliveryTripStop[]) {
       name: s.name,
       status: s.status,
       flag: s.flag,
+      /** Chặng thực tế đã đi tới điểm này (GPS) — hiện trên line stepper; chưa tới → null */
+      actualLegDistanceM: legs.get(s.id)?.distanceM ?? null,
+      actualLegDurationS: legs.get(s.id)?.durationS ?? null,
       plannedArriveAt: iso(s.plannedArriveAt),
       actualArriveAt: iso(s.actualArriveAt),
       deliveredAt: iso(s.deliveredAt),
@@ -404,6 +411,10 @@ export class DeliveryTripsService {
         ),
         legDistanceM: s.legDistanceM,
         legDurationS: s.legDurationS,
+        actualLegDistanceM:
+          refs.legs.get(trip.id)?.get(s.id)?.distanceM ?? null,
+        actualLegDurationS:
+          refs.legs.get(trip.id)?.get(s.id)?.durationS ?? null,
         plannedArriveAt: iso(s.plannedArriveAt),
         plannedDepartAt: iso(s.plannedDepartAt),
         actualArriveAt: iso(s.actualArriveAt),
@@ -996,12 +1007,61 @@ export class DeliveryTripsService {
         },
       }),
     ]);
+    const vehicle = new Map(vehicles.map((v) => [v.id, v]));
     return {
       loading: new Map(loadings.map((l) => [l.id, l])),
-      vehicle: new Map(vehicles.map((v) => [v.id, v])),
+      vehicle,
+      legs: await this.tripLegs(trips, vehicle),
       driver: new Map(drivers.map((d) => [d.id, d.name])),
       carrier: new Map<number, CarrierFees>(carriers.map((c) => [c.id, c])),
     };
+  }
+
+  /** Chặng thực tế (GPS) của các chuyến đã rời kho: 1 truy vấn ticks theo khoảng giờ từng chuyến */
+  private async tripLegs(
+    trips: (DeliveryTrip & { stops: DeliveryTripStop[] })[],
+    vehicle: Map<number, { gpsImei: string | null }>,
+  ) {
+    const ranges = trips.flatMap((t) => {
+      const imei = vehicle.get(t.vehicleId)?.gpsImei;
+      const arrivals = t.stops
+        .map((s) => s.actualArriveAt?.getTime())
+        .filter((x): x is number => x != null);
+      if (!imei || !t.actualDepartAt || !arrivals.length) return [];
+      return [
+        {
+          trip: t,
+          imei,
+          gte: t.actualDepartAt,
+          lte: new Date(Math.max(...arrivals)),
+        },
+      ];
+    });
+    const ticks = ranges.length
+      ? await this.prisma.vehicleGpsTick.findMany({
+          where: {
+            OR: ranges.map((r) => ({
+              imei: r.imei,
+              gpsTime: { gte: r.gte, lte: r.lte },
+            })),
+          },
+          orderBy: { gpsTime: 'asc' },
+          select: { imei: true, lat: true, lng: true, gpsTime: true },
+        })
+      : [];
+    return new Map(
+      ranges.map((r) => [
+        r.trip.id,
+        actualLegs(
+          r.trip.actualDepartAt,
+          r.trip.stops,
+          ticks.filter(
+            (k) =>
+              k.imei === r.imei && k.gpsTime >= r.gte && k.gpsTime <= r.lte,
+          ),
+        ),
+      ]),
+    );
   }
 
   private listItem(
@@ -1043,7 +1103,7 @@ export class DeliveryTripsService {
       ...tripSummary(trip, stops),
       entryFee: fees.entryFee,
       entryFeeMissing: fees.entryFeeMissing,
-      steps: tripSteps(stops),
+      steps: tripSteps(stops, refs.legs.get(trip.id)),
       lastEvent: lastEvent
         ? { type: lastEvent.type, at: lastEvent.at.toISOString() }
         : null,
