@@ -432,9 +432,8 @@ describe('PrintTemplatesService', () => {
         expect(url.searchParams.get('amount')).toBe(String(expectedAmount));
         expect(url.searchParams.get('addInfo')).toBe(entity.code);
         expect(url.searchParams.get('accountName')).toBe(bank.accountHolder);
-        expect(url.pathname).toBe(
-          '/image/TESTBANK-1234567890-compact1.png',
-        );
+        // Mẫu "print": ảnh tự in chủ TK, số TK, tên ngân hàng dưới mã QR
+        expect(url.pathname).toBe('/image/TESTBANK-1234567890-print.png');
         expect(data.Tong_Can_Thanh_Toan).toBe(String(grandTotal));
         expect(data.Da_Thanh_Toan).toBe(String(paidAmount));
         expect(entity.debtAmount).toBe(debtAmount);
