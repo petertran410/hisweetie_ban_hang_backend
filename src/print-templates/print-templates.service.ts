@@ -938,8 +938,9 @@ export class PrintTemplatesService {
   }
 
   /**
-   * Mẫu "print" của VietQR in sẵn dưới mã QR: số tiền, nội dung CK, tên chủ TK
-   * (accountName), số TK và tên đầy đủ ngân hàng — lấy từ chính các param của link.
+   * Mẫu "qr_only" của VietQR: chỉ mã QR, không logo VietQR / napas / ngân hàng, không chữ.
+   * Tên chủ TK, số TK, ngân hàng đặt trong mẫu in bằng {Chu_Tai_Khoan_QR}, {So_Tai_Khoan_QR},
+   * {Ten_Ngan_Hang_QR}. addInfo vẫn nằm trong mã QR để SePay tự khớp chứng từ.
    */
   private generateVietQRUrl(
     bank: any,
@@ -955,7 +956,7 @@ export class PrintTemplatesService {
     if (bank.accountHolder) params.append('accountName', bank.accountHolder);
     return `https://img.vietqr.io/image/${encodeURIComponent(
       bank.bankCode,
-    )}-${encodeURIComponent(bank.accountNumber)}-compact2.png?${params.toString()}`;
+    )}-${encodeURIComponent(bank.accountNumber)}-qr_only.png?${params.toString()}`;
   }
 
   private qrVars(
@@ -978,9 +979,9 @@ export class PrintTemplatesService {
     const url = this.generateVietQRUrl(bank, amt, addInfo, includeZeroAmount);
 
     return {
-      // Ảnh "print" là ảnh dọc có chữ bên trong → chỉnh cỡ bằng width, height:auto giữ tỉ lệ
+      // Ảnh "qr_only" vuông → chỉnh cỡ bằng width, height:auto giữ tỉ lệ
       Ma_QR_Code: trustedHtml(
-        `<img src="${escapeHtml(url)}" alt="QR thanh toan" style="width:180px;height:auto;" />`,
+        `<img src="${escapeHtml(url)}" alt="QR thanh toan" style="width:150px;height:150px;" />`,
       ),
       Ten_Ngan_Hang_QR: bank.bankName || '',
       So_Tai_Khoan_QR: bank.accountNumber || '',
