@@ -1,5 +1,6 @@
 import {
   checkDeliveryChoice,
+  defaultDeliveryChoice,
   normalizeCarrierLinks,
   resolveDeliveryChoice,
 } from './delivery-choice';
@@ -117,5 +118,35 @@ describe('resolveDeliveryChoice', () => {
         { deliveryCarrierId: 9 },
       ),
     ).resolves.toEqual({ deliveryMode: 'carrier', deliveryCarrierId: 9 });
+  });
+});
+
+describe('defaultDeliveryChoice', () => {
+  const prisma = (links: { carrierId: number }[]) => ({
+    customerCarrier: { findMany: jest.fn().mockResolvedValue(links) },
+  });
+
+  it('có chành cùng chi nhánh → chành ★ trước, lọc theo chi nhánh chứng từ', async () => {
+    const p = prisma([{ carrierId: 682 }]);
+    await expect(
+      defaultDeliveryChoice(p as any, { customerId: 21640, branchId: 1 }),
+    ).resolves.toEqual({ deliveryMode: 'carrier', deliveryCarrierId: 682 });
+    const args = p.customerCarrier.findMany.mock.calls[0][0];
+    expect(args.where).toEqual({
+      customerId: 21640,
+      carrier: { branchId: 1 },
+    });
+    expect(args.orderBy).toEqual([{ isDefault: 'desc' }, { id: 'asc' }]);
+  });
+
+  it('không có chành cùng chi nhánh → giao trực tiếp; khách lẻ → null', async () => {
+    await expect(
+      defaultDeliveryChoice(prisma([]) as any, { customerId: 5, branchId: 6 }),
+    ).resolves.toEqual({ deliveryMode: 'direct', deliveryCarrierId: null });
+    const p = prisma([]);
+    await expect(
+      defaultDeliveryChoice(p as any, { customerId: null, branchId: 6 }),
+    ).resolves.toEqual({ deliveryMode: null, deliveryCarrierId: null });
+    expect(p.customerCarrier.findMany).not.toHaveBeenCalled();
   });
 });

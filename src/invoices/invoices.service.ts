@@ -98,6 +98,7 @@ import {
 import {
   CARRIER_BRIEF_SELECT,
   resolveDeliveryChoice,
+  defaultDeliveryChoice,
 } from '../carriers/delivery-choice';
 
 const POS_PAYMENT_EPSILON = 1;
@@ -2342,10 +2343,14 @@ export class InvoicesService {
           dto.delivery,
         );
 
-        const deliveryChoice = await resolveDeliveryChoice(tx, dto, {
+        // POS không gửi lựa chọn giao → mặc định theo khách (chành ★ cùng chi nhánh / giao trực tiếp)
+        const invoiceDoc = {
           customerId: dto.customerId ?? null,
           branchId: dto.branchId ?? null,
-        });
+        };
+        let deliveryChoice = await resolveDeliveryChoice(tx, dto, invoiceDoc);
+        if (!deliveryChoice?.deliveryMode)
+          deliveryChoice = await defaultDeliveryChoice(tx, invoiceDoc);
         const invoice = await tx.invoice.create({
           data: {
             ...deliveryChoice,
@@ -4967,16 +4972,23 @@ export class InvoicesService {
 
       const parentCustomerId = orderCustomer ? orderCustomer.id : null;
 
-      // Giao hàng: kế thừa đơn; POS gửi lựa chọn (đã sửa trên màn tạo hoá đơn) thì kiểm tra rồi dùng
-      const deliveryChoice = (await resolveDeliveryChoice(
+      // Giao hàng: kế thừa đơn; POS gửi lựa chọn (đã sửa trên màn tạo hoá đơn) thì kiểm tra rồi dùng.
+      // Vẫn trống (đơn cũ chưa có lựa chọn) → mặc định theo khách: chành ★ cùng chi nhánh / giao trực tiếp
+      const orderDoc = {
+        customerId: order.customerId,
+        branchId: order.branchId,
+      };
+      let deliveryChoice = (await resolveDeliveryChoice(
         tx,
         dto,
-        { customerId: order.customerId, branchId: order.branchId },
+        orderDoc,
         order,
       )) ?? {
         deliveryMode: order.deliveryMode,
         deliveryCarrierId: order.deliveryCarrierId,
       };
+      if (!deliveryChoice.deliveryMode)
+        deliveryChoice = await defaultDeliveryChoice(tx, orderDoc);
       const invoice = await tx.invoice.create({
         data: {
           ...deliveryChoice,
