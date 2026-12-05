@@ -921,6 +921,9 @@ describe('OrdersService create → nhắc thiết lập công nợ', () => {
       },
       customerAddress: { findMany: jest.fn().mockResolvedValue([]) },
       customerDebtPolicy: { findUnique: jest.fn().mockResolvedValue(policy) },
+      customerCarrier: {
+        findMany: jest.fn().mockResolvedValue([{ carrierId: 682 }]),
+      },
       order: {
         findFirst: jest.fn().mockResolvedValue({ id: 6 }),
         create: jest.fn().mockResolvedValue(order),
@@ -961,5 +964,17 @@ describe('OrdersService create → nhắc thiết lập công nợ', () => {
     const { result, tx } = await run(null, null);
     expect(result.debtPolicyUnset).toBe(false);
     expect(tx.customerDebtPolicy.findUnique).not.toHaveBeenCalled();
+  });
+
+  it('POS không gửi lựa chọn giao → đơn mặc định chành ★ cùng chi nhánh của khách', async () => {
+    const { tx } = await run(null);
+    expect(tx.customerCarrier.findMany.mock.calls[0][0].where).toEqual({
+      customerId: 3,
+      carrier: { branchId: 1 },
+    });
+    expect(tx.order.create.mock.calls[0][0].data).toMatchObject({
+      deliveryMode: 'carrier',
+      deliveryCarrierId: 682,
+    });
   });
 });

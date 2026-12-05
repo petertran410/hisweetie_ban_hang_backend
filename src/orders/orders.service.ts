@@ -50,6 +50,7 @@ import {
 import {
   CARRIER_BRIEF_SELECT,
   resolveDeliveryChoice,
+  defaultDeliveryChoice,
 } from '../carriers/delivery-choice';
 
 // Cùng giá trị với INVOICE_TX_OPTIONS: mặc định 5s của Prisma không đủ khi
@@ -676,10 +677,12 @@ export class OrdersService {
         dto.delivery,
       );
 
-      const deliveryChoice = await resolveDeliveryChoice(tx, dto, {
-        customerId: dto.customerId ?? null,
-        branchId,
-      });
+      // POS không gửi lựa chọn giao (tab POS bản cũ chưa tải lại…) → mặc định theo khách: chành ★ cùng chi nhánh /
+      // giao trực tiếp
+      const orderDoc = { customerId: dto.customerId ?? null, branchId };
+      let deliveryChoice = await resolveDeliveryChoice(tx, dto, orderDoc);
+      if (!deliveryChoice?.deliveryMode)
+        deliveryChoice = await defaultDeliveryChoice(tx, orderDoc);
       const order = await tx.order.create({
         data: {
           ...deliveryChoice,

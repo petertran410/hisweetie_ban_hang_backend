@@ -119,6 +119,29 @@ export async function resolveDeliveryChoice(
   );
 }
 
+/**
+ * Lựa chọn giao mặc định theo khách (khớp POS defaultDeliveryChoice): 0 chành cùng chi nhánh chứng từ → giao trực
+ * tiếp; có → chành ★ (★ khác chi nhánh → chành cùng chi nhánh gắn sớm nhất). Khách lẻ → null.
+ */
+export async function defaultDeliveryChoice(
+  prisma: Pick<PrismaService, 'customerCarrier'>,
+  doc: { customerId: number | null; branchId: number | null },
+): Promise<DeliveryChoice> {
+  if (!doc.customerId) return { deliveryMode: null, deliveryCarrierId: null };
+  const links = await prisma.customerCarrier.findMany({
+    where: {
+      customerId: doc.customerId,
+      ...(doc.branchId != null ? { carrier: { branchId: doc.branchId } } : {}),
+    },
+    orderBy: [{ isDefault: 'desc' }, { id: 'asc' }],
+    select: { carrierId: true },
+    take: 1,
+  });
+  return links.length
+    ? { deliveryMode: 'carrier', deliveryCarrierId: links[0].carrierId }
+    : { deliveryMode: 'direct', deliveryCarrierId: null };
+}
+
 /** Chành trả kèm khách / chứng từ (POS hiển thị: tên · bến · địa chỉ nhận hàng) */
 export const CARRIER_BRIEF_SELECT = {
   id: true,

@@ -65,6 +65,8 @@ describe('tripSteps', () => {
       name: 'A',
       status: 'pending',
       flag: null,
+      actualLegDistanceM: null,
+      actualLegDurationS: null,
       plannedArriveAt: '2026-11-29T08:00:00.000Z',
       actualArriveAt: null,
       deliveredAt: '2026-11-29T08:05:00.000Z',
