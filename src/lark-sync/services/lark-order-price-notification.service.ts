@@ -7,8 +7,17 @@ import { findOrderPriceWarnings } from '../../orders/order-price-warnings.query'
 
 const CHAT_ID = 'oc_9c5f34c588b0c08e45c0f5fe47053ffa';
 const MAX_ROWS = 30;
+/** Mặt hàng không theo dõi giá (bán kèm / tặng): SP000321 Đá khô 500gr (loại dày), TX Thùng xốp */
+const IGNORED_PRODUCT_CODES = new Set(['SP000321', 'TX']);
 
 type PriceRow = Awaited<ReturnType<typeof findOrderPriceWarnings>>[number];
+
+/** Dòng lệch giá cần báo Lark (bỏ mặt hàng không theo dõi) */
+async function warningRows(db: PrismaService, orderId: number) {
+  return (await findOrderPriceWarnings(db, [orderId])).filter(
+    (r) => !IGNORED_PRODUCT_CODES.has(r.productCode),
+  );
+}
 
 /** Dấu vân tay các dòng lệch giá — sửa đơn mà lệch y như cũ thì không báo lại. */
 export function orderPriceWarningSignature(rows: PriceRow[]): string {
@@ -34,9 +43,7 @@ export class LarkOrderPriceNotificationService {
 
   /** Chữ ký lệch giá hiện tại của đơn (gọi trước khi sửa để chống báo trùng). */
   async signature(orderId: number): Promise<string> {
-    return orderPriceWarningSignature(
-      await findOrderPriceWarnings(this.prisma, [orderId]),
-    );
+    return orderPriceWarningSignature(await warningRows(this.prisma, orderId));
   }
 
   /** Fire-and-forget — không throw, không chặn response. */
@@ -63,7 +70,7 @@ export class LarkOrderPriceNotificationService {
       previousSignature?: string;
     },
   ): Promise<boolean> {
-    const rows = await findOrderPriceWarnings(this.prisma, [orderId]);
+    const rows = await warningRows(this.prisma, orderId);
     if (rows.length === 0) return false;
     if (
       opts.previousSignature !== undefined &&

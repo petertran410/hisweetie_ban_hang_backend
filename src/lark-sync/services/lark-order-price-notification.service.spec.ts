@@ -71,6 +71,30 @@ describe('LarkOrderPriceNotificationService', () => {
     expect(create.mock.calls[0][0].data.receive_id).toBe('oc_test');
   });
 
+  it('bỏ qua Đá khô 500gr (SP000321) và Thùng xốp (TX): chỉ còn 2 mặt hàng này thì không gửi', async () => {
+    const { service, create } = makeService({
+      rows: [
+        row({
+          productCode: 'SP000321',
+          productName: 'Đá khô 500gr (loại dày)',
+        }),
+        row({ productCode: 'TX', productName: 'Thùng xốp' }),
+      ],
+    });
+    await expect(service.notify(10, { action: 'create' })).resolves.toBe(false);
+    expect(create).not.toHaveBeenCalled();
+  });
+
+  it('có mặt hàng khác lệch giá → gửi, không kèm 2 mặt hàng bỏ qua', async () => {
+    const { service, create } = makeService({
+      rows: [row(), row({ productCode: 'TX', productName: 'Thùng xốp' })],
+    });
+    await expect(service.notify(10, { action: 'create' })).resolves.toBe(true);
+    const content = create.mock.calls[0][0].data.content as string;
+    expect(content).toContain('SP000344');
+    expect(content).not.toContain('Thùng xốp');
+  });
+
   it('không lệch giá thì không gửi', async () => {
     const { service, create } = makeService({ rows: [] });
     await expect(service.notify(10, { action: 'create' })).resolves.toBe(false);
