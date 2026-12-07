@@ -1,4 +1,8 @@
-import { BadRequestException, NotFoundException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ConflictException,
+  NotFoundException,
+} from '@nestjs/common';
 import { promises as fs } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
@@ -266,5 +270,123 @@ describe('SaloReleasesService', () => {
       'rejected',
     ]);
     expect(await service.list()).toHaveLength(1);
+  });
+});
+
+describe('SaloReleasesService – tải lên từng phần', () => {
+  let dir: string;
+  let service: SaloReleasesService;
+  const user = { id: 7, name: 'Admin' };
+
+  beforeEach(async () => {
+    dir = await fs.mkdtemp(join(tmpdir(), 'salo-chunks-'));
+    service = new SaloReleasesService(dir);
+  });
+
+  afterEach(async () => {
+    await fs.rm(dir, { recursive: true, force: true });
+  });
+
+  /** Gửi buffer theo từng đoạn `size` byte, như trang POS. */
+  async function sendInChunks(name: string, data: Buffer, size: number) {
+    for (let offset = 0; offset < data.length; offset += size) {
+      await service.writeChunk(
+        name,
+        offset,
+        data.subarray(offset, offset + size),
+      );
+    }
+  }
+
+  function release(version: string, build: number, zip: Buffer, dmg: Buffer) {
+    return JSON.stringify(descriptor(version, build, zip, dmg));
+  }
+
+  it('ghép đủ các đoạn, hoàn tất thì chuyển file vào chỗ và dọn .incoming', async () => {
+    const zip = zipBuffer(10_000);
+    const dmg = dmgBuffer(7_000);
+    await sendInChunks('Salo-1.0-1.zip', zip, 3_000);
+    await sendInChunks('Salo-1.0-1.dmg', dmg, 4_096);
+
+    const published = await service.publishUploaded({
+      release: release('1.0', 1, zip, dmg),
+      notes: 'Bản đầu',
+      user,
+    });
+    expect(published).toMatchObject({
+      version: '1.0',
+      build: 1,
+      notes: 'Bản đầu',
+    });
+    expect(await fs.readFile(join(dir, 'Salo-1.0-1.zip'))).toEqual(zip);
+    expect(await fs.readFile(join(dir, 'Salo-1.0-1.dmg'))).toEqual(dmg);
+    expect(await fs.readdir(join(dir, '.incoming'))).toEqual([]);
+    expect(await service.appcast()).toContain('files/Salo-1.0-1.zip');
+  });
+
+  it('đoạn lệch vị trí → 409; offset 0 bắt đầu lại từ đầu', async () => {
+    const zip = zipBuffer(6_000);
+    await service.writeChunk('Salo-1.0-1.zip', 0, zip.subarray(0, 3_000));
+    await expect(
+      service.writeChunk('Salo-1.0-1.zip', 4_000, zip.subarray(3_000)),
+    ).rejects.toThrow(ConflictException);
+    // Trình duyệt tải lại file từ đầu: phần cũ bị ghi đè, không nối vào.
+    await sendInChunks('Salo-1.0-1.zip', zip, 3_000);
+    expect(await fs.readFile(join(dir, '.incoming', 'Salo-1.0-1.zip'))).toEqual(
+      zip,
+    );
+  });
+
+  it('từ chối tên lạ, đoạn rỗng hoặc quá lớn', async () => {
+    await expect(
+      service.writeChunk('../x.zip', 0, zipBuffer()),
+    ).rejects.toThrow(BadRequestException);
+    await expect(
+      service.writeChunk('Salo-1.0-1.zip', 0, Buffer.alloc(0)),
+    ).rejects.toThrow(/rỗng hoặc quá lớn/);
+    await expect(
+      service.writeChunk(
+        'Salo-1.0-1.zip',
+        0,
+        Buffer.alloc(8 * 1024 * 1024 + 1),
+      ),
+    ).rejects.toThrow(/rỗng hoặc quá lớn/);
+  });
+
+  it('chưa nhận đủ hoặc sai định dạng thì không phát hành', async () => {
+    const zip = zipBuffer(6_000);
+    const dmg = dmgBuffer(4_000);
+    await service.writeChunk('Salo-1.0-1.zip', 0, zip.subarray(0, 3_000));
+    await sendInChunks('Salo-1.0-1.dmg', dmg, 4_000);
+    await expect(
+      service.publishUploaded({ release: release('1.0', 1, zip, dmg), user }),
+    ).rejects.toThrow(/chưa nhận đủ \(3000\/6000 byte\)/);
+
+    const notZip = Buffer.alloc(6_000, 1);
+    await sendInChunks('Salo-1.0-1.zip', notZip, 3_000);
+    await expect(
+      service.publishUploaded({
+        release: release('1.0', 1, notZip, dmg),
+        user,
+      }),
+    ).rejects.toThrow(/không phải file zip/);
+    expect(await service.list()).toEqual([]);
+  });
+
+  it('build vẫn phải lớn hơn bản mới nhất', async () => {
+    const zip = zipBuffer();
+    const dmg = dmgBuffer();
+    await sendInChunks('Salo-1.2-3.zip', zip, 64);
+    await sendInChunks('Salo-1.2-3.dmg', dmg, 512);
+    await service.publishUploaded({
+      release: release('1.2', 3, zip, dmg),
+      user,
+    });
+
+    await sendInChunks('Salo-1.3-1.zip', zip, 64);
+    await sendInChunks('Salo-1.3-1.dmg', dmg, 512);
+    await expect(
+      service.publishUploaded({ release: release('1.3', 1, zip, dmg), user }),
+    ).rejects.toThrow(/Build 1 phải lớn hơn bản mới nhất \(1\.2, build 3\)/);
   });
 });

@@ -1,14 +1,17 @@
 import {
+  BadRequestException,
   Body,
   Controller,
   Get,
+  HttpCode,
   Param,
   Post,
   Res,
+  UploadedFile,
   UploadedFiles,
   UseInterceptors,
 } from '@nestjs/common';
-import { FilesInterceptor } from '@nestjs/platform-express';
+import { FileInterceptor, FilesInterceptor } from '@nestjs/platform-express';
 import {
   ApiBearerAuth,
   ApiConsumes,
@@ -21,6 +24,11 @@ import { RequirePermissions } from '../auth/decorators/permissions.decorator';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { SaloReleasesService } from './salo-releases.service';
 import { PublishSaloReleaseDto } from './dto/publish-salo-release.dto';
+import {
+  CommitSaloReleaseDto,
+  UploadSaloChunkDto,
+} from './dto/upload-salo-chunk.dto';
+import { MAX_CHUNK_BYTES } from './salo-releases.util';
 
 /** Đã đăng nhập không có nghĩa là được lưu lại: Cloudflare / trình duyệt không được cache file của người có quyền. */
 const NO_STORE = 'private, no-store';
@@ -92,6 +100,50 @@ export class SaloReleasesController {
   ) {
     const release = await this.releases.publish({
       files,
+      notes: body.notes,
+      user,
+    });
+    return {
+      version: release.version,
+      build: release.build,
+      publishedAt: release.publishedAt,
+    };
+  }
+
+  /**
+   * Tải lên từng đoạn (POS web dùng cách này): mỗi request vài MB nên xong trong vài giây kể cả trên mạng chậm,
+   * thay vì một request ~50 MB bị proxy cắt sau ~2 phút. Sau khi gửi đủ zip + dmg thì gọi `commit`.
+   */
+  @Post('chunks')
+  @HttpCode(200)
+  @RequirePermissions('salo:manage')
+  @ApiConsumes('multipart/form-data')
+  @ApiOperation({ summary: 'Tải lên một đoạn file app Salo (.zip / .dmg)' })
+  @UseInterceptors(
+    FileInterceptor('chunk', {
+      limits: { fileSize: MAX_CHUNK_BYTES, files: 1 },
+    }),
+  )
+  async chunk(
+    @UploadedFile() chunk: Express.Multer.File | undefined,
+    @Body() body: UploadSaloChunkDto,
+  ) {
+    if (!chunk?.buffer?.length) {
+      throw new BadRequestException('Thiếu dữ liệu của đoạn (field "chunk")');
+    }
+    return this.releases.writeChunk(body.file, body.offset, chunk.buffer);
+  }
+
+  @Post('commit')
+  @RequirePermissions('salo:manage')
+  @ApiOperation({ summary: 'Hoàn tất bản Salo đã tải lên từng đoạn' })
+  async commit(
+    @Body() body: CommitSaloReleaseDto,
+    @CurrentUser()
+    user: { id: number; name?: string | null; email?: string | null },
+  ) {
+    const release = await this.releases.publishUploaded({
+      release: body.release,
       notes: body.notes,
       user,
     });
