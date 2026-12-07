@@ -47,6 +47,7 @@ import {
   FriendActionDto,
   SendChatMessageDto,
   SendThreadMessageDto,
+  ThreadMatchQueryDto,
   ThreadQueryDto,
   SharedGroupsQueryDto,
   UpdateZaloContactDto,
@@ -103,6 +104,12 @@ export class SmaxChatController {
     return this.service.getThreadProfile(req.user.id, q.pagePid, q.tid, q.isGroup === 'true');
   }
 
+  @Get('threads/match')
+  @RequirePermissions('smax_chat:view')
+  threadMatch(@Query() q: ThreadMatchQueryDto, @Req() req: any) {
+    return this.service.threadMatch(req.user.id, q.pagePid, q.tid, q.name, q.isGroup === 'true');
+  }
+
   @Post('threads/messages')
   @RequirePermissions('smax_chat:send')
   sendToThread(@Body() dto: SendThreadMessageDto, @Req() req: any) {
@@ -128,6 +135,13 @@ export class SmaxChatController {
   @RequirePermissions('smax_chat:send')
   skipWait(@Body() dto: SkipWaitDto, @Req() req: any) {
     return this.service.skipWait(this.actor(req), dto);
+  }
+
+  // Hội thoại của kênh đã "Bỏ qua" cảnh báo chờ (client ngoài POS tự tính cảnh báo, dùng chung "Bỏ qua")
+  @Get('threads/wait-skips')
+  @RequirePermissions('smax_chat:view')
+  waitSkips(@Query('pagePid') pagePid: string, @Req() req: any) {
+    return this.service.waitSkips(req.user.id, pagePid);
   }
 
   // Bật Meta Business AI trả lời hội thoại Messenger (API nội bộ Smax, cần SMAX_USER_TOKEN)
