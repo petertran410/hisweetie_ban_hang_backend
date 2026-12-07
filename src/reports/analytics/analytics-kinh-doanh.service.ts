@@ -2785,6 +2785,13 @@ export class AnalyticsKinhDoanhService {
 
   /** "Báo Cáo Tồn Kho Chi Tiết": tồn kho theo sản phẩm × chi nhánh (dim_product_inventory). */
   async getInventory(q: KdQueryDto) {
+    // Phạm vi loại hàng (chọn nhiều) — tồn kho không qua sổ bán hàng nên lọc tại đây.
+    const types = (q.productTypes ?? []).filter(Boolean);
+    const typesAnd = types.length
+      ? Prisma.sql`AND lower(COALESCE(pr.product_type, '')) IN (${Prisma.join(
+          types.map((t) => Prisma.sql`lower(${t})`),
+        )})`
+      : Prisma.empty;
     const rows = await this.qr<
       {
         product: string;
@@ -2806,7 +2813,7 @@ export class AnalyticsKinhDoanhService {
       JOIN products p ON p.id = pi."productId" AND p."isActive"
       LEFT JOIN branches b ON b.id = pi."branchId"
       LEFT JOIN prod pr ON pr.code = p.code
-      WHERE true ${this.prodConds(q, Prisma.raw('p.code'))}
+      WHERE true ${this.prodConds(q, Prisma.raw('p.code'))} ${typesAnd}
       GROUP BY 1, 2
       HAVING SUM(pi."onHand") <> 0 OR SUM(pi."onOrder") <> 0 OR SUM(pi.reserved) <> 0
           OR SUM(pi."nearExpiryQuantity") <> 0 OR SUM(pi."damagedQuantity") <> 0 OR SUM(pi."promoQuantity") <> 0`;

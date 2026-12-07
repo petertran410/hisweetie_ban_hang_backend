@@ -11,6 +11,7 @@ import {
   rangeDaysJoin,
   notExcludedSeller,
   OTHER_TEAM_NAME,
+  productMultiConds,
 } from '../analytics-reports.service';
 import { AnalyticsBusinessQueryDto, SaleChannelGroup } from '../dto';
 import {
@@ -103,6 +104,10 @@ const COLS = [
   'orders_all',
   'customers_all',
   'quantity_all',
+  // Mọi mặt hàng (bỏ qua bộ lọc sản phẩm) — mẫu số "% đóng góp lợi nhuận", cùng công thức netProfit.
+  'disc_alloc_all',
+  'ret_cost_all',
+  'ret_detail_all',
   'revenue', // Revenue (cấp hoá đơn)
   'inv_orders', // Total Orders
   'inv_customers', // Active Customer
@@ -196,6 +201,10 @@ interface QtFilter {
   origin?: string;
   brand?: string;
   productCode?: string;
+  /** Chọn nhiều: thương hiệu / danh mục / mã hàng. */
+  brands?: string[];
+  categories?: string[];
+  productCodes?: string[];
 }
 
 interface CteOpts {
@@ -299,6 +308,10 @@ export class AnalyticsQuanTriService {
 
     const rows = (dim: string) =>
       r.list(dim).map((o) => this.row(o.keys[0] ?? null, o.v));
+    // Năm trước chưa có dữ liệu → null (như Kinh Doanh › Tổng Quan).
+    const noPrev = await this.base.noPreviousKeys(
+      this.base.sameYearRanges(period, q.year, axis),
+    );
     return {
       ...this.head(q, period),
       compareLabel: cmp.label,
@@ -313,7 +326,7 @@ export class AnalyticsQuanTriService {
           key: k,
           label: this.base.axisLabel(axis, Number(k)),
           current: this.row(k, r.get('period', k)),
-          previous: this.row(k, r.get('sy', k)),
+          previous: noPrev.has(k) ? null : this.row(k, r.get('sy', k)),
         })),
         byVipWholesale: rows('vip').filter((x) => x.key !== null),
         byCustomerType: rows('ctype'),
@@ -395,7 +408,7 @@ export class AnalyticsQuanTriService {
           qtop AS (
             SELECT parent_name FROM (
               SELECT u.parent_name, SUM(u.v) AS v FROM (
-                SELECT x.parent_name, CASE WHEN x.ok THEN x.sub_total - x.cost ELSE 0 END AS v
+                SELECT x.parent_name, CASE WHEN x.ok THEN x.sub_total - x.disc_alloc - x.cost ELSE 0 END AS v
                 FROM qline x WHERE x.inp
                 UNION ALL SELECT x.parent_name, -x.amount FROM qretx x
                 UNION ALL SELECT x.parent_name, x.cost FROM qretl x WHERE x.inp
@@ -449,25 +462,29 @@ export class AnalyticsQuanTriService {
 
     if (view === 'product') {
       // Bookmark "Hàng Hóa" + cây lợi nhuận + "BC Chi Tiết Hàng Hóa".
+      // Mỗi nhóm có thêm dòng trả (retl, cùng khoá) → lợi nhuận trừ hàng trả của đúng mặt hàng,
+      // cộng lại khớp lợi nhuận gộp ở "Nhóm Bán". retl theo khoá lọc x.inp để mặt hàng ngoài bộ
+      // lọc không sinh dòng rỗng.
+      const prodKeys = [
+        Prisma.sql`x.product_code`,
+        Prisma.sql`x.product_name`,
+        Prisma.sql`x.product_type`,
+        Prisma.sql`x.origin`,
+        Prisma.sql`x.category`,
+        Prisma.sql`x.group2026`,
+      ];
+      const typeKeys = [
+        Prisma.sql`x.product_code`,
+        Prisma.sql`x.customer_type`,
+      ];
+      const inp = Prisma.sql`x.inp`;
       const r = await this.run(f, date, [
         { dim: 'total', src: 'line', all: true },
-        {
-          dim: 'prod',
-          src: 'line',
-          keys: [
-            Prisma.sql`x.product_code`,
-            Prisma.sql`x.product_name`,
-            Prisma.sql`x.product_type`,
-            Prisma.sql`x.origin`,
-            Prisma.sql`x.category`,
-            Prisma.sql`x.group2026`,
-          ],
-        },
-        {
-          dim: 'prodType',
-          src: 'line',
-          keys: [Prisma.sql`x.product_code`, Prisma.sql`x.customer_type`],
-        },
+        { dim: 'total', src: 'retl', all: true },
+        { dim: 'prod', src: 'line', keys: prodKeys },
+        { dim: 'prod', src: 'retl', keys: prodKeys, where: inp },
+        { dim: 'prodType', src: 'line', keys: typeKeys },
+        { dim: 'prodType', src: 'retl', keys: typeKeys, where: inp },
       ]);
       const total = r.get('total');
       const byType = new Map<
@@ -485,7 +502,7 @@ export class AnalyticsQuanTriService {
       return {
         ...head,
         /** Lợi nhuận mọi mặt hàng (ALL(dim_product)) — mẫu số contribute_profit_by_product. */
-        allProductsProfit: total.amount_all - total.cost_all,
+        allProductsProfit: this.netProfitAll(total),
         total: this.detailValues(total),
         products: r
           .list('prod')
@@ -504,14 +521,12 @@ export class AnalyticsQuanTriService {
     }
 
     // "BC Chi Tiết Khách Hàng": Chiến Lược (is_customer_key = 1) › loại khách › khách cha.
+    // Kèm dòng trả (retl) cùng khoá → lợi nhuận trừ hàng trả như "Khách Hàng Key".
+    const custKeys = [Prisma.sql`x.customer_type`, Prisma.sql`x.parent_name`];
+    const vip = Prisma.sql`x.is_vip`;
     const r = await this.run(f, date, [
-      {
-        dim: 'cust',
-        src: 'line',
-        keys: [Prisma.sql`x.customer_type`, Prisma.sql`x.parent_name`],
-        where: Prisma.sql`x.is_vip`,
-        all: true,
-      },
+      { dim: 'cust', src: 'line', keys: custKeys, where: vip, all: true },
+      { dim: 'cust', src: 'retl', keys: custKeys, where: vip, all: true },
     ]);
     return {
       ...head,
@@ -521,7 +536,7 @@ export class AnalyticsQuanTriService {
           customerType: o.keys[0],
           parentName: o.keys[1],
           ...this.detailValues(o.v),
-          allProductsProfit: o.v.amount_all - o.v.cost_all,
+          allProductsProfit: this.netProfitAll(o.v),
         }))
         .filter((x) => x.amount !== 0 || x.quantity !== 0)
         .sort((a, b) => b.amount - a.amount),
@@ -976,6 +991,9 @@ export class AnalyticsQuanTriService {
       origin: q.origin,
       brand: q.brand,
       productCode: q.productCode,
+      brands: q.brands,
+      categories: q.categories,
+      productCodes: q.productCodes,
     };
   }
 
@@ -1045,6 +1063,7 @@ export class AnalyticsQuanTriService {
     if (f.visualProductGroup)
       prodConds.push(Prisma.sql`pr.visual_group = ${f.visualProductGroup}`);
     if (f.productCode) prodConds.push(Prisma.sql`pr.code = ${f.productCode}`);
+    prodConds.push(...productMultiConds(f, 'pr', 'pr.code'));
     const inp = prodConds.length
       ? Prisma.sql`COALESCE(${Prisma.join(prodConds, ' AND ')}, false)`
       : Prisma.sql`true`;
@@ -1103,7 +1122,7 @@ export class AnalyticsQuanTriService {
     const retTail = o.returns
       ? Prisma.sql`,
       qretl AS (
-        SELECT r.return_id AS id, r.return_code AS code, r.d, r.customer_code,
+        SELECT r.return_id AS id, r.return_code AS code, r.d, r.customer_code, r.product_code,
                r.team_id, r.team_name, r.channel AS group_source,
                r.parent_name, r.customer_type, r.is_vip, r.region,
                r.product_type, r.category, r.brand, r.group2026,
@@ -1217,6 +1236,7 @@ export class AnalyticsQuanTriService {
       if (s.all) {
         m.amount_all = sum('x.sub_total', 'x.ok');
         m.cost_all = sum('x.cost', 'x.ok');
+        m.disc_alloc_all = sum('x.disc_alloc', 'x.ok');
         if (s.counts) {
           m.orders_all = cnt('x.code', 'x.ok');
           m.customers_all = cnt('x.customer_code', 'x.ok');
@@ -1239,6 +1259,10 @@ export class AnalyticsQuanTriService {
       m.ret_cost = sum('x.cost', 'x.inp');
       m.ret_qty_free = sum('x.quantity', 'x.inp AND x.sub_total = 0');
       m.ret_detail = sum('x.sub_total', 'x.inp');
+      if (s.all) {
+        m.ret_cost_all = sum('x.cost');
+        m.ret_detail_all = sum('x.sub_total');
+      }
     }
     return Prisma.join(
       COLS.map((c) => Prisma.sql`${m[c]} AS ${Prisma.raw(c)}`),
@@ -1319,8 +1343,11 @@ export class AnalyticsQuanTriService {
         : Prisma.sql`NULL::text AS ${Prisma.raw(`k${j + 1}`)}`;
     });
     const sets = Prisma.raw(names.map((n) => `(${n.join(', ')})`).join(', '));
+    // OFFSET 0: không cho Postgres gộp subquery vào câu ngoài. Khi gộp, 2 spec có khoá cùng biểu
+    // thức (vd. x.parent_name ở cả "danh mục" lẫn "mặt hàng") thành 1 cột GROUP BY và khoá đó bị
+    // NULL ở nhóm sau (đã thử trên Postgres 17) → mất khách cha / mã hàng của spec thứ hai.
     return Prisma.sql`(SELECT ${dim} AS dim, ${Prisma.join(kcols, ', ')}, ${this.specCols(group[0])}
-      FROM (SELECT x.*, ${Prisma.join(keyCols, ', ')} FROM ${this.specFrom(group[0])}) x
+      FROM (SELECT x.*, ${Prisma.join(keyCols, ', ')} FROM ${this.specFrom(group[0])} OFFSET 0) x
       GROUP BY GROUPING SETS (${sets}))`;
   }
 
@@ -1566,6 +1593,19 @@ export class AnalyticsQuanTriService {
   /** Lợi nhuận gộp = doanh thu thuần − giá vốn hàng bán thuần (giá vốn − giá vốn hàng trả). */
   private netProfit(v: QtAgg): number {
     return this.netRevenue(v) - (v.cost - v.ret_cost);
+  }
+
+  /**
+   * Lợi nhuận gộp của mọi mặt hàng (bỏ qua bộ lọc sản phẩm, vẫn trong phạm vi loại hàng) — cùng
+   * công thức netProfit để "% đóng góp lợi nhuận" của các mặt hàng cộng lại đủ 100%.
+   */
+  private netProfitAll(v: QtAgg): number {
+    return (
+      v.amount_all -
+      v.disc_alloc_all -
+      v.ret_detail_all -
+      (v.cost_all - v.ret_cost_all)
+    );
   }
 
   /** Biên lợi nhuận = lợi nhuận gộp / doanh thu thuần. */

@@ -229,6 +229,28 @@ const PARENT_MAP_TTL = 10 * 60_000;
 /** Quy tắc KPI giữ trong bộ nhớ vài giây: một trang gọi baseCtes nhiều lần song song. */
 const KPI_RULES_TTL = 5_000;
 
+/**
+ * Lọc sản phẩm chọn nhiều (thương hiệu / danh mục / mã hàng): điều kiện trên cột brand, category
+ * của alias sản phẩm (prod hoặc dòng đã có cột này) và cột mã hàng. Rỗng khi không lọc.
+ */
+export function productMultiConds(
+  q: { brands?: string[]; categories?: string[]; productCodes?: string[] },
+  alias: string,
+  codeCol: string,
+): Prisma.Sql[] {
+  const a = (c: string) => Prisma.raw(`${alias}.${c}`);
+  const out: Prisma.Sql[] = [];
+  if (q.brands?.length)
+    out.push(Prisma.sql`${a('brand')} IN (${Prisma.join(q.brands)})`);
+  if (q.categories?.length)
+    out.push(Prisma.sql`${a('category')} IN (${Prisma.join(q.categories)})`);
+  if (q.productCodes?.length)
+    out.push(
+      Prisma.sql`${Prisma.raw(codeCol)} IN (${Prisma.join(q.productCodes)})`,
+    );
+  return out;
+}
+
 export const VISUAL_PRODUCT_GROUPS = ANALYTICS_VISUAL_GROUPS;
 
 export interface MetricValues {
@@ -303,7 +325,9 @@ export class AnalyticsReportsService implements OnApplicationBootstrap {
       { year: q.year, months: q.months ?? [] },
       today,
     );
-    const productFilter = !!(q.productGroup || q.visualProductGroup);
+    const productFilter =
+      !!(q.productGroup || q.visualProductGroup) ||
+      productMultiConds(q, 'x', 'x.product_code').length > 0;
     const updatedAt = new Date().toISOString();
 
     if (!period) {
@@ -384,13 +408,17 @@ export class AnalyticsReportsService implements OnApplicationBootstrap {
       );
     }
     const axisKeys = this.axisKeys(period, q.year, axis);
+    // Năm trước chưa có dữ liệu (trước hoá đơn đầu tiên) → null: biểu đồ ngắt đường, không vẽ 0.
+    const noPrev = await this.noPreviousKeys(sameYear);
     const byPeriod = axisKeys.map((k) => {
       const cur = periodRows.find((r) => r.key === k);
       return {
         key: k,
         label: this.axisLabel(axis, Number(k)),
         current: cur ?? { ...this.zero(), key: k },
-        previous: prevByKey.get(k) ?? { ...this.zero(), key: k },
+        previous: noPrev.has(k)
+          ? null
+          : (prevByKey.get(k) ?? { ...this.zero(), key: k }),
       };
     });
 
@@ -481,6 +509,41 @@ export class AnalyticsReportsService implements OnApplicationBootstrap {
     }
     await this.ensureParentMap();
     return this.hasDataLake;
+  }
+
+  private dataStartCache?: { at: number; d: IsoDate | null };
+
+  /**
+   * Ngày (VN) của hoá đơn sớm nhất trong nguồn của sổ bán hàng: hoá đơn POS + lịch sử KiotViet
+   * (data_lake). Trước ngày này là "chưa có dữ liệu" (khác "không bán được"). Cache 30 phút.
+   */
+  async dataStart(): Promise<IsoDate | null> {
+    const c = this.dataStartCache;
+    if (c && Date.now() - c.at < 30 * 60_000) return c.d;
+    const lake = await this.dataLakeReady();
+    const r = await this.prisma.$queryRaw<{ d: string | null }[]>`
+      SELECT to_char(LEAST(
+        (SELECT MIN("purchaseDate") FROM invoices WHERE status <> 2),
+        ${lake ? Prisma.sql`(SELECT MIN("purchaseDate") FROM data_lake.invoice WHERE status <> 2)` : Prisma.sql`NULL::timestamp`}
+      ) + interval '7 hour', 'YYYY-MM-DD') AS d`;
+    const d: IsoDate | null = r[0]?.d ?? null;
+    this.dataStartCache = { at: Date.now(), d };
+    return d;
+  }
+
+  /**
+   * Điểm trục (khoá) không có dữ liệu năm trước: mọi khoảng năm trước của khoá đều kết thúc
+   * trước ngày đầu có dữ liệu → biểu đồ "so với cùng kì" để trống thay vì vẽ 0.
+   */
+  async noPreviousKeys(ranges: Range[]): Promise<Set<string>> {
+    const start = await this.dataStart();
+    const has = new Set<string>();
+    const all = new Set<string>();
+    for (const r of ranges) {
+      all.add(String(r.k));
+      if (start && r.to >= start) has.add(String(r.k));
+    }
+    return new Set([...all].filter((k) => !has.has(k)));
   }
 
   /** Chạy 1 câu SQL báo cáo với analyticsSettings (tắt JIT, sort không tràn ra đĩa…). */
@@ -813,6 +876,7 @@ export class AnalyticsReportsService implements OnApplicationBootstrap {
       prodConds.push(Prisma.sql`pr.group2026 = ${q.productGroup}`);
     if (q.visualProductGroup)
       prodConds.push(Prisma.sql`pr.visual_group = ${q.visualProductGroup}`);
+    prodConds.push(...productMultiConds(q, 'pr', 'l.product_code'));
     const prodWhere = prodConds.length
       ? Prisma.sql`WHERE ${Prisma.join(prodConds, ' AND ')}`
       : Prisma.empty;
@@ -996,6 +1060,7 @@ export class AnalyticsReportsService implements OnApplicationBootstrap {
       prodConds.push(Prisma.sql`pr.group2026 = ${q.productGroup}`);
     if (q.visualProductGroup)
       prodConds.push(Prisma.sql`pr.visual_group = ${q.visualProductGroup}`);
+    prodConds.push(...productMultiConds(q, 'pr', 'l.product_code'));
     const prodWhere = prodConds.length
       ? Prisma.sql`WHERE ${Prisma.join(prodConds, ' AND ')}`
       : Prisma.empty;
@@ -1372,6 +1437,8 @@ export class AnalyticsReportsService implements OnApplicationBootstrap {
       retProd.push(Prisma.sql`AND x.group2026 = ${q.productGroup}`);
     if (q.visualProductGroup)
       retProd.push(Prisma.sql`AND x.visual_group = ${q.visualProductGroup}`);
+    for (const c of productMultiConds(q, 'x', 'x.product_code'))
+      retProd.push(Prisma.sql`AND ${c}`);
     const retAnd = retProd.length ? Prisma.join(retProd, ' ') : Prisma.empty;
     // Dòng trả có tiền (trừ vào sản lượng thuần).
     const retPaid = Prisma.sql`(SELECT * FROM ret_line x WHERE x.amount <> 0 ${retAnd})`;
