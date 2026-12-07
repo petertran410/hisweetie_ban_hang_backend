@@ -37,6 +37,10 @@ import {
   shiftYear,
   todayVn,
 } from './analytics/analytics-period';
+import {
+  PROVINCE_MERGE_KEYS,
+  provinceKeySql,
+} from './analytics/analytics-province';
 
 // ═══════════════════════════════════════════════════════════════════════════
 // Báo cáo "Phân tích" — thay Power BI (dataset_sale, report "Báo Cáo Kinh
@@ -285,7 +289,7 @@ export interface CardValue {
  * Service Phân tích › Kinh Doanh › Tổng Quan, đồng thời là BỘ TÍNH TOÁN DÙNG CHUNG
  * cho các báo cáo Phân tích khác (inject AnalyticsReportsService rồi gọi):
  *   - baseCtes(q, dateCond): CTE cust, prod, seller, invx (hoá đơn đã lọc), line (dòng hàng đã lọc)
- *   - custCte(scope) / prodCte(): bảng khách (khách cha, loại khách, VIP, vùng) / sản phẩm
+ *   - custCte(scope) / prodCte(): bảng khách (khách cha, loại khách, VIP, vùng, tỉnh mới) / sản phẩm
  *   - invMetrics() / lineMetrics(): công thức Revenue / Orders / Active Customer / Quantity của Power BI
  *   - periodCond / axisExpr / sameYearRanges / rangeSql: kỳ hiện tại, trục thời gian, kỳ so sánh
  * KHÔNG đổi chữ ký các hàm này khi làm báo cáo khác — viết CTE riêng nối thêm nếu cần.
@@ -694,6 +698,26 @@ export class AnalyticsReportsService implements OnApplicationBootstrap {
       parent_map AS (
         SELECT * FROM unnest(${this.parentMap?.ids ?? []}::int[], ${this.parentMap?.names ?? []}::text[])
           AS t(customer_id, parent_name)
+      )${this.hasDataLake ? Prisma.sql`, ${this.provRegionCte()}` : Prisma.empty}`;
+  }
+
+  /**
+   * Khoá tỉnh → tên tỉnh mới + vùng: 34 tỉnh mới của data_lake.new_province + tên tỉnh cũ (trước
+   * sáp nhập 2025) trỏ về tỉnh mới đã gộp nó (xem analytics-province.ts).
+   */
+  private provRegionCte(): Prisma.Sql {
+    const key = provinceKeySql(Prisma.sql`p.name`);
+    return Prisma.sql`
+      prov_region AS MATERIALIZED (
+        SELECT DISTINCT ON (t.k) t.k, t.name, t.region
+        FROM (
+          SELECT ${key} AS k, p.name, p.region, 0 AS pri FROM data_lake.new_province p
+          UNION ALL
+          SELECT m.old_key, p.name, p.region, 1
+          FROM unnest(${PROVINCE_MERGE_KEYS.old}::text[], ${PROVINCE_MERGE_KEYS.new}::text[]) AS m(old_key, new_key)
+          JOIN data_lake.new_province p ON ${key} = m.new_key
+        ) t
+        ORDER BY t.k, t.pri
       )`;
   }
 
@@ -713,22 +737,28 @@ export class AnalyticsReportsService implements OnApplicationBootstrap {
       ? Prisma.sql`CASE WHEN cb.id > ${pm.maxId}::int THEN ${live}
           ELSE COALESCE(pm.parent_name, cb.name) END`
       : live;
-    const region = this.hasDataLake
-      ? Prisma.sql`(SELECT p.region FROM data_lake.new_province p
-                    WHERE lower(p.name) = lower(COALESCE(na."newCityName", oa."cityName")) LIMIT 1)`
-      : Prisma.sql`NULL::text`;
+    // Tỉnh trong địa chỉ: tỉnh mới (địa chỉ sửa gần nhất có mã tỉnh mới), không có thì tỉnh cũ
+    // (địa chỉ sửa gần nhất). Tỉnh / vùng báo cáo = tỉnh mới theo prov_region (tỉnh cũ đã gộp →
+    // tỉnh mới, tên viết như data_lake.new_province); không tra được thì giữ tên trong địa chỉ.
+    const prov = Prisma.sql`NULLIF(trim(COALESCE(NULLIF(trim(na."newCityName"), ''), oa."cityName")), '')`;
+    const lake = this.hasDataLake;
+    const regionJoin = lake
+      ? Prisma.sql`LEFT JOIN prov_region pr ON pr.k = ${provinceKeySql(prov)}`
+      : Prisma.empty;
     return Prisma.sql`
       SELECT cb.id, cb.code,
         ${parent} AS parent_name,
         ct.name AS customer_type,
         (v."customerId" IS NOT NULL) AS is_vip,
-        ${region} AS region
+        ${lake ? Prisma.sql`pr.region` : Prisma.sql`NULL::text`} AS region,
+        ${lake ? Prisma.sql`COALESCE(pr.name, ${prov})` : prov} AS province
       FROM cust_base cb
       LEFT JOIN parent_map pm ON pm.customer_id = cb.id
       LEFT JOIN addr_new na ON na."customerId" = cb.id
       LEFT JOIN addr_old oa ON oa."customerId" = cb.id
       LEFT JOIN ctype ct ON ct."customerId" = cb.id
-      LEFT JOIN vip v ON v."customerId" = cb.id`;
+      LEFT JOIN vip v ON v."customerId" = cb.id
+      ${regionJoin}`;
   }
 
   // ─────────────────────────────────────────────────────────────────────────

@@ -935,6 +935,8 @@ export class AnalyticsQuanTriService {
       FROM analytics_management_exclusions e
       LEFT JOIN customers c ON e.kind = 'customer' AND c.code = e.code
       LEFT JOIN users u ON e.kind = 'seller' AND u.id::text = e.code
+      -- Bảng còn chứa dòng phân nhóm chi phí (kind = 'expense_group') — không phải loại trừ.
+      WHERE e.kind IN ('customer', 'seller')
       ORDER BY e.kind, e.code`;
   }
 
@@ -1093,31 +1095,10 @@ export class AnalyticsQuanTriService {
         LEFT JOIN hist_pm pp ON pp.parent_name = x.parent_name
           AND pp.m = (date_trunc('month', x.d) - interval '1 month')::date`
       : Prisma.empty;
-    const provCte = o.province
-      ? Prisma.sql`,
-      qaddr_new AS (
-        SELECT DISTINCT ON ("customerId") "customerId", "newCityName"
-        FROM customer_addresses WHERE "newCityCode" IS NOT NULL
-        ORDER BY "customerId", "updatedAt" DESC
-      ),
-      qaddr_old AS (
-        SELECT DISTINCT ON ("customerId") "customerId", "cityName"
-        FROM customer_addresses ORDER BY "customerId", "updatedAt" DESC
-      ),
-      qprov AS (
-        SELECT c.code, COALESCE(na."newCityName", oa."cityName") AS province
-        FROM customers c
-        LEFT JOIN qaddr_new na ON na."customerId" = c.id
-        LEFT JOIN qaddr_old oa ON oa."customerId" = c.id
-        WHERE c.code IN (SELECT customer_code FROM invx)
-      )`
-      : Prisma.empty;
+    // Tỉnh mới của khách (bảng khách dùng chung: tỉnh cũ đã gộp → tỉnh mới).
     const provCol = o.province
-      ? Prisma.sql`, qp.province`
+      ? Prisma.sql`, cu.province`
       : Prisma.sql`, NULL::text AS province`;
-    const provJoin = o.province
-      ? Prisma.sql`LEFT JOIN qprov qp ON qp.code = x.customer_code`
-      : Prisma.empty;
 
     const retTail = o.returns
       ? Prisma.sql`,
@@ -1173,8 +1154,7 @@ export class AnalyticsQuanTriService {
       qcust AS MATERIALIZED (
         SELECT cu.*, c.name AS customer_name FROM cust cu JOIN customers c ON c.id = cu.id
       )
-      ${hist}
-      ${provCte},
+      ${hist},
       qinvx AS (
         SELECT x.id, x.code, x.d, x.total, x.discount, x.ok, x.customer_code, x.is_new,
                x.team_id, x.team_name, x.channel AS group_source,
@@ -1183,7 +1163,6 @@ export class AnalyticsQuanTriService {
         FROM invx x
         LEFT JOIN qcust cu ON cu.code = x.customer_code
         ${statusJoin}
-        ${provJoin}
         WHERE true ${custCond('x')}
       ),
       qline AS (

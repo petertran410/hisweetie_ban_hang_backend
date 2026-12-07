@@ -11,9 +11,11 @@ import {
   IsString,
   Matches,
   Max,
+  MaxLength,
   Min,
 } from 'class-validator';
 import { AnalyticsBusinessQueryDto, toNameList } from '../dto';
+import { EXPENSE_GROUP_KEYS } from './analytics-expenses';
 
 export { toNameList };
 
@@ -60,8 +62,9 @@ export const KD_SPECIAL_GROUPS = [
   'chị Bé Setup',
 ] as const;
 
-export const KD_DASHBOARD_VIEWS = ['week', 'lastWeek', 'month'] as const;
-export type KdDashboardView = (typeof KD_DASHBOARD_VIEWS)[number];
+/** BC Định Kì: loại kỳ (kỳ = tuần Thứ 2–CN / tháng / quý / năm chứa refDate). */
+export const BC_DINH_KI_UNITS = ['week', 'month', 'quarter', 'year'] as const;
+export type BcDinhKiUnit = (typeof BC_DINH_KI_UNITS)[number];
 
 export const KD_CUSTOMER_SECTIONS = [
   'overview',
@@ -151,9 +154,9 @@ export class KdQueryDto extends AnalyticsBusinessQueryDto {
   refDate?: string;
 }
 
-export class KdDashboardQueryDto extends KdQueryDto {
-  @IsIn(KD_DASHBOARD_VIEWS)
-  view!: KdDashboardView;
+export class BcDinhKiQueryDto extends KdQueryDto {
+  @IsIn(BC_DINH_KI_UNITS)
+  unit!: BcDinhKiUnit;
 }
 
 export class KdCustomerQueryDto extends KdQueryDto {
@@ -263,4 +266,16 @@ export class KdJamFlavorUpdateDto {
   @IsString()
   @IsNotEmpty()
   jamFlavor?: string;
+}
+
+/** Cấu hình › Nhóm chi phí: xếp một khoản mục vào nhóm (null = theo mặc định). */
+export class KdExpenseGroupDto {
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(300)
+  item!: string;
+
+  @IsOptional()
+  @IsIn(EXPENSE_GROUP_KEYS)
+  group?: string | null;
 }

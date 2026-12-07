@@ -110,6 +110,7 @@ import { CustomerDemandModule } from './customer-demand/customer-demand.module';
 import { ProductQualityModule } from './product-quality/product-quality.module';
 import { NewProductPriceModule } from './new-product-price/new-product-price.module';
 import { PriceChangeModule } from './price-change/price-change.module';
+import { SaloReleasesModule } from './salo-releases/salo-releases.module';
 import { InternalFinanceModule } from './internal-finance/internal-finance.module';
 import { InternalFundModule } from './internal-fund/internal-fund.module';
 import { VpsgCashModule } from './vpsg-cash/vpsg-cash.module';
@@ -240,6 +241,7 @@ import { ManufacturersModule } from './manufacturers/manufacturers.module';
     ProductQualityModule,
     NewProductPriceModule,
     PriceChangeModule,
+    SaloReleasesModule,
     InternalFinanceModule,
     InternalFundModule,
     VpsgCashModule,

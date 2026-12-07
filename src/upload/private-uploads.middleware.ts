@@ -4,8 +4,9 @@ import { posix } from 'path';
 /**
  * Thư mục dưới uploads/ KHÔNG được phục vụ công khai (chỉ đọc từ đĩa qua API
  * đã kiểm quyền). contracts: PDF hợp đồng đã ký, tải qua /api/contracts/:id/download.
+ * salo-releases: app Salo (Mac), tải qua /api/salo-releases/* (quyền salo:update).
  */
-const PRIVATE_UPLOAD_PREFIXES = ['/contracts'];
+const PRIVATE_UPLOAD_PREFIXES = ['/contracts', '/salo-releases'];
 
 /**
  * true  → đường dẫn thuộc thư mục riêng tư,

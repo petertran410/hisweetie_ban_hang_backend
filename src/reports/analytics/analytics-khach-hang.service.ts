@@ -909,10 +909,9 @@ export class AnalyticsKhachHangService {
         GROUP BY cb.code
       ),
       kname AS (
-        SELECT cb.code, cb.name, COALESCE(na."newCityName", oa."cityName") AS province
+        SELECT cb.code, cb.name, cu.province
         FROM cust_base cb
-        LEFT JOIN addr_new na ON na."customerId" = cb.id
-        LEFT JOIN addr_old oa ON oa."customerId" = cb.id
+        JOIN cust cu ON cu.id = cb.id
       ),
       ${this.salePicCtes(Prisma.sql`cust`)}`);
 
