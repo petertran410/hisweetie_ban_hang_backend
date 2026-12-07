@@ -17,6 +17,7 @@ import {
   CurrentPeriod,
   IsoDate,
   addDays,
+  mergeRanges,
   compareWindow,
   currentPeriod,
   daxDate,
@@ -33,7 +34,6 @@ import {
   KdJamFlavorUpdateDto,
   KdVisualTargetDto,
   KdVisualTargetUpdateDto,
-  KdDashboardView,
   KdMetric,
   KdPivotQueryDto,
   KdQueryDto,
@@ -123,6 +123,8 @@ const DIMS: Record<string, { sql: string; line?: boolean }> = {
   sale_admin_pic: { sql: `x.sale_admin_pic` },
   cust_team: { sql: `x.cust_team` },
   team: { sql: `x.team_name` },
+  /** Nhóm kênh bán: Direct Selling / Online / Other (sổ bán hàng). */
+  channel: { sql: `x.channel` },
   seller: { sql: `x.seller_name` },
   invoice_code: { sql: `x.code` },
   is_key: { sql: `COALESCE(x.is_key, false)::text` },
@@ -195,6 +197,7 @@ const KD_LINE_COLS = [
   'sale_admin_pic',
   'seller_name',
   'team_name',
+  'channel',
   'is_new_cust',
   'product_code',
   'product_name',
@@ -386,7 +389,7 @@ export class AnalyticsKinhDoanhService {
       ${newCtes}
       kd_cust AS MATERIALIZED (
         SELECT cu.code, c.name AS customer_name, c."totalDebt"::float8 AS debt, c.groups,
-          COALESCE(na."newCityName", oa."cityName") AS province,
+          cu.province,
           sp.sale_pic,
           ${SALE_PIC_TEAM_SQL} AS cust_team,
           (k1.customer_code IS NOT NULL OR k2.customer_code IS NOT NULL) AS is_key,
@@ -398,8 +401,6 @@ export class AnalyticsKinhDoanhService {
           ${lastCols}
         FROM cust cu
         JOIN customers c ON c.id = cu.id
-        LEFT JOIN addr_new na ON na."customerId" = cu.id
-        LEFT JOIN addr_old oa ON oa."customerId" = cu.id
         LEFT JOIN kd_salepic sp ON sp."customerId" = cu.id
         LEFT JOIN kd_cgroups cg ON cg."customerId" = cu.id
         LEFT JOIN kd_keys k1 ON k1.customer_code = cu.code
@@ -413,7 +414,7 @@ export class AnalyticsKinhDoanhService {
                kc.customer_name, kc.province, kc.debt, kc.groups, kc.sale_pic, kc.cust_team,
                kc.is_key, kc.is_key_vip, kc.dlcl_lermao, kc.dlcl_boduo, kc.dlcl_ph,
                kc.last_d, kc.sale_admin_pic,
-               x.owner_name AS seller_name, x.team_name,
+               x.owner_name AS seller_name, x.team_name, x.channel,
                ${newExpr} AS is_new_cust
         FROM invx x
         LEFT JOIN kd_cust kc ON kc.code = x.customer_code
@@ -445,7 +446,7 @@ export class AnalyticsKinhDoanhService {
                true AS is_new, x.customer_code, x.parent_name, x.customer_type, x.is_vip, x.region,
                kc.customer_name, kc.province, kc.debt, kc.groups, kc.sale_pic, kc.cust_team,
                kc.is_key, kc.is_key_vip, kc.dlcl_lermao, kc.dlcl_boduo, kc.dlcl_ph,
-               kc.last_d, kc.sale_admin_pic, x.owner_name AS seller_name, x.team_name,
+               kc.last_d, kc.sale_admin_pic, x.owner_name AS seller_name, x.team_name, x.channel,
                false AS is_new_cust, x.product_code, kp.name AS product_name, kp.convert_qty,
                0::float8 AS quantity, 0::float8 AS sub_total,
                pr.product_type, pr.brand, pr.category, pr.group2026, pr.visual_group,
@@ -597,14 +598,22 @@ export class AnalyticsKinhDoanhService {
       (a, r) => (r.to > a ? r.to : a),
       allRanges[0].to,
     );
-    const ctes = await this.ctes(
-      q,
-      Prisma.sql`x.d BETWEEN ${from}::date AND ${to}::date`,
-      {
-        needNew: parts.some((x) => x.spec.needNew),
-        needLast: parts.some((x) => x.spec.needLast),
-      },
-    );
+    // Chỉ quét các ngày thuộc khoảng (gộp khoảng chồng / liền nhau): các khoảng cách xa
+    // nhau (vd kỳ này + kỳ trước + cùng kỳ năm trước) không kéo theo cả năm ở giữa.
+    const merged = mergeRanges(allRanges);
+    const dateCond =
+      merged.length === 1
+        ? Prisma.sql`x.d BETWEEN ${from}::date AND ${to}::date`
+        : Prisma.sql`(${Prisma.join(
+            merged.map(
+              (r) => Prisma.sql`x.d BETWEEN ${r.from}::date AND ${r.to}::date`,
+            ),
+            ' OR ',
+          )})`;
+    const ctes = await this.ctes(q, dateCond, {
+      needNew: parts.some((x) => x.spec.needNew),
+      needLast: parts.some((x) => x.spec.needLast),
+    });
     const union = [...new Set(parts.flatMap((x) => x.spec.sets.flat()))];
     const metricsSql = (level: Level) =>
       level === 'line'
@@ -937,26 +946,6 @@ export class AnalyticsKinhDoanhService {
     return [...out.values()].sort((a, b) => a.from.localeCompare(b.from));
   }
 
-  /** Tuần này / tuần trước / tháng này / tháng trước theo "hôm nay" (dim_date[week_offset], month_offset). */
-  relRanges(today: IsoDate) {
-    const { y, m } = parts(today);
-    const weekStart = addDays(today, 1 - isoWeekday(today));
-    const jan1 = daxDate(y, 1, 1);
-    // revenue_detail_thisweek: WEEKNUM(TODAY) trong năm hiện tại (cắt theo năm, tới hôm nay)
-    const thisWeek = { from: weekStart < jan1 ? jan1 : weekStart, to: today };
-    const lastWeek = {
-      from: addDays(weekStart, -7),
-      to: addDays(weekStart, -1),
-    };
-    const prevWeek = {
-      from: addDays(weekStart, -14),
-      to: addDays(weekStart, -8),
-    };
-    const thisMonth = { from: daxDate(y, m, 1), to: today };
-    const lastMonth = { from: daxDate(y, m - 1, 1), to: daxDate(y, m, 0) };
-    return { thisWeek, lastWeek, prevWeek, thisMonth, lastMonth, weekStart };
-  }
-
   metricOf(r: Metrics | undefined, metric: KdMetric = 'amount'): number {
     if (!r) return 0;
     return r[metric];
@@ -1096,475 +1085,6 @@ export class AnalyticsKinhDoanhService {
     if (names.length) parts.push(Prisma.sql`${rep} IN (${Prisma.join(names)})`);
     if (reps.includes(KD_NO_REP)) parts.push(Prisma.sql`${rep} IS NULL`);
     return Prisma.sql`(${Prisma.join(parts, ' OR ')})`;
-  }
-
-  // ═════════════════════════════════════════════════════════════════════════
-  // TRANG BC ĐỊNH KÌ — phần "Chi Tiết" (các pivot) + Nợ hiện tại
-  // ═════════════════════════════════════════════════════════════════════════
-  async getPeriodicDetail(q: KdQueryDto) {
-    const today = this.today(q);
-    const rel = this.relRanges(today);
-    const { y, m } = parts(today);
-    const lm = parts(rel.lastMonth.from);
-    const period = this.period(q);
-    const weeks = period ? this.weekRanges(period, q.year) : [];
-
-    const relR: KRange[] = [
-      { k: 'tw', ...rel.thisWeek },
-      { k: 'lw', ...rel.lastWeek },
-    ];
-    const [[lines, weekly, revYear], debt, g26, vt, plan] = await Promise.all([
-      this.aggMulti(q, [
-        {
-          level: 'line',
-          sets: [[], ['group2026'], ['visual_group'], ['seller'], ['region']],
-          ranges: relR,
-        },
-        { level: 'line', sets: [['visual_group'], []], ranges: weeks },
-        {
-          level: 'inv',
-          sets: [[]],
-          ranges: period ? this.periodRanges(period, q.year, 'p') : [],
-        },
-      ]),
-      this.currentDebt(q),
-      this.group2026Targets(y, m),
-      this.visualTargets(lm.y === y ? y : y, [m]).then(async (cur) => {
-        const last =
-          lm.y === y
-            ? await this.visualTargets(y, [lm.m])
-            : await this.visualTargets(lm.y, [lm.m]);
-        return { cur, last };
-      }),
-      period
-        ? this.teamTargets(
-            q,
-            q.year,
-            Array.from({ length: parts(period.max).m }, (_, i) => i + 1),
-          )
-        : Promise.resolve([]),
-    ]);
-
-    const pick = (set: number, dim: string | null, k: string) =>
-      lines.find(
-        (r) =>
-          r.set === set &&
-          r.k === k &&
-          (dim === null || r.dims[Object.keys(r.dims)[0]] === dim),
-      );
-    const bySet = (set: number, dimKey: string) => {
-      const keys = new Set(
-        lines.filter((r) => r.set === set).map((r) => r.dims[dimKey] ?? null),
-      );
-      return [...keys].map((key) => ({
-        key,
-        thisWeek:
-          lines.find(
-            (r) => r.set === set && r.k === 'tw' && r.dims[dimKey] === key,
-          )?.amount ?? 0,
-        lastWeek:
-          lines.find(
-            (r) => r.set === set && r.k === 'lw' && r.dims[dimKey] === key,
-          )?.amount ?? 0,
-      }));
-    };
-
-    // O1: nhóm hàng 2026 — kế hoạch tuần = KPI tháng (tháng của hôm nay) / 4
-    const o1 = bySet(1, 'group2026')
-      .filter((r) => r.key !== null)
-      .map((r) => {
-        const plan = g26.has(r.key!) ? g26.get(r.key!)! / 4 : null;
-        return {
-          ...r,
-          plan,
-          rateThisWeek: this.div(r.thisWeek, plan),
-          rateLastWeek: this.div(r.lastWeek, plan),
-        };
-      })
-      .sort((a, b) => String(a.key).localeCompare(String(b.key)));
-
-    // O2: nhóm hàng hiển thị — tuần trước so với KPI tháng trước / 4
-    const vtCur = new Map(vt.cur.map((t) => [t.g, t.v]));
-    const vtLast = new Map(vt.last.map((t) => [t.g, t.v]));
-    const o2 = bySet(2, 'visual_group')
-      .filter((r) => r.key !== null)
-      .map((r) => {
-        const plan = vtCur.has(r.key!) ? vtCur.get(r.key!)! / 4 : null;
-        const planLast = vtLast.has(r.key!) ? vtLast.get(r.key!)! / 4 : null;
-        return {
-          ...r,
-          plan,
-          rateThisWeek: this.div(r.thisWeek, plan),
-          rateLastWeek: this.div(r.lastWeek, planLast),
-        };
-      })
-      .sort((a, b) => String(a.key).localeCompare(String(b.key)));
-
-    const staff = bySet(3, 'seller').sort((a, b) => b.thisWeek - a.thisWeek);
-    const central = bySet(4, 'region').filter((r) => r.key === 'Miền Trung');
-    const totals = {
-      thisWeek: pick(0, null, 'tw')?.amount ?? 0,
-      lastWeek: pick(0, null, 'lw')?.amount ?? 0,
-    };
-
-    // Pivot doanh số nhóm hàng × tuần (theo kỳ đang lọc)
-    const weekCols = weeks.map((w) => ({ key: w.k, label: w.label }));
-    const weeklyRows = new Map<string, Record<string, number>>();
-    const weeklyTotal: Record<string, number> = {};
-    for (const r of weekly) {
-      if (r.set === 0) {
-        const g = r.dims.visual_group ?? '(Trống)';
-        if (!weeklyRows.has(g)) weeklyRows.set(g, {});
-        weeklyRows.get(g)![r.k] = r.amount;
-      } else weeklyTotal[r.k] = r.amount;
-    }
-
-    const revenue = revYear[0]?.amount ?? 0;
-    const planYear = plan.reduce((s, t) => s + t.value, 0);
-
-    return {
-      today,
-      ranges: rel,
-      updatedAt: new Date().toISOString(),
-      debt: {
-        value: debt,
-        revenue,
-        plan: planYear || null,
-        rate: this.div(revenue, planYear),
-      },
-      o1,
-      o2,
-      staff,
-      central,
-      totals,
-      weekly: {
-        columns: weekCols,
-        rows: [...weeklyRows.entries()]
-          .map(([group, values]) => ({ group, values }))
-          .sort((a, b) => a.group.localeCompare(b.group)),
-        total: weeklyTotal,
-      },
-    };
-  }
-
-  // ═════════════════════════════════════════════════════════════════════════
-  // TRANG BC ĐỊNH KÌ — bảng điều hành Tuần này / Tuần trước / Tháng (html_weekly…)
-  // ═════════════════════════════════════════════════════════════════════════
-  async getPeriodicDashboard(q: KdQueryDto, view: KdDashboardView) {
-    const today = this.today(q);
-    const rel = this.relRanges(today);
-    const cur =
-      view === 'week'
-        ? rel.thisWeek
-        : view === 'lastWeek'
-          ? rel.lastWeek
-          : rel.thisMonth;
-    const prev =
-      view === 'week'
-        ? rel.lastWeek
-        : view === 'lastWeek'
-          ? rel.prevWeek
-          : rel.lastMonth;
-    // Tháng dùng để lấy KPI: tháng của "hôm nay" (KPI_target_*_thismonth).
-    const { y, m } = parts(today);
-    const R: KRange[] = [
-      { k: 'c', ...cur },
-      { k: 'p', ...prev },
-    ];
-    const div = view === 'month' ? 1 : 4;
-
-    const [[lines, inv, top], newCus, teamKpi, g26, debtInfo] =
-      await Promise.all([
-        this.aggMulti(q, [
-          {
-            level: 'line',
-            sets: [[], ['group2026'], ['visual_group'], ['region']],
-            ranges: R,
-          },
-          { level: 'inv', sets: [[], ['team']], ranges: R },
-          // Top 5 Lermao / Phượng Hoàng theo sản lượng (kỳ hiện tại)
-          {
-            level: 'line',
-            sets: [['visual_group', 'product_name']],
-            ranges: [{ k: 'c', ...cur }],
-            where: Prisma.sql`x.visual_group IN ('4.Lermao', '5.Phượng Hoàng')`,
-          },
-        ]),
-        this.firstOrderCustomers(q, R).then((rows) => ({
-          byTeam: rows.filter((r) => r.team !== null),
-          total: rows.filter((r) => r.team === null),
-        })),
-        this.teamTargets(q, y, [m]),
-        this.group2026Targets(y, m),
-        this.debtOver30(q, today),
-      ]);
-
-    const L = (set: number, k: string, key?: string, dim?: string) =>
-      lines.find(
-        (r) => r.set === set && r.k === k && (!dim || r.dims[dim] === key),
-      );
-    const I = (set: number, k: string, team?: string | null) =>
-      inv.find(
-        (r) =>
-          r.set === set && r.k === k && (set === 0 || r.dims.team === team),
-      );
-
-    const kpiTotal = teamKpi.reduce((s, t) => s + t.value, 0);
-    const revCur = L(0, 'c')?.amount ?? 0;
-    const revPrev = L(0, 'p')?.amount ?? 0;
-    const newTotal = (k: string) =>
-      newCus.total.find((r) => r.k === k) ?? { n: 0, amount: 0 };
-
-    const groups = [
-      ...new Set(lines.filter((r) => r.set === 1).map((r) => r.dims.group2026)),
-    ]
-      .filter((g): g is string => !!g)
-      .sort()
-      .map((g) => {
-        const c = L(1, 'c', g, 'group2026')?.amount ?? 0;
-        const p = L(1, 'p', g, 'group2026')?.amount ?? 0;
-        const plan = g26.has(g) ? g26.get(g)! / div : null;
-        return {
-          key: g,
-          actual: c,
-          previous: p,
-          plan,
-          rate: this.div(c, plan),
-          growth: this.growth(c, p),
-        };
-      })
-      .filter((r) => r.actual > 0);
-
-    const visual = [
-      ...new Set(
-        lines.filter((r) => r.set === 2).map((r) => r.dims.visual_group),
-      ),
-    ]
-      .filter((g): g is string => !!g)
-      .sort()
-      .map((g) => {
-        const c = L(2, 'c', g, 'visual_group')?.amount ?? 0;
-        const p = L(2, 'p', g, 'visual_group')?.amount ?? 0;
-        return {
-          key: g,
-          actual: c,
-          previous: p,
-          share: this.div(c, revCur),
-          growth: this.growth(c, p),
-        };
-      })
-      .filter((r) => r.actual > 0);
-
-    const teamNames = [
-      ...new Set(inv.filter((r) => r.set === 1).map((r) => r.dims.team)),
-    ].filter((t): t is string => !!t);
-    const teams = teamNames
-      .map((t) => {
-        const c = I(1, 'c', t);
-        const kpi = teamKpi
-          .filter((x) => x.team === t)
-          .reduce((s, x) => s + x.value, 0);
-        const target = kpi ? kpi / div : null;
-        return {
-          team: t,
-          revenue: c?.amount ?? 0,
-          orders: c?.orders ?? 0,
-          newCustomers:
-            newCus.byTeam.find((r) => r.k === 'c' && r.team === t)?.n ?? 0,
-          target,
-          rate: this.div(c?.amount ?? 0, target),
-        };
-      })
-      .filter((t) => t.revenue > 0)
-      .sort((a, b) => b.revenue - a.revenue);
-
-    const topOf = (g: string) =>
-      top
-        .filter((r) => r.dims.visual_group === g && r.quantity > 0)
-        .sort((a, b) => b.quantity - a.quantity)
-        .slice(0, 5)
-        .map((r) => ({
-          name: r.dims.product_name ?? '(Trống)',
-          quantity: r.quantity,
-          amount: r.amount,
-        }));
-
-    const target = kpiTotal ? kpiTotal / div : null;
-    return {
-      view,
-      today,
-      current: cur,
-      previous: prev,
-      updatedAt: new Date().toISOString(),
-      finance: {
-        revenue: {
-          current: revCur,
-          previous: revPrev,
-          growth: this.growth(revCur, revPrev),
-        },
-        orders: {
-          current: I(0, 'c')?.orders ?? 0,
-          previous: I(0, 'p')?.orders ?? 0,
-          growth: this.growth(I(0, 'c')?.orders ?? 0, I(0, 'p')?.orders ?? 0),
-        },
-        kpi: { actual: revCur, target, rate: this.div(revCur, target) },
-        central: {
-          current: L(3, 'c', 'Miền Trung', 'region')?.amount ?? 0,
-          previous: L(3, 'p', 'Miền Trung', 'region')?.amount ?? 0,
-        },
-      },
-      groups,
-      visual,
-      debt: debtInfo,
-      customers: {
-        newCurrent: newTotal('c').n,
-        newPrevious: newTotal('p').n,
-        newAmountCurrent: newTotal('c').amount,
-        newAmountPrevious: newTotal('p').amount,
-      },
-      teams,
-      topLermao: topOf('4.Lermao'),
-      topPhuongHoang: topOf('5.Phượng Hoàng'),
-    };
-  }
-
-  /** Công nợ cuối kỳ (mọi khách) + số khách còn nợ và đã > 30 ngày chưa mua. */
-  async debtOver30(q: KdQueryDto, today: IsoDate) {
-    const lake = await this.base.dataLakeReady();
-    const r = await this.qr<{ debt: number; n: number }[]>`
-      WITH c AS (SELECT DISTINCT ON (code) id, code, "totalDebt" FROM customers WHERE "isActive" ORDER BY code, id),
-      last AS (
-        SELECT code, MAX(d) AS d FROM (
-          SELECT c.code, (i."purchaseDate" + interval '7 hour')::date AS d
-          FROM invoices i JOIN customers c ON c.id = i."customerId" WHERE i.status <> 2
-          ${lake ? Prisma.sql`UNION ALL SELECT o."customerCode", (o."purchaseDate" + interval '7 hour')::date FROM data_lake.invoice o WHERE o.status <> 2` : Prisma.empty}
-        ) z GROUP BY code
-      )
-      SELECT COALESCE(SUM(c."totalDebt"), 0)::float8 AS debt,
-             COUNT(DISTINCT (c.code) COLLATE "C") FILTER (WHERE c."totalDebt" > 0
-               AND (${today}::date - COALESCE(l.d, date '1899-12-30')) > 30)::int AS n
-      FROM c LEFT JOIN last l ON l.code = c.code`;
-    void q;
-    return { total: Number(r[0]?.debt ?? 0), over30: Number(r[0]?.n ?? 0) };
-  }
-
-  // ═════════════════════════════════════════════════════════════════════════
-  // TRANG BC ĐỊNH KÌ — "Vùng" (html_region): tháng này theo vùng
-  // ═════════════════════════════════════════════════════════════════════════
-  async getPeriodicRegion(q: KdQueryDto) {
-    const today = this.today(q);
-    const rel = this.relRanges(today);
-    const R: KRange[] = [
-      { k: 'c', ...rel.thisMonth },
-      { k: 'p', ...rel.lastMonth },
-    ];
-    const [[lines, inv, prods], newCus] = await Promise.all([
-      this.aggMulti(q, [
-        {
-          level: 'line',
-          sets: [['region'], [], ['region', 'customer_type']],
-          ranges: R,
-        },
-        {
-          level: 'inv',
-          sets: [['region']],
-          ranges: [{ k: 'c', ...rel.thisMonth }],
-        },
-        {
-          level: 'line',
-          sets: [['region', 'product_type', 'product_name']],
-          ranges: [{ k: 'c', ...rel.thisMonth }],
-          where: Prisma.sql`x.product_type IN ('Hàng thương hiệu', 'Hàng thương mại') AND x.region IS NOT NULL`,
-        },
-      ]),
-      this.newCustomersByRegion(q, rel.thisMonth),
-    ]);
-    // active_customer_thismonth: DISTINCTCOUNT(invoice[customer_code]) → đếm theo mã khách.
-    const activeByRegion = new Map(
-      inv.map((r) => [r.dims.region ?? '', r.codes]),
-    );
-    const totalThis =
-      lines.find((r) => r.set === 1 && r.k === 'c')?.amount ?? 0;
-    const regions = [
-      ...new Set(lines.filter((r) => r.set === 0).map((r) => r.dims.region)),
-    ]
-      .filter((x): x is string => !!x)
-      .map((region) => {
-        const c =
-          lines.find(
-            (r) => r.set === 0 && r.k === 'c' && r.dims.region === region,
-          )?.amount ?? 0;
-        const p =
-          lines.find(
-            (r) => r.set === 0 && r.k === 'p' && r.dims.region === region,
-          )?.amount ?? 0;
-        const orders = inv.find((r) => r.dims.region === region)?.orders ?? 0;
-        const ct = (t: string) =>
-          lines.find(
-            (r) =>
-              r.set === 2 &&
-              r.k === 'c' &&
-              r.dims.region === region &&
-              r.dims.customer_type === t,
-          )?.amount ?? 0;
-        const top = (type: string) =>
-          prods
-            .filter(
-              (r) =>
-                r.dims.region === region &&
-                r.dims.product_type === type &&
-                r.amount > 0,
-            )
-            .sort((a, b) => b.amount - a.amount)
-            .slice(0, 10)
-            .map((r) => ({
-              name: r.dims.product_name ?? '(Trống)',
-              amount: r.amount,
-              quantity: r.quantity,
-            }));
-        return {
-          region,
-          current: c,
-          previous: p,
-          share: this.div(c, totalThis),
-          growth: this.growth(c, p),
-          activeCustomers: activeByRegion.get(region) ?? 0,
-          newCustomers: newCus.get(region) ?? 0,
-          orders,
-          aov: this.div(c, orders),
-          customerTypes: {
-            le: ct('Khách lẻ'),
-            buon: ct('Khách buôn'),
-            chuoi: ct('Khách chuỗi'),
-          },
-          topBrand: top('Hàng thương hiệu'),
-          topTrade: top('Hàng thương mại'),
-        };
-      })
-      .sort((a, b) => b.current - a.current);
-    return {
-      today,
-      month: rel.thisMonth,
-      updatedAt: new Date().toISOString(),
-      totalCurrent: totalThis,
-      regions,
-    };
-  }
-
-  /** New_Customers_ThisMonth theo vùng: khách có lần mua đầu (ngữ cảnh lọc, mọi ngày) trong tháng. */
-  private async newCustomersByRegion(
-    q: KdQueryDto,
-    r: { from: IsoDate; to: IsoDate },
-  ) {
-    const ctes = await this.ctes(q, Prisma.sql`x.d <= ${r.to}::date`);
-    const rows = await this.qr<{ region: string; n: number }[]>`
-      WITH ${ctes},
-      f AS (SELECT region, customer_code, MIN(d) AS first_d FROM kd_inv
-            WHERE customer_code IS NOT NULL GROUP BY 1, 2)
-      SELECT region, COUNT(*)::int AS n FROM f
-      WHERE first_d BETWEEN ${r.from}::date AND ${r.to}::date AND region IS NOT NULL
-      GROUP BY 1`;
-    return new Map(rows.map((x) => [x.region, Number(x.n)]));
   }
 
   // ═════════════════════════════════════════════════════════════════════════
@@ -2246,14 +1766,11 @@ export class AnalyticsKinhDoanhService {
       ),
       ${this.lastCte(lake)}
       pc AS (
-        SELECT cu.code, c.name, cu.parent_name, cu.region,
-          COALESCE(na."newCityName", oa."cityName") AS province,
+        SELECT cu.code, c.name, cu.parent_name, cu.region, cu.province,
           ${SALE_PIC_TEAM_SQL} AS cust_team,
           ${this.adminPicSql()} AS sale_admin_pic, kl.last_d,
           ${this.repOf(Prisma.raw('cu.code'))} AS rep
         FROM cust cu JOIN customers c ON c.id = cu.id
-        LEFT JOIN addr_new na ON na."customerId" = cu.id
-        LEFT JOIN addr_old oa ON oa."customerId" = cu.id
         LEFT JOIN kd_salepic sp ON sp."customerId" = cu.id
         LEFT JOIN kd_last kl ON kl.code = cu.code
         WHERE ${Prisma.join(conds, ' AND ')}
@@ -2785,6 +2302,13 @@ export class AnalyticsKinhDoanhService {
 
   /** "Báo Cáo Tồn Kho Chi Tiết": tồn kho theo sản phẩm × chi nhánh (dim_product_inventory). */
   async getInventory(q: KdQueryDto) {
+    // Phạm vi loại hàng (chọn nhiều) — tồn kho không qua sổ bán hàng nên lọc tại đây.
+    const types = (q.productTypes ?? []).filter(Boolean);
+    const typesAnd = types.length
+      ? Prisma.sql`AND lower(COALESCE(pr.product_type, '')) IN (${Prisma.join(
+          types.map((t) => Prisma.sql`lower(${t})`),
+        )})`
+      : Prisma.empty;
     const rows = await this.qr<
       {
         product: string;
@@ -2806,7 +2330,7 @@ export class AnalyticsKinhDoanhService {
       JOIN products p ON p.id = pi."productId" AND p."isActive"
       LEFT JOIN branches b ON b.id = pi."branchId"
       LEFT JOIN prod pr ON pr.code = p.code
-      WHERE true ${this.prodConds(q, Prisma.raw('p.code'))}
+      WHERE true ${this.prodConds(q, Prisma.raw('p.code'))} ${typesAnd}
       GROUP BY 1, 2
       HAVING SUM(pi."onHand") <> 0 OR SUM(pi."onOrder") <> 0 OR SUM(pi.reserved) <> 0
           OR SUM(pi."nearExpiryQuantity") <> 0 OR SUM(pi."damagedQuantity") <> 0 OR SUM(pi."promoQuantity") <> 0`;

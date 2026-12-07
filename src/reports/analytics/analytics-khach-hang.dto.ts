@@ -8,7 +8,7 @@ import {
   Max,
   Min,
 } from 'class-validator';
-import { ANALYTICS_AXES, type AnalyticsAxis } from '../dto';
+import { ANALYTICS_AXES, type AnalyticsAxis, toNameList } from '../dto';
 
 // Query của báo cáo Phân tích › Khách Hàng (trang Tất Cả, VIP, Key Persale,
 // New / Repeat / Churn Customer, Demand). Mỗi bộ lọc chọn 1 giá trị như slicer Power BI.
@@ -101,6 +101,29 @@ export class KhachHangQueryDto {
   @IsOptional()
   @IsString()
   productCode?: string;
+
+  // ── Chọn nhiều (giống các tab Kinh Doanh) ──
+  /** Phạm vi loại hàng của sổ bán hàng; bỏ trống = mọi loại hàng. */
+  @IsOptional()
+  @Transform(toNameList)
+  @IsString({ each: true })
+  productTypes?: string[];
+
+  @IsOptional()
+  @Transform(toNameList)
+  @IsString({ each: true })
+  brands?: string[];
+
+  @IsOptional()
+  @Transform(toNameList)
+  @IsString({ each: true })
+  categories?: string[];
+
+  /** Mã hàng. */
+  @IsOptional()
+  @Transform(toNameList)
+  @IsString({ each: true })
+  productCodes?: string[];
 }
 
 /** Trang VIP / Key Persale: thêm "Chọn Tuần" (số tuần WEEKNUM(…, 2) trong năm). */

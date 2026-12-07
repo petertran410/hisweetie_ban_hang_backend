@@ -11,26 +11,16 @@ import {
   IsString,
   Matches,
   Max,
+  MaxLength,
   Min,
 } from 'class-validator';
-import { AnalyticsBusinessQueryDto } from '../dto';
+import { AnalyticsBusinessQueryDto, toNameList } from '../dto';
+import { EXPENSE_GROUP_KEYS } from './analytics-expenses';
+
+export { toNameList };
 
 /** Giá trị "(Chưa có người đại diện)" của bộ lọc representatives. */
 export const KD_NO_REP = '__none__';
-
-/** Chọn nhiều theo tên: giữ nguyên từng giá trị (không tách dấu phẩy — tên có thể chứa dấu phẩy). */
-export const toNameList = ({ value }: { value: unknown }) => {
-  if (value === undefined || value === null || value === '') return undefined;
-  const arr: unknown[] = Array.isArray(value) ? value : [value];
-  const out = arr
-    .filter(
-      (v): v is string | number =>
-        typeof v === 'string' || typeof v === 'number',
-    )
-    .map((v) => String(v).trim())
-    .filter(Boolean);
-  return out.length ? out : undefined;
-};
 
 const toStrArray = ({ value }: { value: unknown }) => {
   if (value === undefined || value === null || value === '') return [];
@@ -72,8 +62,9 @@ export const KD_SPECIAL_GROUPS = [
   'chị Bé Setup',
 ] as const;
 
-export const KD_DASHBOARD_VIEWS = ['week', 'lastWeek', 'month'] as const;
-export type KdDashboardView = (typeof KD_DASHBOARD_VIEWS)[number];
+/** BC Định Kì: loại kỳ (kỳ = tuần Thứ 2–CN / tháng / quý / năm chứa refDate). */
+export const BC_DINH_KI_UNITS = ['week', 'month', 'quarter', 'year'] as const;
+export type BcDinhKiUnit = (typeof BC_DINH_KI_UNITS)[number];
 
 export const KD_CUSTOMER_SECTIONS = [
   'overview',
@@ -140,21 +131,8 @@ export class KdQueryDto extends AnalyticsBusinessQueryDto {
   @IsString()
   productCode?: string;
 
-  /** Chọn nhiều (Kinh Doanh › Khách Hàng): thương hiệu / danh mục / mã hàng — áp cùng lúc với bản 1 giá trị. */
-  @IsOptional()
-  @Transform(toNameList)
-  @IsString({ each: true })
-  brands?: string[];
-
-  @IsOptional()
-  @Transform(toNameList)
-  @IsString({ each: true })
-  categories?: string[];
-
-  @IsOptional()
-  @Transform(toNameList)
-  @IsString({ each: true })
-  productCodes?: string[];
+  // brands / categories / productCodes (chọn nhiều): thừa kế AnalyticsBusinessQueryDto — áp cùng
+  // lúc với bản 1 giá trị.
 
   /** Người đại diện (đại lý ĐLCL Lermao) của khách; KD_NO_REP = khách chưa có người đại diện. */
   @IsOptional()
@@ -176,9 +154,9 @@ export class KdQueryDto extends AnalyticsBusinessQueryDto {
   refDate?: string;
 }
 
-export class KdDashboardQueryDto extends KdQueryDto {
-  @IsIn(KD_DASHBOARD_VIEWS)
-  view!: KdDashboardView;
+export class BcDinhKiQueryDto extends KdQueryDto {
+  @IsIn(BC_DINH_KI_UNITS)
+  unit!: BcDinhKiUnit;
 }
 
 export class KdCustomerQueryDto extends KdQueryDto {
@@ -288,4 +266,16 @@ export class KdJamFlavorUpdateDto {
   @IsString()
   @IsNotEmpty()
   jamFlavor?: string;
+}
+
+/** Cấu hình › Nhóm chi phí: xếp một khoản mục vào nhóm (null = theo mặc định). */
+export class KdExpenseGroupDto {
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(300)
+  item!: string;
+
+  @IsOptional()
+  @IsIn(EXPENSE_GROUP_KEYS)
+  group?: string | null;
 }

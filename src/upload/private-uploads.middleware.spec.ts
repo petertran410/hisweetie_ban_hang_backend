@@ -18,6 +18,10 @@ describe('private-uploads.middleware', () => {
       '/%63ontracts/x.pdf',
       '/products/..%2F..%2Fcontracts/x.pdf',
       '/a\\..\\contracts\\x.pdf',
+      '/salo-releases/Salo-1.0-1.zip',
+      '/salo-releases/releases.json',
+      '/Salo-Releases/Salo-1.0-1.dmg',
+      '/a/..%2Fsalo-releases/Salo-1.0-1.zip',
     ])('chặn %p', (p) => {
       expect(isPrivateUploadPath(p)).toBe(true);
     });
@@ -26,6 +30,7 @@ describe('private-uploads.middleware', () => {
       '/bao-don/1731234567890-abc.jpg',
       '/products/cong-bo/x.pdf',
       '/contracts-old/x.pdf',
+      '/salo-releases-old/x.zip',
       '/x/contracts/y.pdf',
       '/smax-chat/abcd/file.pdf',
       '/',

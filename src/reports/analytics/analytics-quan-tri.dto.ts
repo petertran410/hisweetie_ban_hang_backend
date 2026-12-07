@@ -15,6 +15,7 @@ import {
   SALE_CHANNEL_GROUPS,
   SaleChannelGroup,
   toBool,
+  toNameList,
   toStringArray,
 } from '../dto';
 
@@ -153,6 +154,22 @@ export class QtQueryDto {
   @IsOptional()
   @IsIn(SALE_CHANNEL_GROUPS)
   channel?: SaleChannelGroup;
+
+  /** Lọc sản phẩm chọn nhiều (như Kinh Doanh › Tổng Quan): thương hiệu / danh mục / mã hàng. */
+  @IsOptional()
+  @Transform(toNameList)
+  @IsString({ each: true })
+  brands?: string[];
+
+  @IsOptional()
+  @Transform(toNameList)
+  @IsString({ each: true })
+  categories?: string[];
+
+  @IsOptional()
+  @Transform(toNameList)
+  @IsString({ each: true })
+  productCodes?: string[];
 }
 
 export class QtProfitQueryDto extends QtQueryDto {

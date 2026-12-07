@@ -11,6 +11,7 @@ import {
   posLineTotal,
   rangeDaysJoin,
   notExcludedSeller,
+  productMultiConds,
   RETURN_COUNTED_STATUS,
 } from '../analytics-reports.service';
 import { AnalyticsAxis, AnalyticsBusinessQueryDto } from '../dto';
@@ -1024,6 +1025,15 @@ export class AnalyticsKhachHangDlclService {
     if (q.productName) lineConds.push(Prisma.sql`pn.name = ${q.productName}`);
     if (q.productPhase)
       lineConds.push(Prisma.sql`ph.phase = ${q.productPhase}`);
+    // Chọn nhiều: phạm vi loại hàng + thương hiệu / danh mục / mã hàng (pr.code: dòng bán và dòng trả).
+    const types = (q.productTypes ?? []).filter(Boolean);
+    if (types.length)
+      lineConds.push(
+        Prisma.sql`lower(COALESCE(pr.product_type, '')) IN (${Prisma.join(
+          types.map((t) => Prisma.sql`lower(${t})`),
+        )})`,
+      );
+    lineConds.push(...productMultiConds(q, 'pr', 'pr.code'));
     const lineAnd = lineConds.length
       ? Prisma.sql`AND ${Prisma.join(lineConds, ' AND ')}`
       : Prisma.empty;
@@ -1976,6 +1986,8 @@ export class AnalyticsKhachHangDlclService {
       q.brand ||
       q.productPhase ||
       q.productName ||
+      !!q.productTypes?.length ||
+      productMultiConds(q, 'pr', 'pr.code').length > 0 ||
       o.productType ||
       o.program?.productType ||
       o.program?.brand ||

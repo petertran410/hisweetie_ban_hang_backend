@@ -42,6 +42,20 @@ export const toStringArray = ({ value }: { value: unknown }) => {
   return out.length ? out : undefined;
 };
 
+/** Chọn nhiều theo tên: giữ nguyên từng giá trị (không tách dấu phẩy — tên có thể chứa dấu phẩy). */
+export const toNameList = ({ value }: { value: unknown }) => {
+  if (value === undefined || value === null || value === '') return undefined;
+  const arr: unknown[] = Array.isArray(value) ? value : [value];
+  const out = arr
+    .filter(
+      (v): v is string | number =>
+        typeof v === 'string' || typeof v === 'number',
+    )
+    .map((v) => String(v).trim())
+    .filter(Boolean);
+  return out.length ? out : undefined;
+};
+
 /** "true" / "1" / true → true; "false" / "0" → false; không có giá trị → undefined. */
 export const toBool = ({ value }: { value: unknown }) => {
   if (value === undefined || value === null || value === '') return undefined;
@@ -119,6 +133,23 @@ export class AnalyticsBusinessQueryDto {
   @IsOptional()
   @IsIn(SALE_CHANNEL_GROUPS)
   channel?: SaleChannelGroup;
+
+  // ── Lọc sản phẩm chọn nhiều (lọc dòng hàng của sổ; số cấp hoá đơn như AOV / ARPC giữ nguyên) ──
+  @IsOptional()
+  @Transform(toNameList)
+  @IsString({ each: true })
+  brands?: string[];
+
+  @IsOptional()
+  @Transform(toNameList)
+  @IsString({ each: true })
+  categories?: string[];
+
+  /** Mã hàng. */
+  @IsOptional()
+  @Transform(toNameList)
+  @IsString({ each: true })
+  productCodes?: string[];
 }
 
 // ===== Cấu hình =====

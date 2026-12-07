@@ -37,6 +37,10 @@ import {
   shiftYear,
   todayVn,
 } from './analytics/analytics-period';
+import {
+  PROVINCE_MERGE_KEYS,
+  provinceKeySql,
+} from './analytics/analytics-province';
 
 // ═══════════════════════════════════════════════════════════════════════════
 // Báo cáo "Phân tích" — thay Power BI (dataset_sale, report "Báo Cáo Kinh
@@ -229,6 +233,28 @@ const PARENT_MAP_TTL = 10 * 60_000;
 /** Quy tắc KPI giữ trong bộ nhớ vài giây: một trang gọi baseCtes nhiều lần song song. */
 const KPI_RULES_TTL = 5_000;
 
+/**
+ * Lọc sản phẩm chọn nhiều (thương hiệu / danh mục / mã hàng): điều kiện trên cột brand, category
+ * của alias sản phẩm (prod hoặc dòng đã có cột này) và cột mã hàng. Rỗng khi không lọc.
+ */
+export function productMultiConds(
+  q: { brands?: string[]; categories?: string[]; productCodes?: string[] },
+  alias: string,
+  codeCol: string,
+): Prisma.Sql[] {
+  const a = (c: string) => Prisma.raw(`${alias}.${c}`);
+  const out: Prisma.Sql[] = [];
+  if (q.brands?.length)
+    out.push(Prisma.sql`${a('brand')} IN (${Prisma.join(q.brands)})`);
+  if (q.categories?.length)
+    out.push(Prisma.sql`${a('category')} IN (${Prisma.join(q.categories)})`);
+  if (q.productCodes?.length)
+    out.push(
+      Prisma.sql`${Prisma.raw(codeCol)} IN (${Prisma.join(q.productCodes)})`,
+    );
+  return out;
+}
+
 export const VISUAL_PRODUCT_GROUPS = ANALYTICS_VISUAL_GROUPS;
 
 export interface MetricValues {
@@ -263,7 +289,7 @@ export interface CardValue {
  * Service Phân tích › Kinh Doanh › Tổng Quan, đồng thời là BỘ TÍNH TOÁN DÙNG CHUNG
  * cho các báo cáo Phân tích khác (inject AnalyticsReportsService rồi gọi):
  *   - baseCtes(q, dateCond): CTE cust, prod, seller, invx (hoá đơn đã lọc), line (dòng hàng đã lọc)
- *   - custCte(scope) / prodCte(): bảng khách (khách cha, loại khách, VIP, vùng) / sản phẩm
+ *   - custCte(scope) / prodCte(): bảng khách (khách cha, loại khách, VIP, vùng, tỉnh mới) / sản phẩm
  *   - invMetrics() / lineMetrics(): công thức Revenue / Orders / Active Customer / Quantity của Power BI
  *   - periodCond / axisExpr / sameYearRanges / rangeSql: kỳ hiện tại, trục thời gian, kỳ so sánh
  * KHÔNG đổi chữ ký các hàm này khi làm báo cáo khác — viết CTE riêng nối thêm nếu cần.
@@ -303,7 +329,9 @@ export class AnalyticsReportsService implements OnApplicationBootstrap {
       { year: q.year, months: q.months ?? [] },
       today,
     );
-    const productFilter = !!(q.productGroup || q.visualProductGroup);
+    const productFilter =
+      !!(q.productGroup || q.visualProductGroup) ||
+      productMultiConds(q, 'x', 'x.product_code').length > 0;
     const updatedAt = new Date().toISOString();
 
     if (!period) {
@@ -384,13 +412,17 @@ export class AnalyticsReportsService implements OnApplicationBootstrap {
       );
     }
     const axisKeys = this.axisKeys(period, q.year, axis);
+    // Năm trước chưa có dữ liệu (trước hoá đơn đầu tiên) → null: biểu đồ ngắt đường, không vẽ 0.
+    const noPrev = await this.noPreviousKeys(sameYear);
     const byPeriod = axisKeys.map((k) => {
       const cur = periodRows.find((r) => r.key === k);
       return {
         key: k,
         label: this.axisLabel(axis, Number(k)),
         current: cur ?? { ...this.zero(), key: k },
-        previous: prevByKey.get(k) ?? { ...this.zero(), key: k },
+        previous: noPrev.has(k)
+          ? null
+          : (prevByKey.get(k) ?? { ...this.zero(), key: k }),
       };
     });
 
@@ -481,6 +513,41 @@ export class AnalyticsReportsService implements OnApplicationBootstrap {
     }
     await this.ensureParentMap();
     return this.hasDataLake;
+  }
+
+  private dataStartCache?: { at: number; d: IsoDate | null };
+
+  /**
+   * Ngày (VN) của hoá đơn sớm nhất trong nguồn của sổ bán hàng: hoá đơn POS + lịch sử KiotViet
+   * (data_lake). Trước ngày này là "chưa có dữ liệu" (khác "không bán được"). Cache 30 phút.
+   */
+  async dataStart(): Promise<IsoDate | null> {
+    const c = this.dataStartCache;
+    if (c && Date.now() - c.at < 30 * 60_000) return c.d;
+    const lake = await this.dataLakeReady();
+    const r = await this.prisma.$queryRaw<{ d: string | null }[]>`
+      SELECT to_char(LEAST(
+        (SELECT MIN("purchaseDate") FROM invoices WHERE status <> 2),
+        ${lake ? Prisma.sql`(SELECT MIN("purchaseDate") FROM data_lake.invoice WHERE status <> 2)` : Prisma.sql`NULL::timestamp`}
+      ) + interval '7 hour', 'YYYY-MM-DD') AS d`;
+    const d: IsoDate | null = r[0]?.d ?? null;
+    this.dataStartCache = { at: Date.now(), d };
+    return d;
+  }
+
+  /**
+   * Điểm trục (khoá) không có dữ liệu năm trước: mọi khoảng năm trước của khoá đều kết thúc
+   * trước ngày đầu có dữ liệu → biểu đồ "so với cùng kì" để trống thay vì vẽ 0.
+   */
+  async noPreviousKeys(ranges: Range[]): Promise<Set<string>> {
+    const start = await this.dataStart();
+    const has = new Set<string>();
+    const all = new Set<string>();
+    for (const r of ranges) {
+      all.add(String(r.k));
+      if (start && r.to >= start) has.add(String(r.k));
+    }
+    return new Set([...all].filter((k) => !has.has(k)));
   }
 
   /** Chạy 1 câu SQL báo cáo với analyticsSettings (tắt JIT, sort không tràn ra đĩa…). */
@@ -631,6 +698,26 @@ export class AnalyticsReportsService implements OnApplicationBootstrap {
       parent_map AS (
         SELECT * FROM unnest(${this.parentMap?.ids ?? []}::int[], ${this.parentMap?.names ?? []}::text[])
           AS t(customer_id, parent_name)
+      )${this.hasDataLake ? Prisma.sql`, ${this.provRegionCte()}` : Prisma.empty}`;
+  }
+
+  /**
+   * Khoá tỉnh → tên tỉnh mới + vùng: 34 tỉnh mới của data_lake.new_province + tên tỉnh cũ (trước
+   * sáp nhập 2025) trỏ về tỉnh mới đã gộp nó (xem analytics-province.ts).
+   */
+  private provRegionCte(): Prisma.Sql {
+    const key = provinceKeySql(Prisma.sql`p.name`);
+    return Prisma.sql`
+      prov_region AS MATERIALIZED (
+        SELECT DISTINCT ON (t.k) t.k, t.name, t.region
+        FROM (
+          SELECT ${key} AS k, p.name, p.region, 0 AS pri FROM data_lake.new_province p
+          UNION ALL
+          SELECT m.old_key, p.name, p.region, 1
+          FROM unnest(${PROVINCE_MERGE_KEYS.old}::text[], ${PROVINCE_MERGE_KEYS.new}::text[]) AS m(old_key, new_key)
+          JOIN data_lake.new_province p ON ${key} = m.new_key
+        ) t
+        ORDER BY t.k, t.pri
       )`;
   }
 
@@ -650,22 +737,28 @@ export class AnalyticsReportsService implements OnApplicationBootstrap {
       ? Prisma.sql`CASE WHEN cb.id > ${pm.maxId}::int THEN ${live}
           ELSE COALESCE(pm.parent_name, cb.name) END`
       : live;
-    const region = this.hasDataLake
-      ? Prisma.sql`(SELECT p.region FROM data_lake.new_province p
-                    WHERE lower(p.name) = lower(COALESCE(na."newCityName", oa."cityName")) LIMIT 1)`
-      : Prisma.sql`NULL::text`;
+    // Tỉnh trong địa chỉ: tỉnh mới (địa chỉ sửa gần nhất có mã tỉnh mới), không có thì tỉnh cũ
+    // (địa chỉ sửa gần nhất). Tỉnh / vùng báo cáo = tỉnh mới theo prov_region (tỉnh cũ đã gộp →
+    // tỉnh mới, tên viết như data_lake.new_province); không tra được thì giữ tên trong địa chỉ.
+    const prov = Prisma.sql`NULLIF(trim(COALESCE(NULLIF(trim(na."newCityName"), ''), oa."cityName")), '')`;
+    const lake = this.hasDataLake;
+    const regionJoin = lake
+      ? Prisma.sql`LEFT JOIN prov_region pr ON pr.k = ${provinceKeySql(prov)}`
+      : Prisma.empty;
     return Prisma.sql`
       SELECT cb.id, cb.code,
         ${parent} AS parent_name,
         ct.name AS customer_type,
         (v."customerId" IS NOT NULL) AS is_vip,
-        ${region} AS region
+        ${lake ? Prisma.sql`pr.region` : Prisma.sql`NULL::text`} AS region,
+        ${lake ? Prisma.sql`COALESCE(pr.name, ${prov})` : prov} AS province
       FROM cust_base cb
       LEFT JOIN parent_map pm ON pm.customer_id = cb.id
       LEFT JOIN addr_new na ON na."customerId" = cb.id
       LEFT JOIN addr_old oa ON oa."customerId" = cb.id
       LEFT JOIN ctype ct ON ct."customerId" = cb.id
-      LEFT JOIN vip v ON v."customerId" = cb.id`;
+      LEFT JOIN vip v ON v."customerId" = cb.id
+      ${regionJoin}`;
   }
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -813,6 +906,7 @@ export class AnalyticsReportsService implements OnApplicationBootstrap {
       prodConds.push(Prisma.sql`pr.group2026 = ${q.productGroup}`);
     if (q.visualProductGroup)
       prodConds.push(Prisma.sql`pr.visual_group = ${q.visualProductGroup}`);
+    prodConds.push(...productMultiConds(q, 'pr', 'l.product_code'));
     const prodWhere = prodConds.length
       ? Prisma.sql`WHERE ${Prisma.join(prodConds, ' AND ')}`
       : Prisma.empty;
@@ -996,6 +1090,7 @@ export class AnalyticsReportsService implements OnApplicationBootstrap {
       prodConds.push(Prisma.sql`pr.group2026 = ${q.productGroup}`);
     if (q.visualProductGroup)
       prodConds.push(Prisma.sql`pr.visual_group = ${q.visualProductGroup}`);
+    prodConds.push(...productMultiConds(q, 'pr', 'l.product_code'));
     const prodWhere = prodConds.length
       ? Prisma.sql`WHERE ${Prisma.join(prodConds, ' AND ')}`
       : Prisma.empty;
@@ -1372,6 +1467,8 @@ export class AnalyticsReportsService implements OnApplicationBootstrap {
       retProd.push(Prisma.sql`AND x.group2026 = ${q.productGroup}`);
     if (q.visualProductGroup)
       retProd.push(Prisma.sql`AND x.visual_group = ${q.visualProductGroup}`);
+    for (const c of productMultiConds(q, 'x', 'x.product_code'))
+      retProd.push(Prisma.sql`AND ${c}`);
     const retAnd = retProd.length ? Prisma.join(retProd, ' ') : Prisma.empty;
     // Dòng trả có tiền (trừ vào sản lượng thuần).
     const retPaid = Prisma.sql`(SELECT * FROM ret_line x WHERE x.amount <> 0 ${retAnd})`;

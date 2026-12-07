@@ -7,6 +7,7 @@ import {
   ParseIntPipe,
   Patch,
   Post,
+  Put,
   Query,
   UseGuards,
   UseInterceptors,
@@ -16,14 +17,18 @@ import { JwtAuthGuard } from '../../auth/guards/jwt-auth.guard';
 import { ReportPermission } from '../../auth/decorators/report-permission.decorator';
 import { ReportsPermissionGuard } from '../reports-permission.guard';
 import { AnalyticsKinhDoanhService } from './analytics-kinh-doanh.service';
+import { AnalyticsBcDinhKiService } from './analytics-bc-dinh-ki.service';
+import { AnalyticsBcDinhKiFinanceService } from './analytics-bc-dinh-ki-tai-chinh.service';
+import { AnalyticsBcDinhKiStockService } from './analytics-bc-dinh-ki-kho.service';
 import {
+  BcDinhKiQueryDto,
   KdChurnQueryDto,
   KdCustomerQueryDto,
+  KdExpenseGroupDto,
   KdJamFlavorDto,
   KdJamFlavorUpdateDto,
   KdVisualTargetDto,
   KdVisualTargetUpdateDto,
-  KdDashboardQueryDto,
   KdPivotQueryDto,
   KdQueryDto,
 } from './analytics-kinh-doanh.dto';
@@ -38,7 +43,12 @@ import { AnalyticsCacheInterceptor } from './analytics-cache';
 @ReportPermission({ key: 'reports:analytics_business' })
 @Controller('reports/analytics/kinh-doanh')
 export class AnalyticsKinhDoanhController {
-  constructor(private readonly service: AnalyticsKinhDoanhService) {}
+  constructor(
+    private readonly service: AnalyticsKinhDoanhService,
+    private readonly dinhKi: AnalyticsBcDinhKiService,
+    private readonly dinhKiFinance: AnalyticsBcDinhKiFinanceService,
+    private readonly dinhKiStock: AnalyticsBcDinhKiStockService,
+  ) {}
 
   /** Danh sách cho các bộ lọc riêng (loại hàng, thương hiệu, danh mục, sản phẩm, khách cha…). */
   @Get('options')
@@ -46,22 +56,70 @@ export class AnalyticsKinhDoanhController {
     return this.service.getOptions();
   }
 
-  /** BC Định Kì › Chi Tiết: pivot nhóm hàng × tuần, O1/O2/O3, hiệu quả nhân sự, nợ hiện tại. */
-  @Get('bc-dinh-ki')
-  periodicDetail(@Query() q: KdQueryDto) {
-    return this.service.getPeriodicDetail(q);
+  /** BC Định Kì › Tóm tắt + Kinh doanh: số bán hàng theo kỳ (tuần / tháng / quý / năm chứa refDate). */
+  @Get('bc-dinh-ki/kinh-doanh')
+  periodicSales(@Query() q: BcDinhKiQueryDto) {
+    return this.dinhKi.getSales(q);
   }
 
-  /** BC Định Kì › Tuần Này / Tuần Trước / Tháng (html_weekly, html_last_week, html_monthly). */
-  @Get('bc-dinh-ki/dashboard')
-  periodicDashboard(@Query() q: KdDashboardQueryDto) {
-    return this.service.getPeriodicDashboard(q, q.view);
+  /** BC Định Kì: doanh thu thuần / giá vốn / lợi nhuận gộp theo kỳ — số giá vốn cần quyền Quản Trị. */
+  @Get('bc-dinh-ki/loi-nhuan')
+  @ReportPermission({ key: 'reports:analytics_management' })
+  periodicProfit(@Query() q: BcDinhKiQueryDto) {
+    return this.dinhKi.getProfit(q);
   }
 
-  /** BC Định Kì › Vùng (html_region). */
-  @Get('bc-dinh-ki/vung')
-  periodicRegion(@Query() q: KdQueryDto) {
-    return this.service.getPeriodicRegion(q);
+  /** BC Định Kì › Tài chính: lãi thuần (doanh thu, giá vốn, chi phí theo nhóm) — cần quyền Quản Trị. */
+  @Get('bc-dinh-ki/tai-chinh')
+  @ReportPermission({ key: 'reports:analytics_management' })
+  periodicFinance(@Query() q: BcDinhKiQueryDto) {
+    return this.dinhKi.getFinance(q);
+  }
+
+  // BC Định Kì › Tài chính: mỗi phần giữ quyền của báo cáo gốc tương ứng.
+
+  /** Tiền: sổ quỹ (tồn đầu / thu / chi / tồn cuối) + quỹ tiền mặt nội bộ. */
+  @Get('bc-dinh-ki/tai-chinh/tien')
+  @ReportPermission({ key: 'reports:financial' })
+  periodicCash(@Query() q: BcDinhKiQueryDto) {
+    return this.dinhKiFinance.getCash(q);
+  }
+
+  /** Công nợ phải thu khách: đầu kỳ / bán ghi nợ / thu / cuối kỳ, DSO, top khách nợ. */
+  @Get('bc-dinh-ki/tai-chinh/phai-thu')
+  @ReportPermission({ key: 'reports:customer_debt' })
+  periodicReceivables(@Query() q: BcDinhKiQueryDto) {
+    return this.dinhKiFinance.getReceivables(q);
+  }
+
+  /** Công nợ phải trả NCC + nhà sản xuất: đầu kỳ / mua + gia công / đã trả / cuối kỳ, DPO. */
+  @Get('bc-dinh-ki/tai-chinh/phai-tra')
+  @ReportPermission({ key: 'reports:supplier_debt' })
+  periodicPayables(@Query() q: BcDinhKiQueryDto) {
+    return this.dinhKiFinance.getPayables(q);
+  }
+
+  // BC Định Kì › Kho: mỗi phần giữ quyền của báo cáo gốc tương ứng.
+
+  /** Tồn kho & xuất nhập: giá trị tồn đầu / cuối kỳ, theo kho / loại hàng, xuất nhập theo loại, hàng chậm bán. */
+  @Get('bc-dinh-ki/kho/ton')
+  @ReportPermission({ key: 'reports:product_inoutstock' })
+  periodicStock(@Query() q: BcDinhKiQueryDto) {
+    return this.dinhKiStock.getStock(q);
+  }
+
+  /** Hao hụt: kiểm kho thiếu / thừa + hàng huỷ. */
+  @Get('bc-dinh-ki/kho/hao-hut')
+  @ReportPermission({ key: 'reports:product_damage' })
+  periodicStockLosses(@Query() q: BcDinhKiQueryDto) {
+    return this.dinhKiStock.getLosses(q);
+  }
+
+  /** Cảnh báo kho: hàng loại B / cận date / khuyến mãi, đang chuyển kho, sắp hết hàng. */
+  @Get('bc-dinh-ki/kho/canh-bao')
+  @ReportPermission({ key: 'reports:analytics_purchasing' })
+  periodicStockAlerts(@Query() q: BcDinhKiQueryDto) {
+    return this.dinhKiStock.getAlerts(q);
   }
 
   /** Pivot (matrix) chung, tải theo cấp: rows = các cấp dòng, path = giá trị các cấp trên. */
@@ -128,6 +186,19 @@ export class AnalyticsKinhDoanhController {
   @ReportPermission({ key: 'reports:analytics_config' })
   deleteVisualTarget(@Param('id', ParseIntPipe) id: number) {
     return this.service.deleteVisualTarget(id);
+  }
+
+  /** Khoản mục chi phí → nhóm của báo cáo Lãi thuần. */
+  @Get('config/expense-groups')
+  @ReportPermission({ key: 'reports:analytics_config' })
+  listExpenseGroups() {
+    return this.dinhKi.listExpenseGroups();
+  }
+
+  @Put('config/expense-groups')
+  @ReportPermission({ key: 'reports:analytics_config' })
+  setExpenseGroup(@Body() dto: KdExpenseGroupDto) {
+    return this.dinhKi.setExpenseGroup(dto);
   }
 
   @Get('config/jam-flavors')

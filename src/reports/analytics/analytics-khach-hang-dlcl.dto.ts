@@ -124,6 +124,28 @@ export class AnalyticsDlclQueryDto {
   @IsString()
   productName?: string;
 
+  // ── Chọn nhiều (giống các tab Kinh Doanh) ──
+  @IsOptional()
+  @Transform(toNameList)
+  @IsString({ each: true })
+  productTypes?: string[];
+
+  @IsOptional()
+  @Transform(toNameList)
+  @IsString({ each: true })
+  brands?: string[];
+
+  @IsOptional()
+  @Transform(toNameList)
+  @IsString({ each: true })
+  categories?: string[];
+
+  /** Mã hàng. */
+  @IsOptional()
+  @Transform(toNameList)
+  @IsString({ each: true })
+  productCodes?: string[];
+
   /** Người đại diện (đại lý ĐLCL Lermao) của khách; '__none__' = khách chưa có người đại diện. */
   @IsOptional()
   @Transform(toNameList)

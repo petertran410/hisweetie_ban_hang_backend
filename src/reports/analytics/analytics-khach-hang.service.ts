@@ -10,6 +10,7 @@ import {
   LineAgg,
   analyticsSettings,
   notExcludedSeller,
+  productMultiConds,
 } from '../analytics-reports.service';
 import { AnalyticsBusinessQueryDto } from '../dto';
 import {
@@ -801,7 +802,8 @@ export class AnalyticsKhachHangService {
       q.productType ||
       q.brand ||
       q.productPhase ||
-      q.productCode
+      q.productCode ||
+      productMultiConds(q, 'x', 'x.product_code').length > 0
     );
   }
 
@@ -815,11 +817,13 @@ export class AnalyticsKhachHangService {
     opts: CteOpts = {},
   ): Promise<Prisma.Sql> {
     const lake = await this.base.dataLakeReady();
+    // Phạm vi loại hàng là phạm vi của sổ (như các tab Kinh Doanh): tiền hoá đơn = các dòng trong phạm vi.
     const baseQ = {
       year: q.year,
       months: q.months,
       customerGroupId: q.customerGroupId,
       region: q.region,
+      productTypes: q.productTypes,
     } as AnalyticsBusinessQueryDto;
     const base = await this.base.baseCtes(baseQ, dateCond, {
       ledger: true,
@@ -853,11 +857,25 @@ export class AnalyticsKhachHangService {
       prodConds.push(
         Prisma.sql`COALESCE(ph.phase, 'Không Bán') = ${q.productPhase}`,
       );
+    // Chọn nhiều: danh mục / mã hàng cùng chỗ lọc hàng; thương hiệu tách riêng như bản 1 giá trị.
+    prodConds.push(
+      ...productMultiConds(
+        { categories: q.categories, productCodes: q.productCodes },
+        'pr',
+        'l.product_code',
+      ),
+    );
     const prodWhere = prodConds.length
       ? Prisma.join(prodConds, ' AND ')
       : Prisma.sql`true`;
-    const brandWhere = q.brand
-      ? Prisma.sql`x.brand = ${q.brand}`
+    const brandConds = productMultiConds(
+      { brands: q.brands },
+      'x',
+      'x.product_code',
+    );
+    if (q.brand) brandConds.push(Prisma.sql`x.brand = ${q.brand}`);
+    const brandWhere = brandConds.length
+      ? Prisma.join(brandConds, ' AND ')
       : Prisma.sql`true`;
 
     const chain: Prisma.Sql[] = [base];
@@ -891,10 +909,9 @@ export class AnalyticsKhachHangService {
         GROUP BY cb.code
       ),
       kname AS (
-        SELECT cb.code, cb.name, COALESCE(na."newCityName", oa."cityName") AS province
+        SELECT cb.code, cb.name, cu.province
         FROM cust_base cb
-        LEFT JOIN addr_new na ON na."customerId" = cb.id
-        LEFT JOIN addr_old oa ON oa."customerId" = cb.id
+        JOIN cust cu ON cu.id = cb.id
       ),
       ${this.salePicCtes(Prisma.sql`cust`)}`);
 

@@ -41,6 +41,20 @@ export function edate(date: IsoDate, months: number): IsoDate {
   return `${ty}-${pad(tm)}-${pad(Math.min(d, lastDay))}`;
 }
 
+/** Gộp các khoảng ngày chồng / liền nhau (sắp theo ngày bắt đầu). */
+export function mergeRanges(
+  ranges: { from: IsoDate; to: IsoDate }[],
+): { from: IsoDate; to: IsoDate }[] {
+  const out: { from: IsoDate; to: IsoDate }[] = [];
+  for (const r of [...ranges].sort((a, b) => a.from.localeCompare(b.from))) {
+    const last = out[out.length - 1];
+    if (last && r.from <= addDays(last.to, 1)) {
+      if (r.to > last.to) last.to = r.to;
+    } else out.push({ from: r.from, to: r.to });
+  }
+  return out;
+}
+
 /** Hôm nay theo giờ Việt Nam (UTC+7). */
 export function todayVn(now: Date = new Date()): IsoDate {
   const vn = new Date(now.getTime() + 7 * 3600 * 1000);

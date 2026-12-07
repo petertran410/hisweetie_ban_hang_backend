@@ -11,6 +11,9 @@ import { AnalyticsReportsService } from './analytics-reports.service';
 import { AnalyticsConfigService } from './analytics-config.service';
 import { AnalyticsKinhDoanhController } from './analytics/analytics-kinh-doanh.controller';
 import { AnalyticsKinhDoanhService } from './analytics/analytics-kinh-doanh.service';
+import { AnalyticsBcDinhKiService } from './analytics/analytics-bc-dinh-ki.service';
+import { AnalyticsBcDinhKiFinanceService } from './analytics/analytics-bc-dinh-ki-tai-chinh.service';
+import { AnalyticsBcDinhKiStockService } from './analytics/analytics-bc-dinh-ki-kho.service';
 import { AnalyticsQuanTriController } from './analytics/analytics-quan-tri.controller';
 import { AnalyticsQuanTriService } from './analytics/analytics-quan-tri.service';
 import { AnalyticsKhachHangController } from './analytics/analytics-khach-hang.controller';
@@ -59,6 +62,9 @@ import { AuthModule } from '../auth/auth.module';
     AnalyticsReportsService,
     AnalyticsConfigService,
     AnalyticsKinhDoanhService,
+    AnalyticsBcDinhKiService,
+    AnalyticsBcDinhKiFinanceService,
+    AnalyticsBcDinhKiStockService,
     AnalyticsQuanTriService,
     AnalyticsKhachHangService,
     AnalyticsKhachHangDlclService,
