@@ -659,4 +659,51 @@ describe('AiComposeService', () => {
     });
     expect(result).toEqual({ drafts: ['a', 'b', 'c'] });
   });
+
+  it('giá cho tin nhắc đặt lại: theo bảng giá của khách, không lấy giá hoá đơn cũ', async () => {
+    const { service, prisma } = make('{"drafts":[]}');
+    prisma.invoiceDetail.findMany.mockResolvedValue([
+      {
+        productId: 2,
+        quantity: 1,
+        totalPrice: 1550000,
+        quantityUnit: 'base',
+        conversionValueSnapshot: 1,
+        invoice: { code: 'HD9', purchaseDate: new Date('2026-11-01') },
+      },
+    ]);
+    const res = await service.bookPrices(
+      actor(['products:view_sale_price']),
+      3,
+      [2, 4],
+    );
+    expect(res.book).toBe('BG sỉ');
+    // MX02 theo BG sỉ (không phải 1.550.000 của hoá đơn cũ); SR01 không có trong bảng giá → giá gốc
+    expect([...res.prices]).toEqual([
+      [2, 1600000],
+      [4, 120000],
+    ]);
+    const noPerm = await service.bookPrices(actor([]), 3, [2, 4]);
+    expect(noPerm).toEqual({ book: null, prices: new Map() });
+  });
+
+  it('nhắc đặt lại: cần khách + lịch sử mua; số liệu đưa nguyên vào prompt', async () => {
+    const { service, complete } = make('{"drafts":["Dạ chị ơi…","Chị ơi…"]}');
+    await expect(
+      service.run(actor([]), { mode: 'reorder', pagePid: 'zlwA', tid: 'zlw1' }),
+    ).rejects.toThrow('chưa gắn khách POS');
+    const facts =
+      'Món khách hay lấy (giá hiện tại theo BG sỉ):\n- Mứt xoài nhiệt đới thùng 12 hộp (Thùng): 1.600.000 đ';
+    const result = await service.run(actor([]), {
+      mode: 'reorder',
+      pagePid: 'zlwA',
+      tid: 'zlw1',
+      customerId: 3,
+      facts,
+    });
+    expect(result).toEqual({ drafts: ['Dạ chị ơi…', 'Chị ơi…'] });
+    const prompt = JSON.stringify((complete.mock.calls as unknown[][])[0][0]);
+    expect(prompt).toContain('1.600.000 đ');
+    expect(prompt).toContain('nhắc khách đặt lại');
+  });
 });

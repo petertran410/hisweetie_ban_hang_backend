@@ -1,6 +1,14 @@
 import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import { AiComposeService, type ComposeActor } from './ai-compose.service';
+import {
+  dueProducts,
+  dueStocks,
+  median,
+  productCycles,
+  productStocks,
+  vnDay,
+} from '../../customer-reorder/reorder-cycle';
 
 const DAY_MS = 86_400_000;
 /** Chu kỳ mua tính trên hoá đơn 12 tháng (user chốt). */
@@ -14,17 +22,13 @@ const COACH_DAYS = 90;
 const MIN_PURCHASES = 3;
 /** Trễ khi quá 1,2 lần chu kỳ. */
 const OVERDUE_FACTOR = 1.2;
-/**
- * Món trễ quá lâu (quá 4 lần chu kỳ hoặc quá 120 ngày) coi như khách đã bỏ / đổi hãng → không gợi ý
- * "đặt lại" (tối thiểu vẫn xét 30 ngày cho món chu kỳ ngắn).
- */
-const MAX_CYCLES_LATE = 4;
-const MAX_DAYS_LATE = 120;
-const MIN_WINDOW_DAYS = 30;
+// Món trễ quá lâu coi như khách đã bỏ → không gợi ý "đặt lại": lostAfterDays (customer-reorder/reorder-cycle.ts)
 /** Cặp mua kèm phải xuất hiện cùng nhau ở ít nhất chừng này hoá đơn, và ≥ 10% đơn của món mốc. */
 const MIN_SUPPORT = 5;
 const MIN_CONFIDENCE = 0.1;
 const LIMIT = 5;
+/** Nhắc theo món Sale chọn: tối đa chừng này món (ảnh chụp lưu ≤ 10 món / khách). */
+const MAX_PICKED = 10;
 
 type Product = {
   id: number;
@@ -61,28 +65,69 @@ export type TogetherItem = {
   priceSource: string | null;
 };
 
-const median = (values: number[]) => {
-  const sorted = [...values].sort((a, b) => a - b);
-  const mid = sorted.length >> 1;
-  return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
-};
-
-/** Ngày (theo giờ VN) dạng YYYY-MM-DD. */
-const vnDay = (d: Date) =>
-  new Date(d.getTime() + 7 * 3_600_000).toISOString().slice(0, 10);
-
 /**
- * Lâu chưa đặt lại: mỗi món khách mua ≥ 3 ngày khác nhau trong 12 tháng → chu kỳ = trung vị khoảng
- * cách giữa các lần; trễ khi đã quá 1,2 lần chu kỳ. Xếp theo mức trễ so với chu kỳ.
+ * Lâu chưa đặt lại: mỗi món khách mua ≥ 3 ngày khác nhau trong 12 tháng → chu kỳ = trung vị khoảng cách giữa các
+ * lần; trễ khi đã quá `factor` lần chu kỳ (1,2). Xếp theo mức trễ so với chu kỳ. Nhắc đặt lại dùng `stockDueItems`.
  */
 export function overdueItems(
   purchases: { productId: number; date: Date }[],
   now: Date,
+  factor = OVERDUE_FACTOR,
 ): {
   productId: number;
   lastDate: string;
   cycleDays: number;
   daysSince: number;
+  times: number;
+}[] {
+  const days = new Map<number, string[]>();
+  for (const p of purchases) {
+    const list = days.get(p.productId) ?? [];
+    list.push(vnDay(p.date));
+    days.set(p.productId, list);
+  }
+  return dueProducts(productCycles(days, vnDay(now)), factor).map((c) => ({
+    productId: c.productId,
+    lastDate: c.lastDay,
+    cycleDays: c.cycleDays,
+    daysSince: c.daysSince,
+    times: c.times,
+  }));
+}
+
+/**
+ * Nhắc đặt lại — món sắp hết hàng: tốc độ dùng từng món (số lượng / ngày) → ngày dự kiến hết, nhắc trước 2 ngày.
+ * Cùng luật với danh sách Nhắc khách đặt hàng (customer-reorder/reorder-cycle.ts).
+ */
+export function stockDueItems(
+  purchases: { productId: number; date: Date; qty: number }[],
+  now: Date,
+) {
+  return dueStocks(stockItems(purchases, now));
+}
+
+/** Lượng hàng ước tính của mọi món quen (mua ≥ 3 ngày khác nhau), kể cả món chưa đến lúc nhắc. */
+export function stockItems(
+  purchases: { productId: number; date: Date; qty: number }[],
+  now: Date,
+) {
+  const byProduct = new Map<number, { day: string; qty: number }[]>();
+  for (const p of purchases) {
+    const list = byProduct.get(p.productId) ?? [];
+    list.push({ day: vnDay(p.date), qty: p.qty });
+    byProduct.set(p.productId, list);
+  }
+  return productStocks(byProduct, vnDay(now));
+}
+
+/**
+ * Món khách hay lấy: xếp theo số ngày mua khác nhau trong 12 tháng (nhiều trước). Chu kỳ chỉ tính khi
+ * mua ≥ 3 ngày (như "Lâu chưa đặt lại"), ít hơn → null.
+ */
+export function usualItems(purchases: { productId: number; date: Date }[]): {
+  productId: number;
+  lastDate: string;
+  cycleDays: number | null;
   times: number;
 }[] {
   const days = new Map<number, Set<string>>();
@@ -91,46 +136,22 @@ export function overdueItems(
     set.add(vnDay(p.date));
     days.set(p.productId, set);
   }
-  const today = Date.parse(vnDay(now));
-  const out: {
-    productId: number;
-    lastDate: string;
-    cycleDays: number;
-    daysSince: number;
-    times: number;
-    ratio: number;
-  }[] = [];
-  for (const [productId, set] of days) {
-    if (set.size < MIN_PURCHASES) continue;
-    const sorted = [...set].sort();
-    const stamps = sorted.map((d) => Date.parse(d));
-    const gaps = stamps.slice(1).map((t, i) => (t - stamps[i]) / DAY_MS);
-    const cycleDays = Math.max(1, Math.round(median(gaps)));
-    const daysSince = Math.round((today - stamps[stamps.length - 1]) / DAY_MS);
-    if (daysSince <= cycleDays * OVERDUE_FACTOR) continue;
-    const window = Math.min(
-      MAX_DAYS_LATE,
-      Math.max(MIN_WINDOW_DAYS, cycleDays * MAX_CYCLES_LATE),
-    );
-    if (daysSince > window) continue;
-    out.push({
-      productId,
-      lastDate: sorted[sorted.length - 1],
-      cycleDays,
-      daysSince,
-      times: set.size,
-      ratio: daysSince / cycleDays,
-    });
-  }
-  return out
-    .sort((a, b) => b.ratio - a.ratio)
-    .map((item) => ({
-      productId: item.productId,
-      lastDate: item.lastDate,
-      cycleDays: item.cycleDays,
-      daysSince: item.daysSince,
-      times: item.times,
-    }));
+  return [...days.entries()]
+    .map(([productId, set]) => {
+      const sorted = [...set].sort();
+      const stamps = sorted.map((d) => Date.parse(d));
+      const gaps = stamps.slice(1).map((t, i) => (t - stamps[i]) / DAY_MS);
+      return {
+        productId,
+        lastDate: sorted[sorted.length - 1],
+        cycleDays:
+          set.size >= MIN_PURCHASES
+            ? Math.max(1, Math.round(median(gaps)))
+            : null,
+        times: set.size,
+      };
+    })
+    .sort((a, b) => b.times - a.times || b.lastDate.localeCompare(a.lastDate));
 }
 
 /**
@@ -188,41 +209,10 @@ export class UpsellService {
   ) {}
 
   async forCustomer(actor: ComposeActor, customerId: number, now = new Date()) {
-    const since = new Date(now.getTime() - HISTORY_DAYS * DAY_MS);
-    const [lines, viaCoach, baskets] = await Promise.all([
-      this.prisma.invoiceDetail.findMany({
-        where: {
-          productId: { not: null },
-          isGift: false,
-          lineType: 'normal',
-          invoice: {
-            customerId,
-            status: { not: 2 },
-            purchaseDate: { gte: since },
-          },
-        },
-        select: {
-          productId: true,
-          invoice: { select: { purchaseDate: true } },
-        },
-      }),
-      this.viaCoach(customerId, now),
-      this.loadBaskets(now),
-    ]);
-    const purchases = lines.map((l) => ({
-      productId: l.productId!,
-      date: l.invoice.purchaseDate,
-    }));
-    const owned = new Set(purchases.map((p) => p.productId));
-    // Món khách mua nhiều nhất (theo số hoá đơn) làm mốc tìm món đi kèm
-    const counts = new Map<number, number>();
-    for (const p of purchases)
-      counts.set(p.productId, (counts.get(p.productId) ?? 0) + 1);
-    const anchors = [...counts.entries()]
-      .sort((a, b) => b[1] - a[1])
-      .slice(0, 8)
-      .map(([id]) => id);
-
+    const { purchases, owned, anchors, viaCoach, baskets } = await this.load(
+      customerId,
+      now,
+    );
     const due = overdueItems(purchases, now);
     const together = togetherItems(baskets, anchors, owned);
     const ids = [
@@ -232,32 +222,7 @@ export class UpsellService {
         ...together.map((t) => t.withId),
       ]),
     ];
-    const products = new Map(
-      (
-        await this.prisma.product.findMany({
-          where: { id: { in: ids } },
-          select: {
-            id: true,
-            code: true,
-            name: true,
-            unit: true,
-            cargoType: true,
-            isActive: true,
-            isDirectSale: true,
-          },
-        })
-      ).map((p) => [p.id, p]),
-    );
-    // Chỉ hàng đang bán trực tiếp; khách đi nhà xe → không gợi ý hàng lạnh
-    const sellable = (id: number) => {
-      const p = products.get(id);
-      return (
-        !!p &&
-        p.isActive &&
-        p.isDirectSale &&
-        !(viaCoach && p.cargoType === 'COLD')
-      );
-    };
+    const { products, sellable } = await this.catalog(ids, viaCoach);
     const reorder = due.filter((d) => sellable(d.productId)).slice(0, LIMIT);
     const extra = together.filter((t) => sellable(t.productId)).slice(0, LIMIT);
     const prices = await this.compose.suggestedPrices(actor, customerId, [
@@ -298,6 +263,198 @@ export class UpsellService {
         }),
       ),
     };
+  }
+
+  /**
+   * Khối dữ liệu cho AI soạn tin nhắc khách đặt lại (mode reorder): món khách hay lấy (món sắp hết hàng trước,
+   * thiếu thì bù món mua nhiều ngày nhất) với giá hiện tại THEO BẢNG GIÁ của khách, và tối đa 2 món hay mua kèm.
+   * `productIds`: Sale chọn món cần nhắc (Báo cáo → Nhắc khách đặt hàng) → chỉ đúng các món đó, không bù / gợi ý
+   * mua kèm. Không gọi AI.
+   */
+  async reorderFacts(
+    actor: ComposeActor,
+    customerId: number,
+    productIds?: number[],
+    now = new Date(),
+  ) {
+    const picked = productIds?.length ? [...new Set(productIds)] : null;
+    const { purchases, owned, anchors, viaCoach, baskets } = await this.load(
+      customerId,
+      now,
+    );
+    // Cùng luật với danh sách Nhắc khách đặt hàng (còn ≤ 2 ngày là hết hàng)
+    const due = picked
+      ? (() => {
+          const stocks = new Map(
+            stockItems(purchases, now).map((s) => [s.productId, s]),
+          );
+          return picked.flatMap((id) => stocks.get(id) ?? []);
+        })()
+      : stockDueItems(purchases, now);
+    const together = picked ? [] : togetherItems(baskets, anchors, owned);
+    const usual = usualItems(purchases);
+    const { products, sellable } = await this.catalog(
+      [
+        ...new Set([
+          ...due.map((d) => d.productId),
+          ...usual.map((u) => u.productId),
+          ...together.map((t) => t.productId),
+          ...together.map((t) => t.withId),
+        ]),
+      ],
+      viaCoach,
+    );
+    const items: {
+      productId: number;
+      lastDate: string;
+      cycleDays: number | null;
+      stock?: (typeof due)[number];
+    }[] = due
+      .filter((d) => sellable(d.productId))
+      .slice(0, picked ? MAX_PICKED : LIMIT)
+      .map((d) => ({
+        productId: d.productId,
+        lastDate: d.lastDay,
+        cycleDays: null,
+        stock: d,
+      }));
+    for (const u of picked ? [] : usual) {
+      if (items.length >= 3) break;
+      if (
+        sellable(u.productId) &&
+        !items.some((i) => i.productId === u.productId)
+      )
+        items.push(u);
+    }
+    const extra = together.filter((t) => sellable(t.productId)).slice(0, 2);
+    const { book, prices } = await this.compose.bookPrices(actor, customerId, [
+      ...items.map((i) => i.productId),
+      ...extra.map((t) => t.productId),
+    ]);
+    const priceText = (id: number) => {
+      const price = prices.get(id);
+      return price ? `${Math.round(price).toLocaleString('vi-VN')} đ` : null;
+    };
+    const name = (id: number) => {
+      const p = products.get(id)!;
+      return `${p.name}${p.unit ? ` (${p.unit})` : ''}`;
+    };
+    const date = (d: string) =>
+      `${d.slice(8, 10)}/${d.slice(5, 7)}/${d.slice(0, 4)}`;
+    const lines: string[] = [];
+    if (items.length) {
+      const head = picked
+        ? 'Món Sale đã chọn để nhắc (nhắc đủ và chỉ các món này'
+        : 'Món khách hay lấy (';
+      lines.push(
+        book
+          ? `${head}${picked ? '; ' : ''}giá hiện tại theo ${book}):`
+          : `${head}${picked ? '; ' : ''}không có giá — không ghi giá trong tin):`,
+      );
+      const qty = (n: number) =>
+        n.toLocaleString('vi-VN', { maximumFractionDigits: n < 1 ? 2 : 1 });
+      for (const i of items) {
+        const price = priceText(i.productId);
+        const unit = products.get(i.productId)?.unit;
+        const amount = (n: number) => (unit ? `${qty(n)} ${unit}` : qty(n));
+        const s = i.stock;
+        const runOut = !s
+          ? ''
+          : s.daysLeft > 0
+            ? `dự kiến hết hàng ${date(s.runOutDay)} (còn ${s.daysLeft} ngày)`
+            : s.daysLeft === 0
+              ? 'dự kiến hết hàng hôm nay'
+              : `dự kiến đã hết hàng từ ${date(s.runOutDay)}`;
+        const usage = s
+          ? `lần cuối ${date(i.lastDate)} lấy ${amount(s.lastQty)}, dùng ~${amount(s.perDay)}/ngày → ${runOut}`
+          : `${i.cycleDays ? `thường ~${i.cycleDays} ngày/lần, ` : ''}lần cuối ${date(i.lastDate)}`;
+        lines.push(
+          `- ${name(i.productId)}${price ? `: ${price}` : ''} — ${usage}`,
+        );
+      }
+    }
+    if (extra.length) {
+      lines.push('Món hay mua kèm (khách chưa mua, gợi ý nhẹ):');
+      for (const t of extra) {
+        const price = priceText(t.productId);
+        lines.push(
+          `- ${name(t.productId)}${price ? `: ${price}` : ''} — khách khác hay mua cùng ${products.get(t.withId)?.name ?? 'món khách đang lấy'}`,
+        );
+      }
+    }
+    return lines.join('\n');
+  }
+
+  /** Dòng hoá đơn 12 tháng của khách + dữ liệu mua kèm. */
+  private async load(customerId: number, now: Date) {
+    const since = new Date(now.getTime() - HISTORY_DAYS * DAY_MS);
+    const [lines, viaCoach, baskets] = await Promise.all([
+      this.prisma.invoiceDetail.findMany({
+        where: {
+          productId: { not: null },
+          isGift: false,
+          lineType: 'normal',
+          invoice: {
+            customerId,
+            status: { not: 2 },
+            purchaseDate: { gte: since },
+          },
+        },
+        select: {
+          productId: true,
+          quantity: true,
+          invoice: { select: { purchaseDate: true } },
+        },
+      }),
+      this.viaCoach(customerId, now),
+      this.loadBaskets(now),
+    ]);
+    const purchases = lines.map((l) => ({
+      productId: l.productId!,
+      date: l.invoice.purchaseDate,
+      qty: Number(l.quantity),
+    }));
+    const owned = new Set(purchases.map((p) => p.productId));
+    // Món khách mua nhiều nhất (theo số hoá đơn) làm mốc tìm món đi kèm
+    const counts = new Map<number, number>();
+    for (const p of purchases)
+      counts.set(p.productId, (counts.get(p.productId) ?? 0) + 1);
+    const anchors = [...counts.entries()]
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 8)
+      .map(([id]) => id);
+
+    return { purchases, owned, anchors, viaCoach, baskets };
+  }
+
+  /** Thông tin sản phẩm + lọc hàng gợi ý được: đang bán trực tiếp; khách đi nhà xe → bỏ hàng lạnh. */
+  private async catalog(ids: number[], viaCoach: boolean) {
+    const products = new Map(
+      (
+        await this.prisma.product.findMany({
+          where: { id: { in: ids } },
+          select: {
+            id: true,
+            code: true,
+            name: true,
+            unit: true,
+            cargoType: true,
+            isActive: true,
+            isDirectSale: true,
+          },
+        })
+      ).map((p) => [p.id, p]),
+    );
+    const sellable = (id: number) => {
+      const p = products.get(id);
+      return (
+        !!p &&
+        p.isActive &&
+        p.isDirectSale &&
+        !(viaCoach && p.cargoType === 'COLD')
+      );
+    };
+    return { products, sellable };
   }
 
   /** Khách nhận hàng qua nhà xe: báo đơn 90 ngày có phí gửi bến. */

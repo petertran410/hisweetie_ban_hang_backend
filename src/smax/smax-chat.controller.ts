@@ -4,6 +4,7 @@ import {
   Delete,
   ForbiddenException,
   Get,
+  Logger,
   Param,
   ParseIntPipe,
   Patch,
@@ -24,6 +25,7 @@ import {
   RequirePermissions,
 } from '../auth/decorators/permissions.decorator';
 import { requestHasPermission } from '../auth/request-permissions';
+import { CustomerReorderService } from '../customer-reorder/customer-reorder.service';
 import {
   ChatActor,
   MAX_ATTACHMENTS,
@@ -60,7 +62,12 @@ import {
 @UseGuards(JwtAuthGuard)
 @Controller('smax/chat')
 export class SmaxChatController {
-  constructor(private readonly service: SmaxChatService) {}
+  private readonly logger = new Logger(SmaxChatController.name);
+
+  constructor(
+    private readonly service: SmaxChatService,
+    private readonly reorder: CustomerReorderService,
+  ) {}
 
   private actor(req: any): ChatActor {
     return {
@@ -304,12 +311,21 @@ export class SmaxChatController {
 
   @Post('customers/:id/messages')
   @RequirePermissions('smax_chat:send')
-  send(
+  async send(
     @Param('id', ParseIntPipe) id: number,
     @Body() dto: SendChatMessageDto,
     @Req() req: any,
   ) {
-    return this.service.sendMessage(id, this.actor(req), dto);
+    const { purpose, ...content } = dto;
+    const actor = this.actor(req);
+    const result = await this.service.sendMessage(id, actor, content);
+    if (purpose === 'reorder')
+      await this.reorder
+        .markReminded(actor, id, { channel: 'pos_chat', pagePid: dto.pagePid })
+        .catch((e: unknown) =>
+          this.logger.warn(`Không ghi được lần nhắc đặt lại khách ${id}: ${String(e)}`),
+        );
+    return result;
   }
 
   @Get('customers/:id/payment-info')
