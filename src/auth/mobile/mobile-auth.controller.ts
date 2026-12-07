@@ -18,8 +18,14 @@ import { issueLarkNonce } from '../auth-cookie.util';
 import { Public } from '../decorators/public.decorator';
 import { LoginDto } from '../dto/login.dto';
 import { LarkSetupPasswordDto } from '../dto/lark-setup-password.dto';
-import { MobileLarkExchangeDto, MobileRefreshDto } from './mobile-auth.dto';
+import {
+  MobileHandoffExchangeDto,
+  MobileHandoffStartDto,
+  MobileLarkExchangeDto,
+  MobileRefreshDto,
+} from './mobile-auth.dto';
 import { mobileSessionContext, toMobileAuthBody } from './mobile-session.util';
+import { MobileHandoffService } from './mobile-handoff.service';
 
 /**
  * Đăng nhập cho app iOS (React Native). Khác bản web:
@@ -35,6 +41,7 @@ export class MobileAuthController {
     private readonly authService: AuthService,
     private readonly larkAuthService: LarkAuthService,
     private readonly sessionService: SessionService,
+    private readonly handoffService: MobileHandoffService,
   ) {}
 
   @Public()
@@ -152,6 +159,41 @@ export class MobileAuthController {
     return 'setupToken' in result
       ? { setupToken: result.setupToken }
       : toMobileAuthBody(result.session);
+  }
+
+  /**
+   * Trang "Kết nối Olaz" của POS web (đã đăng nhập, gửi access token như mọi
+   * API) xin mã một lần cho app desktop trên cùng máy. Mã chỉ về được cổng
+   * loopback 127.0.0.1 của app và chỉ đổi được khi có code_verifier.
+   */
+  @Throttle({ default: { limit: 10, ttl: 60000 } })
+  @Post('handoff')
+  @HttpCode(200)
+  @ApiOperation({ summary: 'Web: cấp mã kết nối cho app desktop (PKCE)' })
+  startHandoff(
+    @Body() data: MobileHandoffStartDto,
+    @Req() req: Request & { user?: { id?: number } },
+  ) {
+    return this.handoffService.start(req.user!.id!, data);
+  }
+
+  @Public()
+  @Throttle({ default: { limit: 10, ttl: 60000 } })
+  @Post('handoff/exchange')
+  @HttpCode(200)
+  @ApiOperation({ summary: 'App desktop: đổi mã kết nối lấy phiên đăng nhập' })
+  async exchangeHandoff(
+    @Body() data: MobileHandoffExchangeDto,
+    @Req() req: Request,
+  ) {
+    // Kiểm mã thiết bị TRƯỚC khi đổi mã (mã chỉ dùng được 1 lần).
+    const ctx = mobileSessionContext(req);
+    const session = await this.handoffService.exchange(
+      data.code,
+      data.codeVerifier,
+      ctx,
+    );
+    return toMobileAuthBody(session);
   }
 
   @Public()

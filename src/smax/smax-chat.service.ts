@@ -34,6 +34,15 @@ import {
 
 /** Audit: nhân viên bỏ qua cảnh báo "Cần trả lời gấp" (metadata.since = tin khách đã bỏ qua). */
 const AUDIT_WAIT_SKIP = 'SMAX_WAIT_SKIP';
+/**
+ * "Bỏ qua" ghi mốc tin khách đang chờ (`since`). POS lấy mốc từ Smax, app Olaz từ Zalo → có thể lệch vài giây;
+ * cùng 1 tin nếu lệch ≤ 60 giây. Khách nhắn tin mới (mốc sau hơn) thì cảnh báo hiện lại.
+ */
+const sameWaitSince = (a?: string | null, b?: string | null) => {
+  const x = a ? new Date(a).getTime() : NaN;
+  const y = b ? new Date(b).getTime() : NaN;
+  return Number.isFinite(x) && Number.isFinite(y) && Math.abs(x - y) <= 60_000;
+};
 import {
   GROUP_SCAN_LIMIT,
   SmaxApiService,
@@ -124,6 +133,8 @@ const BRAND_IN_NAME = /^di[eệ]p tr[aà] ?- ?| ?- ?di[eệ]p tr[aà]$/iu;
 /** Nhãn Sale cuối tên khách POS: "(Sale 4)", "(Sale 2 - A2)" — tên nhóm Zalo thường không có. */
 const SALE_TAG = /\s*\(\s*sale\s*\d+[^)]*\)$/i;
 const normName = (s: string) => s.normalize('NFC').replace(/\s+/g, ' ').trim();
+/** Mã khách bỏ hậu tố ".1" / ".01": KH002453 và KH002453.1 là cặp A1/A2 của cùng khách. */
+const baseCustomerCode = (code: string | null) => code?.trim().replace(/\.\d+$/, '').toUpperCase() || null;
 /** Từ chung chung không dùng để đối chiếu tên nhóm với tên khách (thương hiệu, xưng hô, khu vực, nhãn Sale). */
 const GENERIC_NAME_WORDS = new Set(
   'diep tra lermao gau dt sale ms mr chi anh em hcm hn ha noi quan tp cn nhom bo cua hang chuoi va setup ko vat nl x'.split(' '),
@@ -233,11 +244,15 @@ const THREAD_TID = /^[a-z]{2,4}[A-Za-z0-9_-]{3,64}$/;
 
 /**
  * ID hội thoại của khách lưu ở customer_zalo_contacts.zalo_id:
- * - Zalo cá nhân: số Zalo (tid = "zlw" + số), dùng được với mọi kênh Zalo cá nhân.
+ * - Zalo cá nhân / nhóm Zalo: số Zalo (tid = "zlw" + số) + page_pid = tài khoản Zalo (kênh) thấy số đó.
+ *   Cùng 1 người / 1 nhóm, mỗi tài khoản Zalo thấy 1 số khác (kiểm chứng 05/12/2026: 21/21 khách khác
+ *   số giữa 2 kênh) → số chỉ đúng trên kênh của nó. page_pid null = ID cũ chưa rõ kênh, dùng như trước.
  * - Kênh khác (Zalo OA, Facebook, Instagram, Tiktok, Shopee, Website): tid đầy đủ có tiền tố chữ
  *   (vd "fb2870…") + page_pid, vì ID khách của các nền tảng này riêng theo từng trang.
  */
 const isZaloContact = (c: { zaloId: string }) => /^\d+$/.test(c.zaloId);
+/** Số Zalo đã lưu dùng được trên kênh Zalo cá nhân này: đúng kênh, hoặc ID cũ chưa rõ kênh. */
+const onZaloPage = (c: { pagePid?: string | null }, pagePid: string) => !c.pagePid || c.pagePid === pagePid;
 const contactTid = (c: { zaloId: string }) => (isZaloContact(c) ? `${ZALOWEB_PREFIX}${c.zaloId}` : c.zaloId);
 
 /** 1 bước gửi (dạng zaloweb-messages) → các phần tin gửi vào thread của kênh khác. */
@@ -478,10 +493,10 @@ export class SmaxChatService {
       ...c,
       sharedWith: shared.filter((s) => s.zaloId === c.zaloId).map((s) => ({ ...s.customer, contactId: s.id })),
     });
-    // Tên tài khoản Zalo thấy từng ID nhóm (cùng 1 nhóm, mỗi tài khoản 1 ID)
+    // Tên tài khoản Zalo thấy từng số Zalo (cùng 1 người / 1 nhóm, mỗi tài khoản 1 số)
     const groupContacts = zaloContacts.filter((c) => c.kind === 'group');
     const pageNames = new Map<string, string>(
-      groupContacts.some((c) => c.pagePid)
+      zaloContacts.some((c) => c.pagePid)
         ? (await this.smaxApi.listPages().catch(() => [])).map((p) => [p.pid, p.name] as [string, string])
         : [],
     );
@@ -496,7 +511,11 @@ export class SmaxChatService {
       lead,
       myChannels: channels,
       contacts: {
+        // Cũ: 1 ID cá nhân. Client mới chọn trong `users` theo kênh đang chat (mỗi kênh 1 số Zalo)
         user: zaloContacts.find((c) => c.kind === 'user') ?? null,
+        users: zaloContacts
+          .filter((c) => c.kind === 'user')
+          .map((c) => ({ ...c, pageName: c.pagePid ? (pageNames.get(c.pagePid) ?? null) : null })),
         groups: groupContacts.map((c) => ({
           ...withShared(c),
           pageName: c.pagePid ? (pageNames.get(c.pagePid) ?? null) : null,
@@ -677,6 +696,30 @@ export class SmaxChatService {
   }
 
   /**
+   * Các hội thoại của kênh đã bấm "Bỏ qua" cảnh báo khách chờ trong 3 ngày (mốc tin khách lúc bỏ qua, mới nhất mỗi
+   * hội thoại) — cho client chat ngoài POS (app Olaz) tự tính cảnh báo, dùng chung "Bỏ qua" với POS.
+   */
+  async waitSkips(actorId: number, pagePid: string) {
+    const channel = await this.assertOwnChannel(actorId, pagePid);
+    const rows = await this.prisma.auditLog.findMany({
+      where: {
+        actionCode: AUDIT_WAIT_SKIP,
+        entityId: { startsWith: `${channel.pid}:` },
+        createdAt: { gte: new Date(Date.now() - WAIT_LOOKBACK_DAYS * 86_400_000) },
+      },
+      select: { entityId: true, metadata: true, createdAt: true },
+      orderBy: { createdAt: 'asc' },
+    });
+    const latest = new Map<string, { tid: string; since: string; at: Date }>();
+    for (const r of rows) {
+      const since = (r.metadata as { since?: string } | null)?.since;
+      const tid = r.entityId?.slice(channel.pid.length + 1);
+      if (tid && since) latest.set(tid, { tid, since, at: r.createdAt });
+    }
+    return { skips: [...latest.values()] };
+  }
+
+  /**
    * Đổi tên hội thoại Zalo cá nhân (1-1 hoặc nhóm) trên Smax — tên hiện trên Smax & POS;
    * Smax lưu luôn làm tên gợi nhớ của kênh. Tên nhóm thật trên Zalo không đổi.
    */
@@ -796,10 +839,20 @@ export class SmaxChatService {
       if (channel.platform !== 'zaloweb') {
         throw new BadRequestException('ID Zalo cá nhân của khách chỉ dùng với kênh Zalo cá nhân');
       }
+      this.assertZaloOnPage(contact, channel);
     } else if (contact.pagePid !== channel.pid) {
       throw new BadRequestException('Hội thoại này thuộc kênh khác — chọn đúng kênh để chat');
     }
     return contactTid(contact);
+  }
+
+  /** Số Zalo của tài khoản (kênh) khác không dùng được ở kênh này: gửi đi sẽ tới sai người. */
+  private assertZaloOnPage(contact: { pagePid?: string | null }, channel: SmaxPage) {
+    if (!onZaloPage(contact, channel.pid)) {
+      throw new BadRequestException(
+        `ID Zalo này của kênh khác, không dùng được trên kênh "${channel.name}" — chọn đúng kênh, hoặc tra lại SĐT trên kênh này`,
+      );
+    }
   }
 
   /** Lưu file đính kèm sẽ gửi qua Zalo; ảnh được nén/đổi HEIC → JPEG như upload chung. */
@@ -1029,6 +1082,7 @@ export class SmaxChatService {
     }
     const contact = await this.getContact(customerId, dto.contactId);
     if (contact.kind !== 'user' || !isZaloContact(contact)) throw new BadRequestException('Chỉ kết bạn với Zalo cá nhân');
+    this.assertZaloOnPage(contact, channel);
     const message = (dto.message || '').trim().slice(0, 150) || 'Xin chào, mình là ' + channel.name;
     const result =
       dto.action === 'undo'
@@ -1473,9 +1527,9 @@ export class SmaxChatService {
       if (!page || page.platform === 'zaloweb') {
         throw new BadRequestException('Hội thoại cần kèm đúng kênh (không phải Zalo cá nhân) trên Smax');
       }
-    } else if (dto.kind === 'group') {
-      // Cùng 1 nhóm, mỗi tài khoản Zalo thấy 1 ID khác → ghi tài khoản (kênh) thấy ID này
-      pagePid = await this.groupPagePid(zaloId, dto.pagePid);
+    } else {
+      // Cùng 1 người / 1 nhóm, mỗi tài khoản Zalo thấy 1 số khác → ghi tài khoản (kênh) thấy số này
+      pagePid = await this.zaloPagePid(zaloId, dto.pagePid);
     }
     const customer = await this.prisma.customer.findUnique({
       where: { id: customerId },
@@ -1483,13 +1537,18 @@ export class SmaxChatService {
     });
     if (!customer) throw new NotFoundException('Khách hàng không tồn tại');
     if (dto.kind === 'user') {
+      // 1 ID cá nhân mỗi kênh: thay ID cùng kênh (hoặc chính số này), giữ ID của kênh khác
       const existing = (
         await this.prisma.customerZaloContact.findMany({ where: { customerId, kind: 'user' } })
-      ).find((c) => (isTid ? !isZaloContact(c) && c.pagePid === pagePid : isZaloContact(c)));
+      ).find((c) =>
+        isTid
+          ? !isZaloContact(c) && c.pagePid === pagePid
+          : isZaloContact(c) && (c.zaloId === zaloId || c.pagePid === pagePid),
+      );
       if (existing) {
         return this.prisma.customerZaloContact.update({
           where: { id: existing.id },
-          data: { zaloId, name: dto.name?.trim() || null },
+          data: { zaloId, pagePid, name: dto.name?.trim() || null },
         });
       }
     }
@@ -1512,8 +1571,8 @@ export class SmaxChatService {
     }
   }
 
-  /** Kênh Zalo cá nhân thấy nhóm: kênh gửi kèm nếu hợp lệ, không thì dò trên Smax; lỗi → null (như cũ). */
-  private async groupPagePid(zaloId: string, hint?: string): Promise<string | null> {
+  /** Kênh Zalo cá nhân thấy số Zalo (người / nhóm): kênh gửi kèm nếu hợp lệ, không thì dò trên Smax; lỗi → null (như cũ). */
+  private async zaloPagePid(zaloId: string, hint?: string): Promise<string | null> {
     try {
       const pids = (await this.smaxApi.listPages()).filter((p) => p.platform === 'zaloweb').map((p) => p.pid);
       const h = hint?.trim();
@@ -1521,7 +1580,7 @@ export class SmaxChatService {
       const tid = `${ZALOWEB_PREFIX}${zaloId}`;
       return (await this.smaxApi.findThreadPages(pids, [tid])).get(tid) ?? null;
     } catch (e) {
-      this.logger.warn(`Không dò được kênh của nhóm Zalo ${zaloId}: ${(e as Error).message}`);
+      this.logger.warn(`Không dò được kênh của số Zalo ${zaloId}: ${(e as Error).message}`);
       return null;
     }
   }
@@ -1557,10 +1616,14 @@ export class SmaxChatService {
         where: { customerId },
       })
     ).filter(isZaloContact);
-    const user = contacts.find((c) => c.kind === 'user');
+    // Số Zalo của khách trên đúng tài khoản này (ID cũ chưa rõ kênh: dùng như trước)
+    const users = contacts.filter((c) => c.kind === 'user');
+    const user = users.find((c) => c.pagePid === channel.pid) ?? users.find((c) => !c.pagePid);
     if (!user) {
       throw new BadRequestException(
-        'Cần ID Zalo cá nhân của khách để quét nhóm chung',
+        users.length
+          ? `ID Zalo cá nhân của khách thuộc kênh khác — tra SĐT trên kênh "${channel.name}" để quét nhóm chung`
+          : 'Cần ID Zalo cá nhân của khách để quét nhóm chung',
       );
     }
 
@@ -1687,7 +1750,7 @@ export class SmaxChatService {
         .catch(() => []);
       for (const s of skips) {
         const since = (s.metadata as { since?: string } | null)?.since;
-        if (s.entityId && since && waiting.get(s.entityId)?.since === since) waiting.delete(s.entityId);
+        if (s.entityId && since && sameWaitSince(waiting.get(s.entityId)?.since, since)) waiting.delete(s.entityId);
       }
     }
     // Nhãn phân loại (AI khi nhân viên bấm "Phân loại", hoặc gắn tay) — lỗi đọc nhãn không chặn danh sách
@@ -1802,7 +1865,7 @@ export class SmaxChatService {
         (t) =>
           !t.isComment &&
           !leadOf(t) &&
-          !contacts.some((c) => c.zaloId === idOf(t) && (zalowebTid(t) || c.pagePid === t.pagePid)),
+          !contacts.some((c) => c.zaloId === idOf(t) && (zalowebTid(t) ? onZaloPage(c, t.pagePid) : c.pagePid === t.pagePid)),
       );
       contacts.push(...(await this.autoLink(actorId, open, byCode)));
     }
@@ -1815,9 +1878,9 @@ export class SmaxChatService {
     return {
       items: threads.map((t) => {
         const zaloId = idOf(t);
-        // tid kênh khác chỉ khớp ID lưu cho đúng trang
-        const linked = (contactsByZalo.get(zaloId) ?? []).filter(
-          (c) => zalowebTid(t) || c.pagePid === t.pagePid,
+        // ID chỉ khớp hội thoại trên đúng kênh của nó (số Zalo cũ chưa rõ kênh: mọi kênh Zalo cá nhân)
+        const linked = (contactsByZalo.get(zaloId) ?? []).filter((c) =>
+          zalowebTid(t) ? onZaloPage(c, t.pagePid) : c.pagePid === t.pagePid,
         );
         const contact = linked[0];
         const codeMatch = contact
@@ -1874,6 +1937,79 @@ export class SmaxChatService {
         };
       }),
       intelPagePids,
+    };
+  }
+
+  /**
+   * Khách POS của 1 hội thoại, cho client chat ngoài POS (app Olaz đăng nhập
+   * chính tài khoản Zalo của kênh). Cùng luật với `recentChats`: khớp ID đã lưu,
+   * chưa gắn (và chưa có lead) thì tự gắn khi chắc chắn (`autoLink`), không thì
+   * gợi ý theo mã KH… trong tên. Không gọi Smax.
+   */
+  async threadMatch(actorId: number, pagePid: string, tid: string, name?: string, isGroup = false) {
+    await this.assertOwnChannel(actorId, pagePid);
+    if (!THREAD_TID.test(tid)) throw new BadRequestException('Hội thoại không hợp lệ');
+    const zaloweb = /^zlw\d+$/.test(tid);
+    const zaloId = zaloweb ? tid.slice(ZALOWEB_PREFIX.length) : tid;
+    const [contacts, leadConv] = await Promise.all([
+      this.prisma.customerZaloContact.findMany({
+        where: { zaloId },
+        select: {
+          id: true,
+          kind: true,
+          zaloId: true,
+          pagePid: true,
+          customer: { select: { id: true, code: true, name: true } },
+        },
+        orderBy: { createdAt: 'asc' },
+      }),
+      this.prisma.leadConversation.findFirst({
+        where: { tid, pagePid },
+        select: { lead: { select: { id: true, name: true, status: true } } },
+      }),
+    ]);
+    // ID chỉ khớp hội thoại trên đúng kênh của nó (số Zalo cũ chưa rõ kênh: mọi kênh Zalo cá nhân)
+    let linked = contacts.filter((c) => (zaloweb ? onZaloPage(c, pagePid) : c.pagePid === pagePid));
+    const codes = linked.length
+      ? []
+      : [...new Set((name ?? '').match(CUSTOMER_CODE_IN_NAME) ?? [])].map((c) => c.toUpperCase());
+    const byCode = codes.length
+      ? await this.prisma.customer.findMany({
+          where: { code: { in: codes } },
+          select: { id: true, code: true, name: true },
+        })
+      : [];
+    // Như danh sách chat POS: hội thoại chưa gắn, chưa có lead → tự gắn khi chắc chắn
+    let autoLinked = false;
+    if (!linked.length && !leadConv && name?.trim()) {
+      const thread = { tid, pagePid, name: name.trim(), isGroup, isComment: false } as SmaxRecentThread;
+      const done = await this.autoLink(actorId, [thread], byCode);
+      if (done.length) {
+        linked = done;
+        autoLinked = true;
+      }
+    }
+    const contact = linked[0];
+    const codeMatch = contact
+      ? undefined
+      : codes.map((c) => byCode.find((b) => b.code?.toUpperCase() === c)).find(Boolean);
+    return {
+      pagePid,
+      tid,
+      zaloId,
+      autoLinked,
+      lead: leadConv?.lead ?? null,
+      match: contact
+        ? {
+            type: 'linked' as const,
+            customer: contact.customer,
+            contactId: contact.id,
+            kind: contact.kind,
+            customers: linked.map((c) => ({ ...c.customer, contactId: c.id })),
+          }
+        : codeMatch
+          ? { type: 'byCode' as const, customer: codeMatch }
+          : null,
     };
   }
 
@@ -1949,7 +2085,7 @@ export class SmaxChatService {
 
   /**
    * Tự gắn hội thoại chưa gắn với khách POS khi chắc chắn: tên chứa đúng 1 mã khách có thật, hoặc tên
-   * (nhóm / cá nhân, bỏ "Diệp Trà - " đầu / " - Diệp Trà" cuối) trùng khít tên đúng 1 khách đang hoạt
+   * (nhóm / cá nhân, bỏ "Diệp Trà - " đầu / " - Diệp Trà" cuối) trùng khít tên đúng 1 khách (hoặc 1 cặp mã A1/A2 cùng gốc) đang hoạt
    * động (tên khách được bỏ nhãn "(Sale N)" cuối), hoặc tin báo đơn (cả cặp mã A1/A2). Nhóm "nội bộ" không
    * tự gắn theo luật nào. Chat cá nhân chỉ gắn khi khách chưa có ID cùng loại
    * (không thay ID đã gắn) và không có hội thoại cá nhân khác cùng khớp khách đó. Mỗi hội thoại chỉ tự
@@ -2007,7 +2143,13 @@ export class SmaxChatService {
           { found: saleless.get(keys[1]) ?? [], reason: 'tên trùng khít (bỏ "Diệp Trà", nhãn Sale)' },
         ];
         const hit = steps.find((s) => s.found.length);
-        return hit?.found.length === 1 ? [{ t, customer: hit.found[0], reason: hit.reason }] : [];
+        if (!hit) return [];
+        if (hit.found.length === 1) return [{ t, customer: hit.found[0], reason: hit.reason }];
+        // Nhiều khách nhưng cùng 1 gốc mã (cặp A1/A2: KH002453 / KH002453.1) → cùng 1 khách, gắn cả cặp
+        const bases = new Set(hit.found.map((c) => baseCustomerCode(c.code)));
+        return bases.size === 1 && !bases.has(null)
+          ? hit.found.map((customer) => ({ t, customer, reason: `${hit.reason}, cặp mã A1/A2` }))
+          : [];
       });
       // Tin "Báo đơn" trong hội thoại → khách của hoá đơn; lệch với khách khớp theo tên / mã thì không gắn
       const reported = await this.reportedCustomers(threads);
@@ -2036,7 +2178,7 @@ export class SmaxChatService {
       });
       const seen = new Set(before.map((b) => b.entityId));
       picks = picks.filter((p) => !seen.has(keyOf(p.t)));
-      // Chat cá nhân: khách chưa có ID cùng loại, và chỉ 1 hội thoại khớp khách đó
+      // Chat cá nhân: khách chưa có ID cùng loại trên kênh này, và chỉ 1 hội thoại khớp khách đó
       const personal = picks.filter((p) => !p.t.isGroup);
       const userContacts = personal.length
         ? await this.prisma.customerZaloContact.findMany({
@@ -2051,7 +2193,9 @@ export class SmaxChatService {
             !userContacts.some(
               (c) =>
                 c.customerId === p.customer.id &&
-                (/^zlw\d+$/.test(p.t.tid) ? isZaloContact(c) : !isZaloContact(c) && c.pagePid === p.t.pagePid),
+                (/^zlw\d+$/.test(p.t.tid)
+                  ? isZaloContact(c) && onZaloPage(c, p.t.pagePid)
+                  : !isZaloContact(c) && c.pagePid === p.t.pagePid),
             )),
       );
       if (!picks.length) return done;
