@@ -94,6 +94,15 @@ export class ComposeDto {
   @ArrayMaxSize(30)
   @Matches(/^[a-z]{2,4}[A-Za-z0-9_-]{3,64}$/, { each: true })
   tids?: string[];
+
+  /** Nhắc đặt lại: chỉ nhắc các món Sale chọn (Báo cáo → Nhắc khách đặt hàng). */
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(20)
+  @Type(() => Number)
+  @IsInt({ each: true })
+  @Min(1, { each: true })
+  productIds?: number[];
 }
 
 export class ThreadLabelDto {
@@ -232,7 +241,13 @@ export class AiComposeController {
 
   @Post()
   @Throttle({ default: { limit: 20, ttl: 60000 } })
-  run(@Body() dto: ComposeDto, @Req() req: ComposeRequest) {
-    return this.compose.run(this.actor(req), dto);
+  async run(@Body() dto: ComposeDto, @Req() req: ComposeRequest) {
+    const actor = this.actor(req);
+    // Nhắc đặt lại: lịch sử mua + giá dựng ở server (không nhận số liệu từ client)
+    if (dto.mode === 'reorder')
+      dto.facts = dto.customerId
+        ? await this.upsell.reorderFacts(actor, dto.customerId, dto.productIds)
+        : undefined;
+    return this.compose.run(actor, dto);
   }
 }

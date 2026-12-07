@@ -1,3 +1,4 @@
+import { CustomerReorderModule } from '../customer-reorder/customer-reorder.module';
 import { Module } from '@nestjs/common';
 import { HttpModule } from '@nestjs/axios';
 import { PrismaModule } from '../prisma/prisma.module';
@@ -19,7 +20,7 @@ import { SmaxReportsController } from './smax-reports/smax-reports.controller';
 import { SmaxReportsService } from './smax-reports/smax-reports.service';
 
 @Module({
-  imports: [PrismaModule, HttpModule, AuditLogsModule, UploadModule, LarkSyncModule, LeadLinkModule, MessageIntelModule],
+  imports: [PrismaModule, HttpModule, AuditLogsModule, UploadModule, LarkSyncModule, LeadLinkModule, MessageIntelModule, CustomerReorderModule],
   controllers: [
     SmaxController,
     SmaxChatController,

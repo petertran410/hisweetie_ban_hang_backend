@@ -117,6 +117,11 @@ export class SendChatMessageDto {
   @MaxLength(200)
   replyToPid?: string;
 
+  /** Tin nhắc khách đặt lại (AI soạn từ báo cáo Nhắc khách đặt hàng) → ghi nhận đã nhắc khi gửi thành công. */
+  @IsOptional()
+  @IsIn(['reorder'])
+  purpose?: 'reorder';
+
   // Tag thành viên (chỉ nhóm Zalo cá nhân)
   @IsOptional()
   @IsArray()

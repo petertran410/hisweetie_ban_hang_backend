@@ -7293,3 +7293,49 @@ model DeliveryTripRouteVersion {
   @@unique([tripId, version])
   @@map("delivery_trip_route_versions")
 }
+
+/// Nhắc khách đặt hàng: ảnh chụp mỗi sáng, 1 dòng / khách / ngày cho khách có món quen (món mua ≥ 3 ngày khác nhau
+/// trong 12 tháng). Chu kỳ tính theo từng món; các cột chu kỳ ở đây là của món trễ nhất (sắp xếp, số đo).
+/// Không khoá ngoại: chỉ thống kê, khách bị xoá thì bỏ qua khi đọc.
+model CustomerReorderSnapshot {
+  id             Int      @id @default(autoincrement())
+  snapshotDate   DateTime @map("snapshot_date") @db.Date
+  customerId     Int      @map("customer_id")
+  salePicId      Int?     @map("sale_pic_id")
+  cycleDays      Int      @map("cycle_days")
+  purchaseDays   Int      @map("purchase_days")
+  lastPurchaseAt DateTime @map("last_purchase_at") @db.Date
+  daysSince      Int      @map("days_since")
+  /// daysSince / cycleDays
+  ratio          Float
+  isControl      Boolean  @map("is_control")
+  openOrderCount Int      @map("open_order_count")
+  /// due | not_due | lost | control | skip_open_order | skip_reminded
+  status         String   @db.VarChar(20)
+  /// Món đến hạn (tối đa 10, trễ nhất trước): [{productId, cycleDays, daysSince, lastDay, times, ratio}]
+  items          Json     @default("[]")
+  createdAt      DateTime @default(now()) @map("created_at")
+
+  @@unique([snapshotDate, customerId])
+  @@index([snapshotDate, salePicId, status])
+  @@index([customerId, snapshotDate])
+  @@map("customer_reorder_snapshots")
+}
+
+/// Mỗi lần Sale nhắc khách đặt lại (gửi từ chat POS, chèn tin trong Salo, hoặc đánh dấu tay).
+model CustomerReorderReminder {
+  id         Int      @id @default(autoincrement())
+  customerId Int      @map("customer_id")
+  userId     Int      @map("user_id")
+  sentAt     DateTime @default(now()) @map("sent_at")
+  /// pos_chat | salo | manual
+  channel    String   @db.VarChar(20)
+  pagePid    String?  @map("page_pid")
+  tid        String?
+  cycleDays  Int?     @map("cycle_days")
+  daysSince  Int?     @map("days_since")
+
+  @@index([customerId, sentAt])
+  @@index([sentAt])
+  @@map("customer_reorder_reminders")
+}

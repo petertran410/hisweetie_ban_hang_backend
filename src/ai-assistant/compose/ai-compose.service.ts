@@ -36,6 +36,7 @@ export const COMPOSE_MODES = [
   'reply',
   'order',
   'reminder',
+  'reorder',
   'complaint',
   'rewrite',
   'quick',
@@ -221,6 +222,10 @@ export class AiComposeService {
       throw new BadRequestException('Gõ nội dung cần viết lại trước');
     if (input.mode === 'reminder' && !input.facts?.trim())
       throw new BadRequestException('Thiếu thông tin công nợ của khách');
+    if (input.mode === 'reorder' && (!input.customerId || !input.facts?.trim()))
+      throw new BadRequestException(
+        'Hội thoại chưa gắn khách POS hoặc khách chưa có lịch sử mua hàng',
+      );
     if (input.mode === 'classify' && !input.tids?.length)
       throw new BadRequestException('Không có hội thoại nào để phân loại');
     if (input.mode === 'image' && (!input.messageId || !input.imageUrl))
@@ -644,6 +649,29 @@ export class AiComposeService {
     return out;
   }
 
+  /**
+   * Giá hiện tại theo bảng giá của khách (không lấy giá hoá đơn cũ): bảng giá riêng → bảng giá của đơn gần nhất
+   * → Bảng giá chung; món không có trong bảng giá → giá gốc. Không có quyền xem giá bán / giá 0 → không có giá.
+   * Dùng cho tin nhắc khách đặt lại.
+   */
+  async bookPrices(
+    actor: ComposeActor,
+    customerId: number,
+    productIds: number[],
+  ): Promise<{ book: string | null; prices: Map<number, number> }> {
+    const prices = new Map<number, number>();
+    if (!productIds.length || !actor.can('products:view_sale_price'))
+      return { book: null, prices };
+    const byId = new Map((await this.products()).map((p) => [p.id, p]));
+    const pricing = await this.priceResolver(actor, customerId);
+    for (const id of productIds) {
+      const product = byId.get(id);
+      const price = product ? pricing.priceOf(product).price : null;
+      if (price) prices.set(id, price);
+    }
+    return { book: pricing.book?.name ?? 'Bảng giá chung', prices };
+  }
+
   // ── Gọi model ────────────────────────────────────────────────────
 
   private async complete(
@@ -708,7 +736,7 @@ export class AiComposeService {
 
   // ── Các chế độ ───────────────────────────────────────────────────
 
-  /** Gợi ý trả lời / khiếu nại / nhắc thanh toán / viết lại → 1–3 bản nháp. */
+  /** Gợi ý trả lời / khiếu nại / nhắc thanh toán / nhắc đặt lại / viết lại → 1–3 bản nháp. */
   private async drafts(
     ctx: ComposeContext,
     track: (r: CompletionResult) => void,
@@ -740,6 +768,20 @@ export class AiComposeService {
           `Hội thoại gần đây:\n${this.transcript(ctx, 10)}`,
           `Thông tin công nợ (giữ NGUYÊN mọi con số, mã hoá đơn, số tài khoản, tên ngân hàng):\n${clip(input.facts, 4000)}`,
           'Soạn 2 phương án tin nhắc thanh toán lịch sự, tế nhị, không gây khó chịu. Có thể trình bày lại khối thông tin cho gọn nhưng không bỏ số tiền, không thêm số liệu khác.',
+        );
+        break;
+      case 'reorder':
+        ask.push(
+          `Hội thoại gần đây:\n${this.transcript(ctx, 10)}`,
+          `Lịch sử mua của khách (giữ NGUYÊN tên món, giá; không thêm món hay giá khác):\n${clip(input.facts, 4000)}`,
+          [
+            'Khách quen sắp hết (hoặc đã hết) hàng theo tốc độ dùng hằng ngày. Soạn 2 phương án tin nhắc khách đặt lại: ngắn gọn, không thúc ép, không nói kiểu "anh/chị lâu rồi chưa mua", không khẳng định chắc chắn khách đã hết hàng (chỉ là ước tính).',
+            'Hai phương án cùng món và giá nhưng giọng văn KHÁC HẲN NHAU, không mở đầu giống nhau, không lặp lại câu của nhau:',
+            '(1) Chuyên nghiệp — lịch sự, chuẩn mực như nhân viên kinh doanh báo khách: chào ngắn, nêu lý do nhắn, liệt kê từng món kèm giá mỗi món một dòng gạch đầu dòng, không dùng biểu tượng cảm xúc, không dùng từ đệm kiểu "nha/nè", kết bằng đề nghị hỗ trợ lên đơn.',
+            '(2) Thân thiện, gần gũi — như nhắn cho khách quen lâu năm: hỏi thăm việc buôn bán của quán trước, giọng tự nhiên, ấm áp, dùng từ đệm (nha, nè, ạ), nhắc món và giá lồng trong câu nói (không gạch đầu dòng), được dùng 1 biểu tượng cảm xúc nhẹ.',
+            'Hỏi thăm khách có cần lấy thêm hàng không, nhắc món kèm giá hiện tại (món không có giá thì không ghi giá): khối ghi "Món Sale đã chọn" thì nhắc đủ và chỉ các món đó; không thì nhắc 2–4 món đầu và có thể gợi ý nhẹ 1 món hay mua kèm.',
+            'Nếu hội thoại gần đây cho thấy khách vừa đặt hàng hoặc đang trao đổi việc khác, vẫn soạn nhưng mở đầu phù hợp với hội thoại.',
+          ].join(' '),
         );
         break;
       case 'rewrite': {
