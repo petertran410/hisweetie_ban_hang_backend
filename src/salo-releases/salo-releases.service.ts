@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ConflictException,
   Inject,
   Injectable,
   Logger,
@@ -10,16 +11,25 @@ import { promises as fs } from 'fs';
 import { join } from 'path';
 import { randomUUID } from 'crypto';
 import {
+  MAX_CHUNK_BYTES,
   MAX_NOTES_LENGTH,
+  MAX_RELEASE_FILE_BYTES,
   RELEASE_FILE_RE,
+  SALO_INCOMING_DIR,
   SALO_MANIFEST_FILE,
   SALO_RELEASES_SUBDIR,
   SaloRelease,
+  SaloReleaseDescriptor,
   buildAppcast,
   looksLikeDmg,
   looksLikeZip,
   parseReleaseDescriptor,
 } from './salo-releases.util';
+
+type Uploader = { id: number; name?: string | null; email?: string | null };
+
+/** Phần tải dở bỏ quá lâu (người tải bỏ ngang) được dọn khi có bản mới phát hành. */
+const STALE_INCOMING_MS = 24 * 60 * 60 * 1000;
 
 /** Ghi đè thư mục lưu (test). Mặc định uploads/salo-releases cạnh uploads của main.ts. */
 export const SALO_RELEASES_DIR = 'SALO_RELEASES_DIR';
@@ -78,17 +88,15 @@ export class SaloReleasesService {
   publish(input: {
     files: UploadedReleaseFile[];
     notes?: string;
-    user?: { id: number; name?: string | null; email?: string | null } | null;
+    user?: Uploader | null;
   }): Promise<SaloRelease> {
-    const run = this.publishing.then(() => this.doPublish(input));
-    this.publishing = run.catch(() => undefined);
-    return run;
+    return this.enqueue(() => this.doPublish(input));
   }
 
   private async doPublish(input: {
     files: UploadedReleaseFile[];
     notes?: string;
-    user?: { id: number; name?: string | null; email?: string | null } | null;
+    user?: Uploader | null;
   }): Promise<SaloRelease> {
     const files = input.files ?? [];
     const byName = (predicate: (name: string) => boolean) =>
@@ -138,11 +146,121 @@ export class SaloReleasesService {
     if (!looksLikeDmg(dmg.buffer))
       throw new BadRequestException(`${dmg.originalname} không phải file dmg`);
 
-    const notes = (input.notes ?? '').trim();
+    return this.save(descriptor, input.notes, input.user, async () => {
+      // Tải một lần: dữ liệu đang ở RAM, ghi ra file tạm rồi đổi tên.
+      await this.writeAtomic(zip.originalname, zip.buffer);
+      await this.writeAtomic(dmg.originalname, dmg.buffer);
+    });
+  }
+
+  // MARK: Tải lên từng phần
+
+  /**
+   * Nhận một đoạn của file app (`Salo-<phiên bản>-<build>.zip` / `.dmg`), ghi nối vào `.incoming/<tên>`.
+   * offset 0 = bắt đầu lại từ đầu; offset khác phải đúng bằng số byte đã nhận (nếu lệch → 409, trình duyệt tải lại file đó).
+   */
+  async writeChunk(
+    name: string,
+    offset: number,
+    data: Buffer,
+  ): Promise<{ received: number }> {
+    if (!RELEASE_FILE_RE.test(name)) {
+      throw new BadRequestException(
+        'Tên file không hợp lệ (cần Salo-<phiên bản>-<build>.zip hoặc .dmg)',
+      );
+    }
+    if (!Number.isInteger(offset) || offset < 0) {
+      throw new BadRequestException('Vị trí đoạn không hợp lệ');
+    }
+    if (data.length === 0 || data.length > MAX_CHUNK_BYTES) {
+      throw new BadRequestException('Đoạn dữ liệu rỗng hoặc quá lớn');
+    }
+    if (offset + data.length > MAX_RELEASE_FILE_BYTES) {
+      throw new BadRequestException(`${name} vượt quá dung lượng cho phép`);
+    }
+    const incoming = join(this.dir, SALO_INCOMING_DIR);
+    await fs.mkdir(incoming, { recursive: true });
+    const path = join(incoming, name);
+    if (offset === 0) {
+      await fs.writeFile(path, data);
+    } else {
+      const received = await this.sizeOf(path);
+      if (received !== offset) {
+        throw new ConflictException(
+          `Đã nhận ${received} byte của ${name}, không khớp vị trí ${offset}: tải lại file này từ đầu`,
+        );
+      }
+      await fs.appendFile(path, data);
+    }
+    return { received: offset + data.length };
+  }
+
+  /**
+   * Hoàn tất bản đã tải lên từng phần: `release` là nội dung release.json. Kiểm tra zip/dmg đã nhận đủ và đúng định dạng,
+   * rồi chuyển chúng vào chỗ (đổi tên trong cùng ổ đĩa, không chép lại) và thêm bản vào danh sách.
+   */
+  publishUploaded(input: {
+    release: string;
+    notes?: string;
+    user?: Uploader | null;
+  }): Promise<SaloRelease> {
+    return this.enqueue(async () => {
+      const descriptor = parseReleaseDescriptor(input.release);
+      const incoming = join(this.dir, SALO_INCOMING_DIR);
+      const zipPath = join(incoming, descriptor.archive.file);
+      const dmgPath = join(incoming, descriptor.dmg.file);
+      for (const [path, file] of [
+        [zipPath, descriptor.archive],
+        [dmgPath, descriptor.dmg],
+      ] as const) {
+        const received = await this.sizeOf(path);
+        if (received !== file.length) {
+          throw new BadRequestException(
+            `${file.file} chưa nhận đủ (${received}/${file.length} byte): tải lên lại`,
+          );
+        }
+      }
+      if (!looksLikeZip(await this.readSlice(zipPath, 0, 4))) {
+        throw new BadRequestException(
+          `${descriptor.archive.file} không phải file zip`,
+        );
+      }
+      if (
+        !looksLikeDmg(
+          await this.readSlice(dmgPath, descriptor.dmg.length - 512, 512),
+        )
+      ) {
+        throw new BadRequestException(
+          `${descriptor.dmg.file} không phải file dmg`,
+        );
+      }
+      const release = await this.save(
+        descriptor,
+        input.notes,
+        input.user,
+        async () => {
+          await fs.rename(zipPath, join(this.dir, descriptor.archive.file));
+          await fs.rename(dmgPath, join(this.dir, descriptor.dmg.file));
+        },
+      );
+      await this.pruneIncoming();
+      return release;
+    });
+  }
+
+  // MARK: Chung
+
+  /** Kiểm tra ghi chú + build (phải lớn hơn bản mới nhất), đặt file vào chỗ, rồi mới ghi releases.json. */
+  private async save(
+    descriptor: SaloReleaseDescriptor,
+    rawNotes: string | undefined,
+    user: Uploader | null | undefined,
+    placeFiles: () => Promise<void>,
+  ): Promise<SaloRelease> {
+    const notes = (rawNotes ?? '').trim();
     if (notes.length > MAX_NOTES_LENGTH) {
       throw new BadRequestException(`Ghi chú tối đa ${MAX_NOTES_LENGTH} ký tự`);
     }
-
     const existing = await this.list();
     const latest = existing[0];
     if (latest && descriptor.build <= latest.build) {
@@ -150,23 +268,17 @@ export class SaloReleasesService {
         `Build ${descriptor.build} phải lớn hơn bản mới nhất (${latest.version}, build ${latest.build})`,
       );
     }
-
     const release: SaloRelease = {
       ...descriptor,
       notes,
       publishedAt: new Date().toISOString(),
-      uploadedBy: input.user
-        ? {
-            id: input.user.id,
-            name: input.user.name || input.user.email || `#${input.user.id}`,
-          }
+      uploadedBy: user
+        ? { id: user.id, name: user.name || user.email || `#${user.id}` }
         : null,
     };
-
     await fs.mkdir(this.dir, { recursive: true });
     // App trước, danh sách sau: Salo chỉ thấy bản mới khi file của nó đã nằm sẵn trên đĩa.
-    await this.writeAtomic(zip.originalname, zip.buffer);
-    await this.writeAtomic(dmg.originalname, dmg.buffer);
+    await placeFiles();
     await this.writeAtomic(
       SALO_MANIFEST_FILE,
       Buffer.from(JSON.stringify([release, ...existing], null, 2)),
@@ -175,6 +287,59 @@ export class SaloReleasesService {
       `Salo ${release.version} (build ${release.build}) phát hành bởi ${release.uploadedBy?.name ?? '?'}`,
     );
     return release;
+  }
+
+  /** Mỗi lần chỉ một bản được ghi (đọc → kiểm build → đặt file → ghi releases.json). */
+  private enqueue<T>(task: () => Promise<T>): Promise<T> {
+    const run = this.publishing.then(task);
+    this.publishing = run.catch(() => undefined);
+    return run;
+  }
+
+  private async sizeOf(path: string): Promise<number> {
+    try {
+      return (await fs.stat(path)).size;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 0;
+      throw error;
+    }
+  }
+
+  private async readSlice(
+    path: string,
+    start: number,
+    length: number,
+  ): Promise<Buffer> {
+    const handle = await fs.open(path, 'r');
+    try {
+      const buffer = Buffer.alloc(length);
+      const { bytesRead } = await handle.read(buffer, 0, length, start);
+      return buffer.subarray(0, bytesRead);
+    } finally {
+      await handle.close();
+    }
+  }
+
+  /** Dọn phần tải dở đã bỏ quá 1 ngày. */
+  private async pruneIncoming(): Promise<void> {
+    const incoming = join(this.dir, SALO_INCOMING_DIR);
+    let names: string[];
+    try {
+      names = await fs.readdir(incoming);
+    } catch {
+      return;
+    }
+    const now = Date.now();
+    for (const name of names) {
+      const path = join(incoming, name);
+      try {
+        if (now - (await fs.stat(path)).mtimeMs > STALE_INCOMING_MS) {
+          await fs.rm(path, { force: true });
+        }
+      } catch {
+        // Đã bị xoá / đổi tên giữa chừng: bỏ qua.
+      }
+    }
   }
 
   /** Ghi ra file tạm cùng thư mục rồi đổi tên: người đang tải không bao giờ thấy file dở dang. */

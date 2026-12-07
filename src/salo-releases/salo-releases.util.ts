@@ -20,6 +20,12 @@ export const RELEASE_FILE_RE =
 const SIGNATURE_RE = /^[A-Za-z0-9+/]{86}==$/;
 const HARDWARE_RE = /^(arm64|x86_64)(,(arm64|x86_64))?$/;
 export const MAX_NOTES_LENGTH = 5000;
+/** Một phần file khi tải lên từng đoạn: đủ nhỏ để mỗi request xong trong vài giây kể cả trên mạng chậm (proxy cắt request quá ~2 phút). */
+export const MAX_CHUNK_BYTES = 8 * 1024 * 1024;
+/** Một file app (zip / dmg) tối đa. */
+export const MAX_RELEASE_FILE_BYTES = 200 * 1024 * 1024;
+/** File đang tải dở, trong thư mục bản phát hành (riêng tư như cả thư mục; tên bắt đầu bằng "." nên không bao giờ được phục vụ). */
+export const SALO_INCOMING_DIR = '.incoming';
 
 export interface SaloReleaseFile {
   file: string;
@@ -129,7 +135,7 @@ export function parseReleaseDescriptor(raw: string): SaloReleaseDescriptor {
 /** File zip bắt đầu bằng "PK\x03\x04". */
 export function looksLikeZip(buffer: Buffer): boolean {
   return (
-    buffer.length > 4 &&
+    buffer.length >= 4 &&
     buffer[0] === 0x50 &&
     buffer[1] === 0x4b &&
     buffer[2] === 0x03 &&
