@@ -18,7 +18,13 @@ import {
   fieldLabel,
 } from './new-product-price.constants';
 
-export type FieldKind = 'string' | 'number' | 'int' | 'date' | 'json';
+export type FieldKind =
+  | 'string'
+  | 'number'
+  | 'int'
+  | 'date'
+  | 'boolean'
+  | 'json';
 
 /** Kiểu dữ liệu của mọi trường sửa được qua PATCH. */
 export const FIELD_KINDS: Record<string, FieldKind> = {
@@ -36,6 +42,7 @@ export const FIELD_KINDS: Record<string, FieldKind> = {
   moqCartons: 'number',
   deliveryTerms: 'string',
   importName: 'string',
+  isDirectSale: 'boolean',
   arrivalDate: 'date',
   launchDate: 'date',
   packingSpec: 'number',
@@ -84,7 +91,8 @@ export const STAGE_FIELDS: Partial<Record<NppStage, StageFieldSpec>> = {
   },
   PURCHASING: {
     // Giá hàng VNĐ = Giá hàng × Tỉ giá (trống tỉ giá → tính như 1).
-    required: ['packingSpec', 'middleName', 'goodsPrice'],
+    // isDirectSale: bắt buộc chọn Có/Không (không chọn sẵn) — dùng khi tạo hàng hóa.
+    required: ['packingSpec', 'middleName', 'goodsPrice', 'isDirectSale'],
     optional: [
       'supplierId',
       'factoryId',
@@ -141,6 +149,8 @@ export const DATA_FIXUP_FIELDS = [
   'misaCode',
   'description',
   'images',
+  // Phiếu cũ chưa chọn "Được bán trực tiếp" → Phòng Dữ Liệu chọn trước khi tạo hàng hóa.
+  'isDirectSale',
 ];
 
 export interface RuleTicket {

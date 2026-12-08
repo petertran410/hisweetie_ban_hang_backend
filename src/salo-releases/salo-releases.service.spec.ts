@@ -13,6 +13,8 @@ import {
 import {
   buildAppcast,
   parseReleaseDescriptor,
+  RELEASE_FILE_RE,
+  releaseLabel,
   SaloRelease,
 } from './salo-releases.util';
 
@@ -30,6 +32,13 @@ function dmgBuffer(size = 1024): Buffer {
   return b;
 }
 
+/** Tên file như script: `Salo-1.4.1` (phiên bản gồm build); bản cũ `Salo-1.3-5`. */
+function baseName(version: string, build: number): string {
+  return version.split('.').length >= 3
+    ? `Salo-${version}`
+    : `Salo-${version}-${build}`;
+}
+
 function descriptor(
   version: string,
   build: number,
@@ -43,11 +52,11 @@ function descriptor(
     minimumSystemVersion: '26.0',
     hardwareRequirements: 'arm64',
     archive: {
-      file: `Salo-${version}-${build}.zip`,
+      file: `${baseName(version, build)}.zip`,
       length: zip.length,
       edSignature: SIG,
     },
-    dmg: { file: `Salo-${version}-${build}.dmg`, length: dmg.length },
+    dmg: { file: `${baseName(version, build)}.dmg`, length: dmg.length },
     ...extra,
   };
 }
@@ -69,8 +78,8 @@ function files(
   });
   return [
     file('release.json', json),
-    file(`Salo-${version}-${build}.zip`, zip),
-    file(`Salo-${version}-${build}.dmg`, dmg),
+    file(`${baseName(version, build)}.zip`, zip),
+    file(`${baseName(version, build)}.dmg`, dmg),
   ];
 }
 
@@ -83,6 +92,14 @@ describe('parseReleaseDescriptor', () => {
       JSON.stringify(descriptor('1.2', 5, zip, dmg)),
     );
     expect(parsed).toEqual(descriptor('1.2', 5, zip, dmg));
+  });
+
+  it('đọc tên file kiểu mới: phiên bản gồm build (Salo-1.4.1)', () => {
+    const parsed = parseReleaseDescriptor(
+      JSON.stringify(descriptor('1.4.1', 1004001, zip, dmg)),
+    );
+    expect(parsed.archive.file).toBe('Salo-1.4.1.zip');
+    expect(parsed.dmg.file).toBe('Salo-1.4.1.dmg');
   });
 
   it.each([
@@ -114,6 +131,13 @@ describe('parseReleaseDescriptor', () => {
       }),
     ],
     [
+      'zip tên mới, dmg tên cũ',
+      JSON.stringify({
+        ...descriptor('1.4.1', 1004001, zip, dmg),
+        dmg: { file: 'Salo-1.4.1-1004001.dmg', length: 1 },
+      }),
+    ],
+    [
       'phần cứng lạ',
       JSON.stringify(
         descriptor('1.2', 5, zip, dmg, { hardwareRequirements: 'ppc' }),
@@ -121,6 +145,22 @@ describe('parseReleaseDescriptor', () => {
     ],
   ])('từ chối khi %s', (_label, raw) => {
     expect(() => parseReleaseDescriptor(raw)).toThrow(BadRequestException);
+  });
+});
+
+describe('releaseLabel / RELEASE_FILE_RE', () => {
+  it('phiên bản gồm build hiện nguyên, bản cũ kèm build', () => {
+    expect(releaseLabel({ version: '1.4.1', build: 1004001 })).toBe('1.4.1');
+    expect(releaseLabel({ version: '1.3', build: 5 })).toBe('1.3 (build 5)');
+  });
+
+  it('nhận tên file mới và cũ, từ chối tên lạ', () => {
+    expect(RELEASE_FILE_RE.test('Salo-1.4.1.zip')).toBe(true);
+    expect(RELEASE_FILE_RE.test('Salo-1.4.1.dmg')).toBe(true);
+    expect(RELEASE_FILE_RE.test('Salo-1.3-5.zip')).toBe(true);
+    expect(RELEASE_FILE_RE.test('Salo-1.4.1.zip/../x')).toBe(false);
+    expect(RELEASE_FILE_RE.test('Salo-.zip')).toBe(false);
+    expect(RELEASE_FILE_RE.test('releases.json')).toBe(false);
   });
 });
 
@@ -218,9 +258,42 @@ describe('SaloReleasesService', () => {
     await service.publish({ files: files('1.0', 2), user });
     await expect(
       service.publish({ files: files('1.1', 2), user }),
-    ).rejects.toThrow(/phải lớn hơn bản mới nhất/);
+    ).rejects.toThrow(/phải mới hơn bản mới nhất/);
     await service.publish({ files: files('1.1', 3), user });
     expect((await service.list()).map((r) => r.build)).toEqual([3, 2]);
+  });
+
+  it('từ bản cũ (1.3 build 5) lên 1.4.1: Sparkle thấy 1004001 > 5, build đánh lại theo phiên bản', async () => {
+    await service.publish({ files: files('1.3', 5), user });
+    await service.publish({ files: files('1.4.1', 1004001), user });
+    await service.publish({ files: files('1.4.2', 1004002), user });
+    await expect(
+      service.publish({ files: files('1.4.1', 1004001), user }),
+    ).rejects.toThrow(
+      'Bản 1.4.1 phải mới hơn bản mới nhất (1.4.2): tăng build hoặc phiên bản rồi build lại',
+    );
+    await service.publish({ files: files('1.5.1', 1005001), user });
+
+    expect((await service.list()).map((r) => r.version)).toEqual([
+      '1.5.1',
+      '1.4.2',
+      '1.4.1',
+      '1.3',
+    ]);
+    const xml = await service.appcast();
+    expect(xml.indexOf('<sparkle:version>1005001</sparkle:version>')).toBe(
+      xml.indexOf('<sparkle:version>'),
+    );
+    expect(xml).toContain(
+      '<sparkle:shortVersionString>1.5.1</sparkle:shortVersionString>',
+    );
+    expect(xml).toContain('files/Salo-1.5.1.zip');
+    expect(await service.filePath('Salo-1.4.1.dmg')).toBe(
+      join(dir, 'Salo-1.4.1.dmg'),
+    );
+    expect(await service.filePath('Salo-1.3-5.dmg')).toBe(
+      join(dir, 'Salo-1.3-5.dmg'),
+    );
   });
 
   it('từ chối thiếu file, sai dung lượng, sai định dạng', async () => {
@@ -387,6 +460,21 @@ describe('SaloReleasesService – tải lên từng phần', () => {
     await sendInChunks('Salo-1.3-1.dmg', dmg, 512);
     await expect(
       service.publishUploaded({ release: release('1.3', 1, zip, dmg), user }),
-    ).rejects.toThrow(/Build 1 phải lớn hơn bản mới nhất \(1\.2, build 3\)/);
+    ).rejects.toThrow(
+      /Bản 1\.3 \(build 1\) phải mới hơn bản mới nhất \(1\.2 \(build 3\)\)/,
+    );
+  });
+
+  it('tải từng đoạn với tên kiểu mới (Salo-1.4.1)', async () => {
+    const zip = zipBuffer(5_000);
+    const dmg = dmgBuffer(3_000);
+    await sendInChunks('Salo-1.4.1.zip', zip, 2_000);
+    await sendInChunks('Salo-1.4.1.dmg', dmg, 2_000);
+    const published = await service.publishUploaded({
+      release: release('1.4.1', 1004001, zip, dmg),
+      user,
+    });
+    expect(published).toMatchObject({ version: '1.4.1', build: 1004001 });
+    expect(await fs.readFile(join(dir, 'Salo-1.4.1.zip'))).toEqual(zip);
   });
 });

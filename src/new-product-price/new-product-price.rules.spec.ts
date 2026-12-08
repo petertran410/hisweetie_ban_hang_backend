@@ -96,11 +96,12 @@ describe('trường bắt buộc', () => {
     expect(completeBlockReason(t)).toBe('Còn thiếu: Thương hiệu, Đơn vị tính');
   });
 
-  it('Thu Mua chỉ bắt buộc quy cách, nguồn gốc, giá hàng (NCC/nhà máy, ngày về, tỉ giá, cost không bắt buộc)', () => {
+  it('Thu Mua bắt buộc quy cách, nguồn gốc, giá hàng, được bán trực tiếp (NCC/nhà máy, ngày về, tỉ giá, cost không bắt buộc)', () => {
     expect(missingRequired({ stage: 'PURCHASING' }, 'PURCHASING')).toEqual([
       'packingSpec',
       'middleName',
       'goodsPrice',
+      'isDirectSale',
     ]);
   });
 
@@ -122,6 +123,19 @@ describe('trường bắt buộc', () => {
   });
 
   it('Kinh Doanh không có trường bắt buộc', () => {
+    // "Được bán trực tiếp": chọn Không (false) là đã chọn; chỉ null mới thiếu
+    const purchasing = {
+      stage: 'PURCHASING',
+      packingSpec: 12,
+      middleName: 'Nhập khẩu',
+      goodsPrice: 10,
+    };
+    expect(
+      missingRequired({ ...purchasing, isDirectSale: false }, 'PURCHASING'),
+    ).toEqual([]);
+    expect(
+      missingRequired({ ...purchasing, isDirectSale: null }, 'PURCHASING'),
+    ).toEqual(['isDirectSale']);
     expect(missingRequired({ stage: 'SALES' }, 'SALES')).toEqual([]);
   });
 });

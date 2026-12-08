@@ -29,6 +29,24 @@ function setup() {
 }
 
 describe('normalizeInput — lịch sử thay đổi', () => {
+  it('"Được bán trực tiếp": lưu đúng Có / Không, chọn Không cũng là đổi so với chưa chọn', async () => {
+    const { svc } = setup();
+    const no = await svc.normalizeInput(
+      { isDirectSale: false } as any,
+      { isDirectSale: null } as any,
+    );
+    expect(no.data.isDirectSale).toBe(false);
+    expect(no.changes.isDirectSale).toEqual({ from: null, to: false });
+    const yes = await svc.normalizeInput(
+      { isDirectSale: true } as any,
+      { isDirectSale: false } as any,
+    );
+    expect(yes.data.isDirectSale).toBe(true);
+    await expect(
+      svc.normalizeInput({ isDirectSale: 'có' } as any, {} as any),
+    ).rejects.toThrow('Được bán trực tiếp không hợp lệ');
+  });
+
   it('trường chọn từ danh sách ghi tên thay cho ID', async () => {
     const { svc } = setup();
     const { changes } = await svc.normalizeInput(

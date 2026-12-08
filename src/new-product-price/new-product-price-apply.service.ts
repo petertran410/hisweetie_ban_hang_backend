@@ -53,6 +53,8 @@ export interface ApplyPlan {
     basePrice: number | null;
     /** Định lượng đóng gói (1 thùng = n đơn vị) ← Quy cách đóng gói. */
     conversionValue: number | null;
+    /** Được bán trực tiếp ← lựa chọn của Thu Mua (chưa chọn = không). */
+    isDirectSale: boolean;
     misaCode: string | null;
     misaName: string | null;
     misaUnit: string | null;
@@ -413,6 +415,7 @@ export class NewProductPriceApplyService {
           weight: toNum(ticket.netWeightGram),
           basePrice,
           conversionValue: packing && packing > 0 ? packing : null,
+          isDirectSale: ticket.isDirectSale === true,
           misaCode: ticket.misaCode,
           misaName,
           misaUnit,
@@ -499,6 +502,7 @@ export class NewProductPriceApplyService {
               ? { conversionValue: preview.plan.product.conversionValue }
               : {}),
             type: 2,
+            isDirectSale: preview.plan.product.isDirectSale,
             basePrice: preview.plan.product.basePrice ?? 0,
             purchasePrice: toNum(ticket.cogsHn) ?? 0,
             costScope: 'all',

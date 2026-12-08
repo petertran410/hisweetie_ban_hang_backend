@@ -13,9 +13,12 @@ export const SALO_MANIFEST_FILE = 'releases.json';
 export const APPCAST_LIMIT = 10;
 
 const VERSION_RE = /^\d{1,4}(\.\d{1,4}){0,3}$/;
-/** Tên file app: `Salo-<phiên bản>-<build>.zip` (Sparkle) hoặc `.dmg` (cài lần đầu). */
+/**
+ * Tên file app: `Salo-<phiên bản>.zip` (Sparkle) hoặc `.dmg` (cài lần đầu), vd. `Salo-1.4.1.zip`.
+ * Các bản phát hành trước 1.4.1 tên `Salo-<phiên bản>-<build>` (vd. `Salo-1.3-5.zip`), vẫn tải được.
+ */
 export const RELEASE_FILE_RE =
-  /^Salo-\d{1,4}(?:\.\d{1,4}){0,3}-\d{1,9}\.(zip|dmg)$/;
+  /^Salo-\d{1,4}(?:\.\d{1,4}){0,3}(?:-\d{1,9})?\.(zip|dmg)$/;
 /** Chữ ký EdDSA (ed25519) = 64 byte, base64 → 88 ký tự kết thúc bằng "==". */
 const SIGNATURE_RE = /^[A-Za-z0-9+/]{86}==$/;
 const HARDWARE_RE = /^(arm64|x86_64)(,(arm64|x86_64))?$/;
@@ -32,7 +35,14 @@ export interface SaloReleaseFile {
   length: number;
 }
 
-/** Thông tin do scripts/release-update.sh (repo zalo-swift-re) ghi vào release.json. */
+/**
+ * Thông tin do scripts/release-update.sh (repo zalo-swift-re) ghi vào release.json.
+ *
+ * `version` là số người dùng thấy, gồm cả build của phiên bản đó: "1.4.1", "1.4.2", "1.5.1".
+ * `build` là CFBundleVersion, số duy nhất Sparkle so để biết bản nào mới hơn: script tính từ version
+ * (1.4.1 → 1004001) nên luôn tăng theo version và lớn hơn mọi build kiểu cũ (1, 2, 3, …).
+ * Bản cũ trước 1.4.1 có version "1.3" và build 5.
+ */
 export interface SaloReleaseDescriptor {
   version: string;
   build: number;
@@ -106,10 +116,12 @@ export function parseReleaseDescriptor(raw: string): SaloReleaseDescriptor {
     fail('release.json: hardwareRequirements không hợp lệ');
   }
 
-  const base = `Salo-${version}-${build}`;
+  // Tên mới `Salo-1.4.1`; tên cũ `Salo-1.3-5` vẫn nhận để tải lên được các thư mục dist/ đã build trước đây.
+  const names = [`Salo-${version}`, `Salo-${version}-${build}`];
   const archive = record(data.archive);
-  if (archive.file !== `${base}.zip`) {
-    fail(`release.json: file zip phải tên ${base}.zip`);
+  const base = names.find((name) => archive.file === `${name}.zip`);
+  if (!base) {
+    fail(`release.json: file zip phải tên ${names[0]}.zip`);
   }
   const archiveLength = positiveInt(archive.length, 'archive.length');
   const edSignature = text(archive.edSignature);
@@ -130,6 +142,13 @@ export function parseReleaseDescriptor(raw: string): SaloReleaseDescriptor {
     archive: { file: `${base}.zip`, length: archiveLength, edSignature },
     dmg: { file: `${base}.dmg`, length: dmgLength },
   };
+}
+
+/** "1.4.1"; bản cũ (phiên bản chưa gồm build) kèm build: "1.3 (build 5)". */
+export function releaseLabel(release: { version: string; build: number }) {
+  return release.version.split('.').length >= 3
+    ? release.version
+    : `${release.version} (build ${release.build})`;
 }
 
 /** File zip bắt đầu bằng "PK\x03\x04". */
