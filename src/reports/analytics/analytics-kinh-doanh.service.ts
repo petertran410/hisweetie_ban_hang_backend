@@ -1106,6 +1106,23 @@ export class AnalyticsKinhDoanhService {
     return { from, to };
   }
 
+  /**
+   * Tuần wn và kỳ so sánh WoW. Tuần chưa hết (cắt ở hôm nay / 31-12) so với cùng các thứ của tuần
+   * trước (vd thứ 2–3 với thứ 2–3), tuần đủ ngày so cả tuần trước. Tuần trước không có các thứ đó
+   * (tuần 1 bắt đầu giữa tuần) → prev = null.
+   */
+  weekCompare(y: number, wn: number, today: IsoDate) {
+    const cur = this.weekNumRange(y, wn, today);
+    const prevWeek = this.weekNumRange(y, wn - 1, today);
+    if (!cur || !prevWeek) return { cur, prev: null };
+    const sameDay = addDays(cur.to, -7);
+    const prev = {
+      from: prevWeek.from,
+      to: sameDay < prevWeek.to ? sameDay : prevWeek.to,
+    };
+    return { cur, prev: prev.from > prev.to ? null : prev };
+  }
+
   private pathCond(rows: string[], path: string[]): Prisma.Sql {
     if (!path.length) return Prisma.sql`true`;
     return Prisma.join(
@@ -1171,8 +1188,7 @@ export class AnalyticsKinhDoanhService {
         R.push({ k: 'pT', ...this.shiftMonth(r.from, r.to) });
     } else if (growth === 'wow') {
       const add = (k: string, y: number, wn: number) => {
-        const cur = this.weekNumRange(y, wn, today);
-        const prev = this.weekNumRange(y, wn - 1, today);
+        const { cur, prev } = this.weekCompare(y, wn, today);
         if (cur) R.push({ k: `w${k}`, ...cur });
         if (prev) R.push({ k: `p${k}`, ...prev });
       };
@@ -1310,7 +1326,7 @@ export class AnalyticsKinhDoanhService {
       case 'region':
         return { ...base, ...(await this.customerRegion(q, period)) };
       case 'detail':
-        return { ...base, ...(await this.customerWow(q, period)) };
+        return { ...base, ...(await this.customerKeyChange(q, period)) };
       case 'repeat':
         return { ...base, ...(await this.customerRepeat(q, period)) };
       case 'demand':
@@ -1685,23 +1701,26 @@ export class AnalyticsKinhDoanhService {
     };
   }
 
-  /** Bookmark "Chi Tiết": 10 khách key tăng / giảm mua (Revenue WoW %, tuần cuối của kỳ). */
-  private async customerWow(q: KdQueryDto, p: CurrentPeriod) {
-    const today = this.today(q);
-    const wk = Number(this.weekOf(p.max).key);
-    const y = Math.floor(wk / 100);
-    const wn = wk % 100;
-    const cur = this.weekNumRange(y, wn, today);
-    const prev = this.weekNumRange(y, wn - 1, today);
-    if (!cur || !prev) return { week: null, increase: [], decrease: [] };
+  /**
+   * Bookmark "Chi Tiết": 10 khách key (nhóm "Khách VIP Cty") tăng / giảm mua — doanh số dòng hàng
+   * của kỳ đang lọc so với kỳ so sánh của các thẻ ở "Tất Cả" (compareWindow: đúng 1 tháng → cùng
+   * ngày tháng trước; nhiều tháng / cả năm → cùng khoảng năm trước).
+   */
+  private async customerKeyChange(q: KdQueryDto, p: CurrentPeriod) {
+    const cmp = compareWindow(p);
     const res = await this.agg({ ...q, scope: 'vip' } as KdQueryDto, {
       level: 'line',
       sets: [['parent_name']],
       ranges: [
-        { k: 'w', ...cur },
-        { k: 'p', ...prev },
+        ...this.periodRanges(p, q.year, 'w'),
+        { k: 'p', from: cmp.from, to: cmp.to },
       ],
     });
+    const dmy = (d: IsoDate) =>
+      `${d.slice(8, 10)}/${d.slice(5, 7)}/${d.slice(0, 4)}`;
+    const contiguous = p.months.every(
+      (m, i) => i === 0 || m === p.months[i - 1] + 1,
+    );
     const keys = [...new Set(res.map((r) => r.dims.parent_name))];
     const list = keys
       .map((key) => {
@@ -1716,7 +1735,13 @@ export class AnalyticsKinhDoanhService {
       })
       .filter((r) => r.growth !== null);
     return {
-      week: { ...cur, label: this.weekOf(cur.from).label, previous: prev },
+      // Nhãn các ngày đang so (tháng không liền nhau → liệt kê tháng).
+      compare: {
+        label: contiguous
+          ? `${dmy(p.min)} - ${dmy(p.max)}`
+          : `Tháng ${p.months.join(', ')}/${q.year}`,
+        previousLabel: `${dmy(cmp.from)} - ${dmy(cmp.to)}`,
+      },
       increase: [...list]
         .sort((a, b) => b.growth! - a.growth!)
         .filter((r) => r.growth! > 0)
