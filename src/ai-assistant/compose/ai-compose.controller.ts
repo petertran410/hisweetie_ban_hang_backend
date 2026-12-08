@@ -38,6 +38,12 @@ import {
   type ComposeMode,
   type RewriteStyle,
 } from './ai-compose.service';
+import type { Request, Response } from 'express';
+import { plainToInstance } from 'class-transformer';
+import { validate } from 'class-validator';
+import { BadRequestException, HttpException, Res } from '@nestjs/common';
+import { EventEncoder } from '@ag-ui/encoder';
+import { EventType, type BaseEvent } from '@ag-ui/core';
 import { UpsellService } from './upsell.service';
 import { DailyReportService } from './daily-report.service';
 
@@ -117,6 +123,21 @@ export class ThreadLabelDto {
   @IsIn(THREAD_LABELS)
   label: ThreadLabel;
 }
+
+/** Bước tiến trình của từng chế độ soạn (STEP_STARTED của `ai/compose/agent`). */
+const COMPOSE_STEPS: Partial<Record<ComposeMode, string>> = {
+  reply: 'Đang đọc hội thoại và soạn trả lời',
+  order: 'Đang đọc hội thoại và dựng đơn',
+  reminder: 'Đang soạn tin nhắc công nợ',
+  reorder: 'Đang soạn tin nhắc đặt lại',
+  complaint: 'Đang soạn trả lời khiếu nại',
+  rewrite: 'Đang viết lại',
+  quick: 'Đang soạn trả lời nhanh',
+  summary: 'Đang tóm tắt hội thoại',
+  classify: 'Đang phân loại hội thoại',
+  lead: 'Đang đọc thông tin lead',
+  image: 'Đang đọc ảnh',
+};
 
 type ComposeRequest = {
   user: { id: number; name: string; canViewOtherStaffData?: boolean };
@@ -213,13 +234,23 @@ export class AiComposeController {
   @RequirePermissions()
   @RequireAnyPermission('reports:smax', 'ai_assistant:use')
   async dailySaved(@Param('id', ParseIntPipe) id: number) {
-    return (await this.daily.savedReport(id)) ?? { at: null, sent: false, by: null, report: null };
+    return (
+      (await this.daily.savedReport(id)) ?? {
+        at: null,
+        sent: false,
+        by: null,
+        report: null,
+      }
+    );
   }
 
   /** Gửi một bản đã lưu vào nhóm Lark (mỗi bản lưu gửi một lần). */
   @Post('daily-report/saved/:id/send')
   @RequirePermissions('ai_assistant:use')
-  sendDailySaved(@Param('id', ParseIntPipe) id: number, @Req() req: ComposeRequest) {
+  sendDailySaved(
+    @Param('id', ParseIntPipe) id: number,
+    @Req() req: ComposeRequest,
+  ) {
     const { id: userId, name } = this.actor(req);
     return this.daily.sendSaved(id, { id: userId, name });
   }
@@ -249,5 +280,106 @@ export class AiComposeController {
         ? await this.upsell.reorderFacts(actor, dto.customerId, dto.productIds)
         : undefined;
     return this.compose.run(actor, dto);
+  }
+
+  /**
+   * Như `POST /ai/compose` nhưng theo giao thức AG-UI (app Salo): RunAgentInput với
+   * `forwardedProps.compose` = thân request cũ; stream RUN_STARTED → STEP_STARTED → CUSTOM
+   * `salo.compose` (kết quả y như endpoint cũ) → STEP_FINISHED → RUN_FINISHED, lỗi là RUN_ERROR với
+   * thông báo cũ. Client đóng kết nối (bấm Dừng) thì dừng gọi model.
+   */
+  @Post('agent')
+  @Throttle({ default: { limit: 20, ttl: 60000 } })
+  async agent(@Req() req: Request & ComposeRequest, @Res() res: Response) {
+    const body = (req.body ?? {}) as {
+      threadId?: unknown;
+      runId?: unknown;
+      forwardedProps?: { compose?: unknown };
+    };
+    const threadId =
+      typeof body.threadId === 'string' ? body.threadId.slice(0, 100) : '';
+    const runId =
+      typeof body.runId === 'string' ? body.runId.slice(0, 100) : '';
+    const dto = plainToInstance(ComposeDto, body.forwardedProps?.compose ?? {});
+    const errors = await validate(dto);
+    if (!threadId || !runId || errors.length)
+      throw new BadRequestException('Dữ liệu gửi AI không hợp lệ');
+    const encoder = new EventEncoder({
+      accept: req.headers.accept ?? 'text/event-stream',
+    });
+    res.status(200);
+    res.setHeader('Content-Type', encoder.getContentType());
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders();
+    const abort = new AbortController();
+    res.on('close', () => {
+      if (!res.writableFinished) abort.abort();
+    });
+    const send = (event: Record<string, unknown> & { type: EventType }) => {
+      if (!res.writableEnded)
+        res.write(
+          encoder.encodeBinary({
+            ...event,
+            timestamp: Date.now(),
+          } as BaseEvent),
+        );
+    };
+    const sse = encoder.getContentType().startsWith('text/event-stream');
+    const heartbeat = setInterval(() => {
+      if (sse && !res.writableEnded) res.write(': heartbeat\n\n');
+    }, 15_000);
+    const stepName = COMPOSE_STEPS[dto.mode] ?? 'Đang soạn bằng AI';
+    send({ type: EventType.RUN_STARTED, threadId, runId });
+    send({ type: EventType.STEP_STARTED, stepName });
+    try {
+      const actor = this.actor(req);
+      if (dto.mode === 'reorder')
+        dto.facts = dto.customerId
+          ? await this.upsell.reorderFacts(
+              actor,
+              dto.customerId,
+              dto.productIds,
+            )
+          : undefined;
+      const result = await this.compose.runCancellable(
+        actor,
+        dto,
+        abort.signal,
+      );
+      send({ type: EventType.STEP_FINISHED, stepName });
+      send({
+        type: EventType.CUSTOM,
+        name: 'salo.compose',
+        value: { mode: dto.mode, result },
+      });
+      send({
+        type: EventType.RUN_FINISHED,
+        threadId,
+        runId,
+        result: { mode: dto.mode },
+      });
+    } catch (error) {
+      send({ type: EventType.STEP_FINISHED, stepName });
+      const status = error instanceof HttpException ? error.getStatus() : 500;
+      const response =
+        error instanceof HttpException ? error.getResponse() : null;
+      const message = abort.signal.aborted
+        ? 'Đã dừng.'
+        : typeof response === 'object' && response && 'message' in response
+          ? String((response as { message: unknown }).message)
+          : error instanceof HttpException
+            ? error.message
+            : 'AI đang tạm thời không phản hồi. Vui lòng thử lại.';
+      send({
+        type: EventType.RUN_ERROR,
+        code: abort.signal.aborted ? 'cancelled' : String(status),
+        message,
+      });
+    } finally {
+      clearInterval(heartbeat);
+      res.end();
+    }
   }
 }

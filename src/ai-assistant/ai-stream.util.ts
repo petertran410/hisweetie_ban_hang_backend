@@ -2,6 +2,8 @@ import * as compression from 'compression';
 import { EventType, type BaseEvent } from '@ag-ui/core';
 
 export const AI_AGENT_PATH = '/api/ai/agent';
+/** Soạn tin bằng AI theo AG-UI (app Salo): cũng là stream SSE. */
+export const AI_COMPOSE_AGENT_PATH = '/api/ai/compose/agent';
 
 /** Khoảng gom chữ: mỗi tin nhắn ghi xuống mạng nhiều nhất 1 lần mỗi chừng này ms. */
 export const TEXT_FLUSH_MS = 50;
@@ -63,6 +65,8 @@ export function compressUnlessAiStream(
   res: FilterArgs[1],
 ): boolean {
   return (
-    !req.originalUrl?.startsWith(AI_AGENT_PATH) && compression.filter(req, res)
+    !req.originalUrl?.startsWith(AI_AGENT_PATH) &&
+    !req.originalUrl?.startsWith(AI_COMPOSE_AGENT_PATH) &&
+    compression.filter(req, res)
   );
 }

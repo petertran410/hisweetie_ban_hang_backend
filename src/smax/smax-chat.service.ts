@@ -2314,7 +2314,7 @@ export class SmaxChatService {
    * Kênh phải liên kết với chính người gọi và còn trên Smax. zalowebOnly: thao tác chỉ Zalo cá
    * nhân có (thả cảm xúc, thu hồi, kết bạn, quét nhóm chung, tra SĐT Zalo).
    */
-  private async assertOwnChannel(
+  async assertOwnChannel(
     userId: number,
     pagePid: string,
     zalowebOnly = false,
