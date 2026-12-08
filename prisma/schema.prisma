@@ -6730,6 +6730,7 @@ model NewProductPriceTicket {
   moqCartons               Decimal?  @map("moq_cartons") @db.Decimal(18, 2)
   deliveryTerms            String?   @map("delivery_terms")
   importName               String?   @map("import_name")
+  isDirectSale             Boolean?  @map("is_direct_sale") // Thu Mua chọn "Được bán trực tiếp"; null = chưa chọn → tạo hàng hóa với false
   arrivalDate              DateTime? @map("arrival_date")
   launchDate               DateTime? @map("launch_date")
   publicationInfo          String?   @map("publication_info")

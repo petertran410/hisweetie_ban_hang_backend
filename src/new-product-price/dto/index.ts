@@ -137,6 +137,7 @@ export class UpdateNppDto {
   @IsOptional() @IsNumber() @Min(0) moqCartons?: number | null;
   @IsOptional() @IsString() deliveryTerms?: string | null;
   @IsOptional() @IsString() importName?: string | null;
+  @IsOptional() @IsBoolean() isDirectSale?: boolean | null;
   @IsOptional() @IsString() arrivalDate?: string | null;
   @IsOptional() @IsString() launchDate?: string | null;
   @IsOptional() @IsNumber() @Min(0) packingSpec?: number | null;

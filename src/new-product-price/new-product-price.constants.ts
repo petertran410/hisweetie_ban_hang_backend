@@ -205,6 +205,7 @@ export const FIELD_LABELS: Record<string, string> = {
   moqCartons: 'MOQ (Thùng)',
   deliveryTerms: 'Điều kiện giao hàng',
   importName: 'Tên hàng nhập khẩu',
+  isDirectSale: 'Được bán trực tiếp',
   arrivalDate: 'Thời gian hàng về',
   launchDate: 'Thời gian ra mắt',
   packingSpec: 'Quy cách đóng gói',

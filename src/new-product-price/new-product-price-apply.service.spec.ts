@@ -208,6 +208,8 @@ describe('NewProductPriceApplyService', () => {
       costScope: 'all',
       unit: 'Chai',
       tradeMarkId: 3,
+      // Thu Mua chưa chọn (phiếu cũ) → không bán trực tiếp
+      isDirectSale: false,
     });
     expect(prisma.newProductPriceTicket.update).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -267,6 +269,16 @@ describe('NewProductPriceApplyService', () => {
       { targetName: 'Bảng Giá Lẻ HCM', before: null, after: 160000 },
       { targetName: 'BẢNG GIÁ SHOPEE', before: null, after: 120000 },
     ]);
+  });
+
+  it('apply: Thu Mua chọn "Được bán trực tiếp" = Có → hàng hóa tạo ra bán trực tiếp', async () => {
+    const { svc, products } = setup(baseTicket({ isDirectSale: true }));
+    const preview = await svc.preview(7);
+    expect(preview.plan.product.isDirectSale).toBe(true);
+    await svc.apply(7, dataUser);
+    expect(products.create.mock.calls[0][0]).toMatchObject({
+      isDirectSale: true,
+    });
   });
 
   it('apply lại sau lỗi bước 2: không tạo sản phẩm trùng', async () => {

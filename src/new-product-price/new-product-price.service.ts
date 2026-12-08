@@ -462,6 +462,17 @@ export class NewProductPriceService {
           data[field] = d;
           break;
         }
+        case 'boolean':
+          if (
+            raw !== true &&
+            raw !== false &&
+            raw !== 'true' &&
+            raw !== 'false'
+          ) {
+            throw new BadRequestException(`${fieldLabel(field)} không hợp lệ`);
+          }
+          data[field] = raw === true || raw === 'true';
+          break;
         case 'json':
           data[field] = raw;
           break;

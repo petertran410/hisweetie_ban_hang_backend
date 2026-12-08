@@ -24,6 +24,7 @@ import {
   looksLikeDmg,
   looksLikeZip,
   parseReleaseDescriptor,
+  releaseLabel,
 } from './salo-releases.util';
 
 type Uploader = { id: number; name?: string | null; email?: string | null };
@@ -82,7 +83,7 @@ export class SaloReleasesService {
   }
 
   /**
-   * Nhận 3 file từ thư mục dist/Salo-<phiên bản>-<build>/ của script phát hành: release.json, .zip, .dmg.
+   * Nhận 3 file từ thư mục dist/Salo-<phiên bản>/ của script phát hành (vd. dist/Salo-1.4.1/): release.json, .zip, .dmg.
    * Kiểm tra tên, kích thước, định dạng và build phải lớn hơn bản mới nhất, rồi mới ghi.
    */
   publish(input: {
@@ -156,7 +157,7 @@ export class SaloReleasesService {
   // MARK: Tải lên từng phần
 
   /**
-   * Nhận một đoạn của file app (`Salo-<phiên bản>-<build>.zip` / `.dmg`), ghi nối vào `.incoming/<tên>`.
+   * Nhận một đoạn của file app (`Salo-<phiên bản>.zip` / `.dmg`), ghi nối vào `.incoming/<tên>`.
    * offset 0 = bắt đầu lại từ đầu; offset khác phải đúng bằng số byte đã nhận (nếu lệch → 409, trình duyệt tải lại file đó).
    */
   async writeChunk(
@@ -166,7 +167,7 @@ export class SaloReleasesService {
   ): Promise<{ received: number }> {
     if (!RELEASE_FILE_RE.test(name)) {
       throw new BadRequestException(
-        'Tên file không hợp lệ (cần Salo-<phiên bản>-<build>.zip hoặc .dmg)',
+        'Tên file không hợp lệ (cần Salo-<phiên bản>.zip hoặc .dmg)',
       );
     }
     if (!Number.isInteger(offset) || offset < 0) {
@@ -265,7 +266,7 @@ export class SaloReleasesService {
     const latest = existing[0];
     if (latest && descriptor.build <= latest.build) {
       throw new BadRequestException(
-        `Build ${descriptor.build} phải lớn hơn bản mới nhất (${latest.version}, build ${latest.build})`,
+        `Bản ${releaseLabel(descriptor)} phải mới hơn bản mới nhất (${releaseLabel(latest)}): tăng build hoặc phiên bản rồi build lại`,
       );
     }
     const release: SaloRelease = {
@@ -284,7 +285,7 @@ export class SaloReleasesService {
       Buffer.from(JSON.stringify([release, ...existing], null, 2)),
     );
     this.logger.log(
-      `Salo ${release.version} (build ${release.build}) phát hành bởi ${release.uploadedBy?.name ?? '?'}`,
+      `Salo ${releaseLabel(release)} phát hành bởi ${release.uploadedBy?.name ?? '?'}`,
     );
     return release;
   }
