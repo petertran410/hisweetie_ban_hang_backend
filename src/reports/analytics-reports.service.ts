@@ -60,7 +60,25 @@ import {
 const EXCLUDED_CUSTOMER_GROUP_IDS = [
   14, 20, 7, 4, 15, 31, 5, 17, 18, 19, 13, 21, 6,
 ];
-const VIP_GROUP_NAME = 'Khách VIP Cty';
+/** Nhóm khách VIP của công ty (customer_groups.name). */
+export const VIP_GROUP_NAME = 'Khách VIP Cty';
+
+/**
+ * Ngày (mặc định x.d) thuộc một trong các khoảng — kỳ so sánh có nhiều đoạn khi chọn tháng rời
+ * (compareWindow(...).ranges).
+ */
+export function inRanges(
+  ranges: { from: IsoDate; to: IsoDate }[],
+  col = 'x.d',
+): Prisma.Sql {
+  return Prisma.sql`(${Prisma.join(
+    ranges.map(
+      (r) =>
+        Prisma.sql`${Prisma.raw(col)} BETWEEN ${r.from}::date AND ${r.to}::date`,
+    ),
+    ' OR ',
+  )})`;
+}
 const CUSTOMER_TYPE_GROUPS = ['Khách chuỗi', 'Khách lẻ', 'Khách buôn'];
 /** Giá trị đại diện cho "trống" khi đếm khách (DISTINCTCOUNT của DAX tính BLANK là 1 giá trị). */
 const BLANK_KEY = '__blank__';
@@ -347,7 +365,7 @@ export class AnalyticsReportsService implements OnApplicationBootstrap {
     }
     const cmp = compareWindow(period);
     const curDate = this.periodCond(period);
-    const cmpDate = Prisma.sql`x.d BETWEEN ${cmp.from}::date AND ${cmp.to}::date`;
+    const cmpDate = inRanges(cmp.ranges);
     const sameYear = this.sameYearRanges(period, q.year, axis);
 
     const axisExpr = this.axisExpr(axis);
@@ -434,7 +452,7 @@ export class AnalyticsReportsService implements OnApplicationBootstrap {
         year: q.year,
       },
       compareLabel: cmp.label,
-      compareRange: { from: cmp.from, to: cmp.to },
+      compareRange: { from: cmp.from, to: cmp.to, months: cmp.months },
       productFilter,
       axis,
       updatedAt,

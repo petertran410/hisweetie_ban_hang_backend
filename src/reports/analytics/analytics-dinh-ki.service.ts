@@ -11,6 +11,7 @@ import {
   addDays,
   daxDate,
   edate,
+  edateEom,
   isoWeekday,
   parts,
   todayVn,
@@ -161,14 +162,10 @@ export class AnalyticsDinhKiService {
       (!groupNames || groupNames.has(group));
 
     // Các khoảng ngày cần doanh thu theo ngày.
-    const pmDate = edate(r, -1);
+    // Cùng kỳ tháng trước: tới cùng ngày; ngày mốc là cuối tháng → cả tháng trước (30/11 → 31/10).
     const prevMtd: Range = {
-      from: monthStart(pmDate),
-      to: daxDate(
-        parts(pmDate).y,
-        parts(pmDate).m,
-        Math.min(parts(r).d, parts(monthEnd(pmDate)).d),
-      ),
+      from: monthStart(edate(r, -1)),
+      to: edateEom(r, -1),
     };
     const weekR: Range = { from: monday(r), to: r };
     const lastWeekR: Range = {
