@@ -169,6 +169,18 @@ export class AnalyticsKhachHangService {
     let to = weekRange(q.year, maxW).to;
     if (to > today) to = today;
     const wideCond = Prisma.sql`x.d BETWEEN ${from}::date AND ${to}::date`;
+    // Tuần cuối chưa hết (cắt ở hôm nay / 31-12): WoW so với cùng các thứ của tuần trước
+    // (vd thứ 2–3 với thứ 2–3) — rev_cut = doanh số tuần trước tới đúng thứ đó.
+    const cutDow = isoWeekday(to);
+    const partialW = cutDow < 7 ? maxW : null;
+    const prevW = weekRange(q.year, maxW - 1);
+    const sameDay = addDays(to, -7);
+    const cmp = {
+      from: prevW.from,
+      to: partialW && sameDay < prevW.to ? sameDay : prevW.to,
+    };
+    // Tuần 1 bắt đầu giữa tuần (1/1) có thể không có các thứ đó → không so được.
+    const compare = maxW > 1 && cmp.from <= cmp.to ? cmp : null;
     const groupContains = kind === 'vip' ? ['VIP'] : ['KEY', 'VIP'];
     const full = metric === 'orders' || metric === 'customers';
     const cnt = (sql: Prisma.Sql) => (full ? sql : Prisma.sql`0`);
@@ -182,6 +194,7 @@ export class AnalyticsKhachHangService {
                       WHEN GROUPING(x.parent_name) = 0 THEN 'p' ELSE 't' END AS lvl,
                  x.parent_name, x.product_code, x.wk,
                  COALESCE(SUM(x.sub_total) FILTER (WHERE x.ok), 0)::float8 AS rev_full,
+                 COALESCE(SUM(x.sub_total) FILTER (WHERE x.ok AND extract(isodow FROM x.d) <= ${cutDow}), 0)::float8 AS rev_cut,
                  COALESCE(SUM(x.sub_total) FILTER (WHERE x.ok AND x.inp), 0)::float8 AS amount,
                  ${cnt(Prisma.sql`COUNT(DISTINCT (x.code) COLLATE "C") FILTER (WHERE x.ok AND x.inp)`)}::int AS orders,
                  ${cnt(Prisma.sql`COUNT(DISTINCT (COALESCE(x.customer_code, ${BLANK})) COLLATE "C") FILTER (WHERE x.ok AND x.inp)`)}::int AS customers,
@@ -215,7 +228,8 @@ export class AnalyticsKhachHangService {
 
     const wow = (lvl: string, parent: unknown, code: unknown, wk: number) => {
       const cur = num(line.get(key(lvl, parent, code, wk))?.rev_full);
-      const last = num(line.get(key(lvl, parent, code, wk - 1))?.rev_full);
+      const prev = line.get(key(lvl, parent, code, wk - 1));
+      const last = num(wk === partialW ? prev?.rev_cut : prev?.rev_full);
       return last ? (cur - last) / last : null;
     };
     const value = (lvl: string, parent: unknown, code: unknown, wk: number) => {
@@ -301,7 +315,14 @@ export class AnalyticsKhachHangService {
         wk,
         label: labelOf.get(wk) ?? `Tuần ${wk}`,
       })),
-      currentWeek: { wk: maxW, label: labelOf.get(maxW) ?? `Tuần ${maxW}` },
+      currentWeek: {
+        wk: maxW,
+        label: labelOf.get(maxW) ?? `Tuần ${maxW}`,
+        // Các ngày đang so: tuần cuối (tới hôm nay) và kỳ so sánh của tuần trước.
+        from: weekRange(q.year, maxW).from,
+        to,
+        previous: compare,
+      },
       increase,
       decrease,
       pivot: { total: cells('t', '', ''), parents: pivotParents },
