@@ -25,6 +25,7 @@ import {
 import { AiAssistantCron } from './ai-assistant.cron';
 import { AiChatService } from './ai-chat.service';
 import { AiToolsService } from './tools/ai-tools.service';
+import { AiApprovalTools } from './tools/approval-tools';
 
 @Module({
   imports: [
@@ -47,6 +48,7 @@ import { AiToolsService } from './tools/ai-tools.service';
   providers: [
     AiChatService,
     AiToolsService,
+    AiApprovalTools,
     AiAssistantCron,
     AiComposeService,
     UpsellService,

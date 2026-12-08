@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, Optional } from '@nestjs/common';
 import { EventType, type BaseEvent } from '@ag-ui/core';
 import { PrismaService } from '../prisma/prisma.service';
 import { AuditLogsService } from '../audit-logs/audit-logs.service';
@@ -16,6 +16,24 @@ import {
   type LlmClient,
 } from './llm/openai-chat-client';
 import { AiToolsService } from './tools/ai-tools.service';
+import { AiApprovalTools } from './tools/approval-tools';
+import {
+  CARD_TOOLS,
+  CHAT_ROLES,
+  PENDING_ROLE,
+  PENDING_TTL_MS,
+  cardData,
+  clientInfo,
+  clientRules,
+  clientToolDefinitions,
+  clientTools,
+  parsePending,
+  type ClientInfo,
+  type ClientToolResult,
+  type PendingCall,
+  type PendingRun,
+  type ResumeAnswer,
+} from './agent-client';
 import { availableTools, runTool, toolDefinitions } from './tools/run-tool';
 import { limiter } from './tools/tool-helpers';
 import { vnDayKey } from './tools/common';
@@ -29,6 +47,8 @@ export type AssistantState = { conversation: { id: number; title: string } };
 export const MAX_QUESTION_CHARS = 2000;
 export const AUDIT_ASK = 'AI_CHAT_ASK';
 export const AUDIT_TOOL = 'AI_CHAT_TOOL';
+/** Lượt chạy tiếp sau khi app trả kết quả công cụ / người dùng duyệt (không tính là câu hỏi). */
+export const AUDIT_CONTINUE = 'AI_CHAT_CONTINUE';
 const AUDIT_ENTITY = 'ai_chat_conversations';
 const TITLE_CHARS = 60;
 
@@ -41,6 +61,8 @@ export const ERROR_MESSAGES: Record<string, string> = {
   llm_unavailable:
     'Trợ lý AI đang tạm thời không phản hồi. Vui lòng thử lại sau.',
   cancelled: 'Đã dừng.',
+  pending_expired:
+    'Phiên chờ đã hết hạn hoặc đã được trả lời. Vui lòng hỏi lại.',
 };
 
 const WEEKDAYS = [
@@ -64,6 +86,14 @@ export type AskInput = {
   page?: { path: string; title: string } | null;
   /** Khách đang mở ở khung chat Smax (nếu có). */
   chatCustomerId?: number | null;
+  /** Client ngoài web POS (Salo): khả năng, hội thoại đang mở. Không có = web POS. */
+  client?: ClientInfo;
+  /** `RunAgentInput.tools` thô: công cụ chạy ở client (chỉ khi client có khả năng "tools"). */
+  clientTools?: unknown;
+  /** Lượt chạy tiếp: kết quả công cụ client (tin role "tool"). */
+  toolResults?: ClientToolResult[];
+  /** Lượt chạy tiếp: câu trả lời các interrupt (duyệt / từ chối). */
+  resume?: ResumeAnswer[];
 };
 
 type PromptContext = {
@@ -176,6 +206,7 @@ export class AiChatService {
     private readonly prisma: PrismaService,
     private readonly tools: AiToolsService,
     private readonly audit: AuditLogsService,
+    @Optional() private readonly approvals?: AiApprovalTools,
   ) {
     const loaded = loadAiConfig();
     this.config = loaded.chat;
@@ -268,6 +299,13 @@ export class AiChatService {
     const now = clock();
     const started = Date.now();
     const { threadId, runId } = input;
+    const info = input.client ?? clientInfo(undefined);
+    const steps = info.capabilities.has('steps');
+    const cards = info.capabilities.has('cards');
+    const toolResults = input.toolResults ?? [];
+    const resume = input.resume ?? [];
+    // Lượt chạy tiếp: trả kết quả công cụ client / câu trả lời duyệt của lượt trước, không có câu hỏi mới.
+    const continuing = toolResults.length > 0 || resume.length > 0;
     const send = (event: Record<string, unknown> & { type: EventType }) =>
       emit({ ...event, timestamp: Date.now() } as AgentEvent);
     // Đóng tin đang mở trước, để luồng sự kiện luôn hợp lệ với client.
@@ -286,14 +324,29 @@ export class AiChatService {
         message: ERROR_MESSAGES[error] ?? ERROR_MESSAGES.llm_unavailable,
       });
     };
+    const step = async <T>(
+      name: string,
+      task: () => Promise<T>,
+    ): Promise<T> => {
+      if (steps) send({ type: EventType.STEP_STARTED, stepName: name });
+      try {
+        return await task();
+      } finally {
+        if (steps) send({ type: EventType.STEP_FINISHED, stepName: name });
+      }
+    };
     send({ type: EventType.RUN_STARTED, threadId, runId });
-    const question = input.question.trim();
-    if (!question || question.length > MAX_QUESTION_CHARS)
+    let question = input.question.trim();
+    if (!continuing && (!question || question.length > MAX_QUESTION_CHARS))
       return fail('invalid_question');
     if (!llm) return fail('llm_unavailable');
+    if (continuing && !input.conversationId)
+      return fail('conversation_not_found');
 
-    const asked = await this.askedLastHour(scope.userId, now);
-    if (asked >= config.rateLimitPerHour) return fail('rate_limited');
+    if (!continuing) {
+      const asked = await this.askedLastHour(scope.userId, now);
+      if (asked >= config.rateLimitPerHour) return fail('rate_limited');
+    }
 
     let conversation = input.conversationId
       ? await prisma.aiChatConversation.findFirst({
@@ -303,9 +356,32 @@ export class AiChatService {
       : null;
     if (input.conversationId && !conversation)
       return fail('conversation_not_found');
+
+    // Lượt chạy đang dừng của hội thoại: lượt tiếp đọc lại; câu hỏi mới bỏ nó đi.
+    let paused: PendingRun | null = null;
+    if (conversation) {
+      const rows = await prisma.aiChatMessage.findMany({
+        where: { conversationId: conversation.id, role: PENDING_ROLE },
+        orderBy: { id: 'desc' },
+        select: { id: true, content: true },
+      });
+      if (continuing) {
+        paused = rows[0] ? parsePending(rows[0].content) : null;
+        if (!paused || new Date(paused.expiresAt).getTime() < now.getTime())
+          return fail('pending_expired');
+      }
+      if (rows.length)
+        await prisma.aiChatMessage.deleteMany({
+          where: { id: { in: rows.map((r) => r.id) } },
+        });
+    }
     const history: Array<{ role: string; content: string }> = [];
     if (conversation) {
-      const where = { conversationId: conversation.id };
+      const where = {
+        conversationId: conversation.id,
+        role: { in: CHAT_ROLES },
+        ...(paused ? { id: { lt: paused.questionId } } : {}),
+      };
       const total = await prisma.aiChatMessage.count({ where });
       history.push(
         ...(await prisma.aiChatMessage.findMany({
@@ -336,20 +412,60 @@ export class AiChatService {
         conversation: { id: conversation.id, title: conversation.title },
       } satisfies AssistantState,
     });
-    await prisma.aiChatMessage.create({
-      data: { conversationId, role: 'user', content: question },
-    });
+    let questionId: number;
+    if (paused) {
+      const row = await prisma.aiChatMessage.findFirst({
+        where: { id: paused.questionId, conversationId },
+        select: { id: true, content: true },
+      });
+      if (!row) return fail('pending_expired');
+      questionId = row.id;
+      question = row.content;
+    } else {
+      questionId = (
+        await prisma.aiChatMessage.create({
+          data: { conversationId, role: 'user', content: question },
+          select: { id: true },
+        })
+      ).id;
+    }
 
     const tools = availableTools(this.tools.tools, scope);
-    const definitions = toolDefinitions(tools, scope);
+    const approvals = this.approvals?.available({ scope, info }) ?? [];
+    const reserved = new Set([...tools, ...approvals].map((t) => t.name));
+    const inAppTools = info.capabilities.has('tools')
+      ? clientTools(input.clientTools, reserved)
+      : [];
+    const definitions = [
+      ...toolDefinitions(tools, scope),
+      ...approvals.map((t) => ({
+        type: 'function' as const,
+        function: {
+          name: t.name,
+          description: t.description,
+          parameters: t.parameters,
+        },
+      })),
+      ...clientToolDefinitions(inAppTools),
+    ];
     const context = await this.promptContext(scope, input, now);
     const contextNote = requestContext(context);
+    const extraRules = clientRules(
+      info,
+      inAppTools,
+      approvals.map((t) => t.name),
+    );
     // Thứ tự từ ổn định nhất tới hay đổi nhất, vì cache chỉ khớp phần đầu giống hệt từng byte:
     // [công cụ] → quy tắc cố định (điểm cache) → phần theo người hỏi → lịch sử → câu hỏi (điểm
     // cache, để câu sau đọc lại) → ngữ cảnh trang. Mỗi vòng công cụ chỉ nối thêm vào cuối.
     const messages: ChatMessage[] = [
       { role: 'system', content: ASSISTANT_RULES, cache: true },
-      { role: 'system', content: sessionPrompt(context) },
+      {
+        role: 'system',
+        content: [sessionPrompt(context), extraRules]
+          .filter(Boolean)
+          .join('\n'),
+      },
       ...history
         .filter((row) => row.role === 'user' || row.role === 'assistant')
         .map((row) => ({
@@ -363,10 +479,12 @@ export class AiChatService {
         ...(contextNote ? { context: contextNote } : {}),
       },
     ];
+    // Phần sau câu hỏi (các vòng model / công cụ) là phần lưu lại khi lượt chạy dừng giữa chừng.
+    const tailStart = messages.length;
 
     const timeout = AbortSignal.timeout(config.timeoutMs);
     const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
-    const used: string[] = [];
+    const used: string[] = [...(paused?.used ?? [])];
     let usage = {
       promptTokens: 0,
       completionTokens: 0,
@@ -374,13 +492,13 @@ export class AiChatService {
       cacheWriteTokens: 0,
     };
     const chain = config.assistantModels;
-    let model = chain[0] ?? '';
-    let rounds = 0;
+    let model = paused?.model || chain[0] || '';
+    let rounds = paused?.rounds ?? 0;
     let answer = '';
     let status = 'ok';
 
     // Một model đã trả lời một vòng thì phần còn lại của câu hỏi ở lại model đó.
-    let active = 0;
+    let active = Math.max(0, chain.indexOf(model));
     const complete = async (
       request: Omit<CompletionRequest, 'model'>,
     ): Promise<CompletionResult> => {
@@ -413,8 +531,103 @@ export class AiChatService {
         }
       }
     };
+    const toolResult = (toolCallId: string, content: string) =>
+      send({
+        type: EventType.TOOL_CALL_RESULT,
+        messageId: randomUUID(),
+        toolCallId,
+        role: 'tool',
+        content,
+      });
 
     try {
+      if (paused) {
+        messages.push(...paused.tail);
+        // Trả lời từng lời gọi đang chờ, theo thứ tự model gọi.
+        for (const call of paused.calls) {
+          if (call.kind === 'client') {
+            const answered =
+              toolResults.find((r) => r.toolCallId === call.toolCallId)
+                ?.content ??
+              (() => {
+                const entry = resume.find(
+                  (r) => r.interruptId === call.interruptId,
+                );
+                const content = (
+                  entry?.payload as { content?: unknown } | undefined
+                )?.content;
+                return typeof content === 'string' ? content : null;
+              })();
+            messages.push({
+              role: 'tool',
+              tool_call_id: call.toolCallId,
+              content:
+                answered ?? JSON.stringify({ error: 'no_result_from_app' }),
+            });
+            continue;
+          }
+          const tool = approvals.find((t) => t.name === call.name);
+          const entry = resume.find((r) => r.interruptId === call.interruptId);
+          const payload =
+            entry?.payload && typeof entry.payload === 'object'
+              ? (entry.payload as Record<string, unknown>)
+              : {};
+          const approved =
+            entry?.status === 'resolved' && payload.approved === true;
+          let content: string;
+          if (!tool) content = JSON.stringify({ error: 'tool_not_allowed' });
+          else if (!approved)
+            content = JSON.stringify({
+              declined: true,
+              note: 'Người dùng không duyệt.',
+            });
+          else {
+            let args: Record<string, unknown> = {};
+            try {
+              args = call.arguments
+                ? (JSON.parse(call.arguments) as Record<string, unknown>)
+                : {};
+            } catch {
+              args = {};
+            }
+            const output = await step(tool.label, () =>
+              tool
+                .commit({ scope, info }, args, call.preview, payload)
+                .catch((error: unknown) => ({
+                  error:
+                    error instanceof Error
+                      ? error.message.slice(0, 200)
+                      : 'commit_failed',
+                })),
+            );
+            content = JSON.stringify(output ?? null);
+            await this.log(
+              scope,
+              AUDIT_TOOL,
+              conversationId,
+              `Trợ lý AI thực hiện ${tool.name} (đã duyệt)`,
+              {
+                tool: tool.name,
+                approved: true,
+                ok: !(
+                  output &&
+                  typeof output === 'object' &&
+                  'error' in output
+                ),
+              },
+            );
+          }
+          if (!used.includes(call.name)) used.push(call.name);
+          messages.push({
+            role: 'tool',
+            tool_call_id: call.toolCallId,
+            content,
+          });
+          toolResult(call.toolCallId, content);
+        }
+        if (rounds >= config.maxToolRounds)
+          messages.push({ role: 'user', content: FINAL_ROUND_NOTE });
+      }
       for (;;) {
         rounds += 1;
         const allowTools =
@@ -475,16 +688,27 @@ export class AiChatService {
             ? { anthropicContent: result.providerContent }
             : {}),
         });
+        // Lời gọi chờ ngoài server (công cụ client, công cụ cần duyệt) của vòng này.
+        const waiting: PendingCall[] = [];
+        const interrupts: Record<string, unknown>[] = [];
         for (const call of result.toolCalls) {
           // Người hỏi đã đóng / bấm dừng / hết giờ: không chạy thêm truy vấn nào.
           if (combined.aborted) throw new Error('aborted');
-          const tool = tools.find((item) => item.name === call.function.name);
+          const name = call.function.name;
+          const tool = tools.find((item) => item.name === name);
+          const approval = approvals.find((item) => item.name === name);
+          const inApp = inAppTools.find((item) => item.name === name);
           send({
             type: EventType.TOOL_CALL_START,
             toolCallId: call.id,
-            toolCallName: call.function.name,
+            toolCallName: name,
             parentMessageId: messageId,
-            metadata: { label: tool?.label ?? 'Đang tra cứu dữ liệu' },
+            metadata: {
+              label:
+                tool?.label ??
+                approval?.label ??
+                (inApp ? 'Đang chạy trong app' : 'Đang tra cứu dữ liệu'),
+            },
           });
           if (call.function.arguments)
             send({
@@ -493,26 +717,118 @@ export class AiChatService {
               delta: call.function.arguments,
             });
           send({ type: EventType.TOOL_CALL_END, toolCallId: call.id });
-          const output = await this.toolGate(() =>
-            // Dừng trong lúc xếp hàng thì bỏ lượt, không chạm DB.
-            combined.aborted
-              ? Promise.resolve(null)
-              : runTool(
-                  { scope, now, deps: this.tools.deps },
-                  tools,
-                  call.function.name,
-                  call.function.arguments,
-                ),
+          if (inApp) {
+            // Client chạy rồi trả kết quả ở lượt sau.
+            waiting.push({
+              toolCallId: call.id,
+              name,
+              kind: 'client',
+              arguments: call.function.arguments,
+              interruptId: randomUUID(),
+            });
+            continue;
+          }
+          if (approval) {
+            let args: Record<string, unknown> = {};
+            try {
+              args = call.function.arguments
+                ? (JSON.parse(call.function.arguments) as Record<
+                    string,
+                    unknown
+                  >)
+                : {};
+            } catch {
+              args = {};
+            }
+            const prepared = await step(approval.label, () =>
+              this.toolGate(() =>
+                combined.aborted
+                  ? Promise.resolve(null)
+                  : approval
+                      .prepare({ scope, info }, args)
+                      .catch((error: unknown) => ({
+                        result: {
+                          error:
+                            error instanceof Error
+                              ? error.message.slice(0, 200)
+                              : 'tool_failed',
+                        },
+                      })),
+              ),
+            );
+            if (!prepared) throw new Error('aborted');
+            if (!used.includes(name)) used.push(name);
+            if ('result' in prepared) {
+              const content = JSON.stringify(prepared.result ?? null);
+              messages.push({ role: 'tool', tool_call_id: call.id, content });
+              toolResult(
+                call.id,
+                JSON.stringify({
+                  ok: !(
+                    prepared.result &&
+                    typeof prepared.result === 'object' &&
+                    'error' in prepared.result
+                  ),
+                }),
+              );
+              continue;
+            }
+            const interruptId = randomUUID();
+            waiting.push({
+              toolCallId: call.id,
+              name,
+              kind: 'approval',
+              arguments: call.function.arguments,
+              interruptId,
+              preview: prepared.interrupt.preview,
+            });
+            interrupts.push({
+              id: interruptId,
+              reason: 'confirmation',
+              message: prepared.interrupt.message,
+              toolCallId: call.id,
+              responseSchema: prepared.interrupt.responseSchema,
+              expiresAt: new Date(now.getTime() + PENDING_TTL_MS).toISOString(),
+              metadata: {
+                tool: name,
+                preview: prepared.interrupt.preview,
+              },
+            });
+            const preview = prepared.interrupt.preview as {
+              kind?: string;
+              order?: unknown;
+            };
+            if (cards && preview?.kind === 'order')
+              send({
+                type: EventType.STATE_DELTA,
+                delta: [
+                  { op: 'add', path: '/draftOrder', value: preview.order },
+                ],
+              });
+            continue;
+          }
+          const output = await step(tool?.label ?? 'Đang tra cứu dữ liệu', () =>
+            this.toolGate(() =>
+              // Dừng trong lúc xếp hàng thì bỏ lượt, không chạm DB.
+              combined.aborted
+                ? Promise.resolve(null)
+                : runTool(
+                    { scope, now, deps: this.tools.deps },
+                    tools,
+                    name,
+                    call.function.arguments,
+                  ),
+            ),
           );
           if (!output) throw new Error('aborted');
-          if (!used.includes(call.function.name)) used.push(call.function.name);
+          if (!used.includes(name)) used.push(name);
           await this.log(
             scope,
             AUDIT_TOOL,
             conversationId,
-            `Trợ lý AI tra cứu ${call.function.name}`,
+            `Trợ lý AI tra cứu ${name}`,
             {
-              tool: call.function.name,
+              tool: name,
               arguments: call.function.arguments.slice(0, 300),
               ok: output.ok,
             },
@@ -522,14 +838,75 @@ export class AiChatService {
             tool_call_id: call.id,
             content: output.content,
           });
-          // Dữ liệu chỉ gửi cho model; trình duyệt chỉ biết tra cứu có thành công không.
-          send({
-            type: EventType.TOOL_CALL_RESULT,
-            messageId: randomUUID(),
-            toolCallId: call.id,
-            role: 'tool',
-            content: JSON.stringify({ ok: output.ok }),
+          // Web POS chỉ biết tra cứu có thành công không; client vẽ thẻ (Salo) nhận thêm dữ liệu
+          // đã bỏ trường liên hệ, trong phạm vi người hỏi được xem.
+          toolResult(call.id, JSON.stringify({ ok: output.ok }));
+          if (cards && output.ok && CARD_TOOLS.has(name)) {
+            let data: unknown = null;
+            try {
+              data = JSON.parse(output.content);
+            } catch {
+              data = null;
+            }
+            if (data)
+              send({
+                type: EventType.CUSTOM,
+                name: 'salo.card',
+                value: {
+                  tool: name,
+                  label: tool?.label ?? name,
+                  toolCallId: call.id,
+                  data: cardData(data),
+                },
+              });
+          }
+        }
+        if (waiting.length) {
+          // Dừng lượt chạy: lưu phần sau câu hỏi, lượt sau trả kết quả / câu trả lời duyệt.
+          const run: PendingRun = {
+            v: 1,
+            questionId,
+            tail: messages.slice(tailStart),
+            calls: waiting,
+            rounds,
+            used,
+            model,
+            expiresAt: new Date(now.getTime() + PENDING_TTL_MS).toISOString(),
+          };
+          await prisma.aiChatMessage.create({
+            data: {
+              conversationId,
+              role: PENDING_ROLE,
+              content: JSON.stringify(run),
+              model,
+            },
           });
+          const clientCalls = waiting.filter((c) => c.kind === 'client');
+          status = 'paused';
+          send({
+            type: EventType.RUN_FINISHED,
+            threadId,
+            runId,
+            result: { conversationId, paused: true, tools: used },
+            outcome: interrupts.length
+              ? {
+                  type: 'interrupt',
+                  // Công cụ client cùng lượt cũng chờ: trả bằng tin role "tool" như thường.
+                  interrupts: [
+                    ...interrupts,
+                    ...clientCalls.map((c) => ({
+                      id: c.interruptId,
+                      reason: 'tool_call',
+                      toolCallId: c.toolCallId,
+                    })),
+                  ],
+                }
+              : {
+                  type: 'success',
+                  pendingToolCallIds: clientCalls.map((c) => c.toolCallId),
+                },
+          });
+          return;
         }
         if (rounds >= config.maxToolRounds)
           messages.push({ role: 'user', content: FINAL_ROUND_NOTE });
@@ -565,21 +942,29 @@ export class AiChatService {
         );
       fail(status);
     } finally {
-      // Không lưu nội dung câu hỏi vào audit — chỉ số liệu vận hành.
-      await this.log(scope, AUDIT_ASK, conversationId, 'Hỏi trợ lý AI', {
-        model,
-        status,
-        rounds,
-        tools: used,
-        questionChars: question.length,
-        answerChars: answer.length,
-        promptTokens: usage.promptTokens,
-        completionTokens: usage.completionTokens,
-        // Phần đầu vào đọc từ cache / ghi vào cache (đã nằm trong promptTokens) — đo hiệu quả cache.
-        cacheReadTokens: usage.cacheReadTokens,
-        cacheWriteTokens: usage.cacheWriteTokens,
-        durationMs: Date.now() - started,
-      });
+      // Không lưu nội dung câu hỏi vào audit — chỉ số liệu vận hành. Lượt chạy tiếp không tính
+      // là câu hỏi mới (giới hạn lượt hỏi đếm AI_CHAT_ASK).
+      await this.log(
+        scope,
+        continuing ? AUDIT_CONTINUE : AUDIT_ASK,
+        conversationId,
+        continuing ? 'Trợ lý AI chạy tiếp' : 'Hỏi trợ lý AI',
+        {
+          model,
+          status,
+          rounds,
+          tools: used,
+          client: info.name,
+          questionChars: continuing ? 0 : question.length,
+          answerChars: answer.length,
+          promptTokens: usage.promptTokens,
+          completionTokens: usage.completionTokens,
+          // Phần đầu vào đọc từ cache / ghi vào cache (đã nằm trong promptTokens) — đo hiệu quả cache.
+          cacheReadTokens: usage.cacheReadTokens,
+          cacheWriteTokens: usage.cacheWriteTokens,
+          durationMs: Date.now() - started,
+        },
+      );
     }
   }
 

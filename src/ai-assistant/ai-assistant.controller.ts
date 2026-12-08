@@ -29,6 +29,12 @@ import {
   MAX_QUESTION_CHARS,
   type AgentEvent,
 } from './ai-chat.service';
+import {
+  CHAT_ROLES,
+  clientInfo,
+  clientToolResults,
+  resumeAnswers,
+} from './agent-client';
 
 // `@ag-ui/core/schemas` chỉ khai báo qua "exports" — TS (moduleResolution node) không đọc được
 // subpath này, nên lấy kiểu từ file dist và require lúc chạy.
@@ -141,6 +147,7 @@ export class AiAssistantController {
         createdAt: true,
         updatedAt: true,
         messages: {
+          where: { role: { in: CHAT_ROLES } },
           orderBy: { createdAt: 'asc' },
           select: {
             id: true,
@@ -266,6 +273,17 @@ export class AiAssistantController {
       : null;
     const scope = buildAiScope(req);
     const { page, chatCustomerId } = forwardedContext(input.forwardedProps);
+    const client = clientInfo(input.forwardedProps);
+    const raw = req.body as {
+      messages?: Record<string, unknown>[];
+      resume?: unknown;
+      tools?: unknown;
+    };
+    // Lượt chạy tiếp (Salo): kết quả công cụ client là các tin role "tool" sau tin user cuối.
+    const messages = Array.isArray(raw.messages) ? raw.messages : [];
+    const lastUser = messages.map((m) => m.role).lastIndexOf('user');
+    const toolResults = clientToolResults(messages.slice(lastUser + 1));
+    const resume = resumeAnswers(raw.resume);
 
     const encoder = new EventEncoder({
       accept: req.headers.accept ?? 'text/event-stream',
@@ -311,6 +329,10 @@ export class AiAssistantController {
           question: lastUserText(input.messages),
           page,
           chatCustomerId,
+          client,
+          clientTools: raw.tools,
+          toolResults,
+          resume,
         },
         track,
         abort.signal,
@@ -370,6 +392,7 @@ export class AiSharedController {
       where: {
         conversationId: share.conversationId,
         id: { lte: share.lastMessageId },
+        role: { in: CHAT_ROLES },
       },
       orderBy: { createdAt: 'asc' },
       select: {

@@ -8,6 +8,7 @@ import {
   Optional,
   ServiceUnavailableException,
 } from '@nestjs/common';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { PrismaService } from '../../prisma/prisma.service';
 import { AuditLogsService } from '../../audit-logs/audit-logs.service';
 import { PriceBooksService } from '../../price-books/price-books.service';
@@ -132,6 +133,11 @@ export type OrderLine = {
 };
 
 export const AUDIT_COMPOSE = 'AI_COMPOSE';
+/**
+ * Tín hiệu huỷ của lần soạn đang chạy (endpoint AG-UI `ai/compose/agent`: client đóng kết nối =
+ * dừng gọi model). Đặt bằng `runCancellable`, mọi lần gọi model của lần soạn đó đều đọc.
+ */
+const composeSignal = new AsyncLocalStorage<AbortSignal>();
 const PRODUCT_TTL_MS = 10 * 60_000;
 const BOUGHT_DAYS = 180;
 const MAX_TOOL_ROUNDS = 3;
@@ -208,6 +214,15 @@ export class AiComposeService {
         createdAt: { gte: new Date(`${vnDayKey(now)}T00:00:00+07:00`) },
       },
     });
+  }
+
+  /** Như `run`, dừng gọi model khi `signal` huỷ (client AG-UI bấm Dừng / đóng kết nối). */
+  runCancellable(
+    actor: ComposeActor,
+    input: ComposeInput,
+    signal: AbortSignal,
+  ) {
+    return composeSignal.run(signal, () => this.run(actor, input));
   }
 
   async run(actor: ComposeActor, input: ComposeInput) {
@@ -679,7 +694,10 @@ export class AiComposeService {
     tools?: ToolDefinition[],
   ): Promise<CompletionResult> {
     const llm = this.chat.llm!;
-    const signal = AbortSignal.timeout(90_000);
+    const cancel = composeSignal.getStore();
+    const signal = cancel
+      ? AbortSignal.any([AbortSignal.timeout(90_000), cancel])
+      : AbortSignal.timeout(90_000);
     let lastError: LlmError | null = null;
     for (const model of this.chat.config.assistantModels) {
       try {
