@@ -398,7 +398,15 @@ export class TripTrackerService {
                   effect.expectedStopId,
                   effect.at,
                 )
-              : this.planner.recomputeEta(row.id, effect.from, effect.at),
+              : effect.kind === 'reoptimizeFrom'
+                ? this.planner.reoptimizeFrom(
+                    row.id,
+                    effect.from,
+                    effect.expectedStopId,
+                    effect.offLegM,
+                    effect.at,
+                  )
+                : this.planner.recomputeEta(row.id, effect.from, effect.at),
         )
         .catch((error) =>
           this.logger.warn(

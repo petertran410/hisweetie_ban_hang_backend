@@ -671,3 +671,288 @@ describe('trip-tracker — điểm giao nằm trong geofence kho', () => {
     expect(r.events).toEqual([]);
   });
 });
+
+describe('trip-tracker — đứng lâu gần điểm (ngoài geofence)', () => {
+  // ~310 m phía Nam C1 (ngoài geofence 200 m)
+  const NEAR_C1 = { lat: C1.lat - 0.0028, lng: C1.lng };
+  // ~300 m phía Nam C2
+  const NEAR_C2 = { lat: C2.lat - 0.0027, lng: C2.lng };
+
+  it("đứng ≥ 5' trong 400 m quanh điểm kế tiếp → ARRIVED (giờ bắt đầu đứng); 4' thì chưa", () => {
+    const early = replay(runningTrip(), [
+      tick(30, NEAR_C1.lat, NEAR_C1.lng, 0),
+      tick(34, NEAR_C1.lat, NEAR_C1.lng, 0),
+    ]);
+    expect(early.events).toEqual([]);
+
+    const r = replay(runningTrip(), [
+      tick(30, NEAR_C1.lat, NEAR_C1.lng, 0),
+      tick(35, NEAR_C1.lat, NEAR_C1.lng, 0),
+    ]);
+    expect(r.events).toEqual([
+      expect.objectContaining({
+        type: 'ARRIVED',
+        stopId: 2,
+        at: at(30),
+        detail: expect.objectContaining({ longStop: true }),
+      }),
+    ]);
+    expect(r.effects).toEqual([]);
+    expect(r.trip.stops.find((s) => s.id === 2)).toMatchObject({
+      status: 'arrived',
+      actualArriveAt: at(30),
+    });
+  });
+
+  it('xe nhích (≥ 5 km/h) giữa chừng → đếm lại từ lúc đứng lại', () => {
+    const r = replay(runningTrip(), [
+      tick(30, NEAR_C1.lat, NEAR_C1.lng, 0),
+      tick(32, NEAR_C1.lat, NEAR_C1.lng, 8),
+      tick(33, NEAR_C1.lat, NEAR_C1.lng, 0),
+      tick(36, NEAR_C1.lat, NEAR_C1.lng, 0), // mới 3' từ 33
+    ]);
+    expect(r.events).toEqual([]);
+  });
+
+  it('thiết bị ngừng gửi toạ độ khi đỗ nhưng còn tín hiệu sống → vẫn tính thời gian đứng', () => {
+    const parked = (min: number) => ({
+      ...tick(30, NEAR_C1.lat, NEAR_C1.lng, 0),
+      heartTime: at(min),
+      now: at(min),
+    });
+    const r = replay(runningTrip(), [parked(30), parked(33), parked(36)]);
+    expect(r.events.map((e) => [e.type, e.stopId, e.at])).toEqual([
+      ['ARRIVED', 2, at(30)],
+    ]);
+  });
+
+  it("đứng ≥ 5' gần điểm khác (không phải điểm kế tiếp) → ARRIVED sai thứ tự + reoptimize", () => {
+    const r = replay(runningTrip(), [
+      tick(10, NEAR_C2.lat, NEAR_C2.lng, 0),
+      tick(16, NEAR_C2.lat, NEAR_C2.lng, 0),
+    ]);
+    expect(r.events).toEqual([
+      expect.objectContaining({
+        type: 'ARRIVED',
+        stopId: 4,
+        at: at(10),
+        detail: expect.objectContaining({
+          longStop: true,
+          outOfOrder: true,
+          expectedStopId: 2,
+        }),
+      }),
+    ]);
+    expect(r.effects).toEqual([
+      { kind: 'reoptimize', stopId: 4, expectedStopId: 2, at: at(10) },
+    ]);
+  });
+
+  it('đứng lâu mà điểm gần nhất là điểm đã giao / kho → không ghi điểm khác', () => {
+    // C2 cách C1 ~300 m; xe đứng sát C1 (đã giao) → C2 trong 400 m nhưng C1 gần hơn
+    const trip = runningTrip();
+    trip.stops[1] = {
+      ...trip.stops[1],
+      status: 'departed',
+      actualArriveAt: at(30),
+      actualDepartAt: at(45),
+    };
+    trip.stops[3] = { ...trip.stops[3], lat: C1.lat + 0.0027, lng: C1.lng };
+    const r = replay(trip, [
+      tick(50, C1.lat + 0.0001, C1.lng, 0),
+      tick(58, C1.lat + 0.0001, C1.lng, 0),
+    ]);
+    expect(r.events).toEqual([]);
+    // Đứng trong kho (kho gần nhất) → không ghi điểm khách cách 350 m
+    const nearDepot = runningTrip();
+    nearDepot.stops[1] = {
+      ...nearDepot.stops[1],
+      lat: DEPOT.lat + 0.0032,
+      lng: DEPOT.lng,
+    };
+    const d = replay(nearDepot, [
+      tick(50, DEPOT.lat + 0.0001, DEPOT.lng, 0),
+      tick(58, DEPOT.lat + 0.0001, DEPOT.lng, 0),
+    ]);
+    expect(d.events.filter((e) => e.type === 'ARRIVED')).toEqual([]);
+  });
+});
+
+describe('trip-tracker — lệch chặng → tối ưu lại từ vị trí xe', () => {
+  // Chặng kho → C1 đi thẳng lên phía Bắc; xe chạy sang phía Đông ~2,2 km
+  const EAST = { lat: 10.81, lng: 106.72 };
+
+  it("chạy lệch > 300 m liên tục ≥ 2' → reoptimizeFrom; lệch tiếp thì tối đa 1 lần / 5'", () => {
+    const r = replay(runningTrip(), [
+      tick(10, EAST.lat, EAST.lng),
+      tick(11, EAST.lat, EAST.lng + 0.001), // mới 1'
+      tick(12, EAST.lat, EAST.lng + 0.002), // 2' → tính lại
+      tick(13, EAST.lat, EAST.lng + 0.003),
+      tick(14, EAST.lat, EAST.lng + 0.004),
+      tick(15, EAST.lat, EAST.lng + 0.005), // còn trong 5' chờ
+      tick(17, EAST.lat, EAST.lng + 0.006), // đủ 5' từ lần trước, lệch liên tục từ 13 → tính lại lần 2
+    ]);
+    const re = r.effects.filter((e) => e.kind === 'reoptimizeFrom');
+    expect(re).toEqual([
+      {
+        kind: 'reoptimizeFrom',
+        from: { lat: EAST.lat, lng: EAST.lng + 0.002 },
+        expectedStopId: 2,
+        offLegM: expect.any(Number),
+        at: at(12),
+      },
+      expect.objectContaining({ expectedStopId: 2, at: at(17) }),
+    ]);
+  });
+
+  it('chặng về kho (đã giao hết) đi đường khác → cũng tính lại từ vị trí xe', () => {
+    const trip = runningTrip();
+    trip.stops[1] = {
+      ...trip.stops[1],
+      status: 'departed',
+      actualArriveAt: at(30),
+      actualDepartAt: at(45),
+    };
+    trip.stops[3] = {
+      ...trip.stops[3],
+      status: 'departed',
+      actualArriveAt: at(70),
+      actualDepartAt: at(85),
+    };
+    // Chặng C2 → kho đi chéo xuống Tây Nam; xe chạy thẳng xuống Nam theo kinh độ C2 (~2 km lệch)
+    const r = replay(trip, [
+      tick(90, 10.81, 106.74),
+      tick(91, 10.809, 106.74),
+      tick(92, 10.808, 106.74),
+    ]);
+    expect(r.effects.filter((e) => e.kind === 'reoptimizeFrom')).toEqual([
+      expect.objectContaining({ expectedStopId: 5, at: at(92) }),
+    ]);
+  });
+
+  it('đứng yên ngoài chặng (đổ xăng, ăn trưa) không tính; quay lại chặng → đếm lại', () => {
+    const standing = replay(runningTrip(), [
+      tick(10, EAST.lat, EAST.lng, 0),
+      tick(12, EAST.lat, EAST.lng, 0),
+      tick(14, EAST.lat, EAST.lng, 0),
+      tick(16, EAST.lat, EAST.lng, 0),
+    ]);
+    expect(standing.effects.filter((e) => e.kind === 'reoptimizeFrom')).toEqual(
+      [],
+    );
+    const back = replay(runningTrip(), [
+      tick(10, EAST.lat, EAST.lng),
+      tick(11, EAST.lat, EAST.lng),
+      tick(12, 10.81, 106.7001), // trên chặng
+      tick(13, EAST.lat, EAST.lng),
+      tick(14, EAST.lat, EAST.lng),
+    ]);
+    expect(back.effects.filter((e) => e.kind === 'reoptimizeFrom')).toEqual([]);
+  });
+
+  it('không có polyline / polyline không khớp thứ tự → không xét lệch chặng', () => {
+    const r = replay(runningTrip({ route: [] }), [
+      tick(10, EAST.lat, EAST.lng),
+      tick(11, EAST.lat, EAST.lng),
+      tick(12, EAST.lat, EAST.lng),
+      tick(14, EAST.lat, EAST.lng),
+    ]);
+    expect(r.effects.filter((e) => e.kind === 'reoptimizeFrom')).toEqual([]);
+  });
+});
+
+describe('trip-tracker — chuyến 140 (08/12): xe ghé Mr Quân trước, đỗ cách ~310 m', () => {
+  const vn = (hms: string) => new Date(`2026-12-08T${hms}+07:00`);
+  const KHO = { lat: 10.77125346830817, lng: 106.6226569819384 };
+  const trip: TrackTrip = {
+    id: 140,
+    status: 'running',
+    plannedDepartAt: vn('09:37:17'),
+    actualDepartAt: vn('10:00:26'),
+    actualReturnAt: null,
+    emittedKeys: [],
+    route: [],
+    stops: [
+      stop({
+        id: 821,
+        seq: 0,
+        kind: 'depot_out',
+        ...KHO,
+        radiusM: 500,
+        status: 'departed',
+        actualDepartAt: vn('10:00:26'),
+      }),
+      stop({
+        id: 822,
+        seq: 1,
+        kind: 'customer',
+        lat: 10.800873,
+        lng: 106.64749,
+        plannedArriveAt: vn('10:14:06'),
+      }), // Teayoo (dự kiến kế tiếp)
+      stop({
+        id: 823,
+        seq: 2,
+        kind: 'customer',
+        lat: 10.79097,
+        lng: 106.67327,
+        plannedArriveAt: vn('10:36:54'),
+      }), // Chuỗi Lá Trà Non
+      stop({
+        id: 824,
+        seq: 3,
+        kind: 'customer',
+        lat: 10.785239,
+        lng: 106.666285,
+        plannedArriveAt: vn('10:58:00'),
+      }), // Mr Quân
+      stop({ id: 825, seq: 4, kind: 'depot_in', ...KHO, radiusM: 500 }),
+    ],
+  };
+  const g = (
+    hms: string,
+    lat: number,
+    lng: number,
+    speed: number,
+  ): ReplayTick => ({
+    lat,
+    lng,
+    speed,
+    accStatus: null,
+    gpsTime: vn(hms),
+    heartTime: vn(hms),
+  });
+  // GPS thật (vehicle_gps_ticks) 10:26 → 10:41
+  const ticks = [
+    g('10:26:46', 10.782834, 106.665074, 9),
+    g('10:27:16', 10.782625, 106.665271, 8),
+    g('10:27:29', 10.782567, 106.665433, 0),
+    g('10:29:06', 10.782592, 106.665341, 8),
+    g('10:29:16', 10.782607, 106.66533, 0),
+    g('10:39:10', 10.782754, 106.665164, 0),
+    g('10:39:47', 10.782889, 106.66512, 7),
+    g('10:40:59', 10.785308, 106.666248, 0),
+    g('10:41:44', 10.785514, 106.666305, 13),
+  ];
+
+  it("trước: không ghi nhận; nay: tới Mr Quân lúc 10:29:16 (đứng ~10' cách ~300 m) + tối ưu lại", () => {
+    const r = replay(trip, ticks);
+    expect(r.events.filter((e) => e.type === 'ARRIVED')).toEqual([
+      expect.objectContaining({
+        stopId: 824,
+        at: vn('10:29:16'),
+        detail: expect.objectContaining({
+          longStop: true,
+          outOfOrder: true,
+          expectedStopId: 822,
+        }),
+      }),
+    ]);
+    expect(r.effects).toContainEqual({
+      kind: 'reoptimize',
+      stopId: 824,
+      expectedStopId: 822,
+      at: vn('10:29:16'),
+    });
+  });
+});
