@@ -8,6 +8,7 @@ import { AnalyticsPrismaService } from './analytics-prisma.service';
 import {
   ANALYTICS_STATEMENT_TIMEOUT,
   AnalyticsReportsService,
+  inRanges,
   rangeDaysJoin,
   notExcludedSeller,
   OTHER_TEAM_NAME,
@@ -242,7 +243,7 @@ export class AnalyticsQuanTriService {
     }
     const cmp = compareWindow(period);
     const cur = this.base.periodCond(period);
-    const cmpCond = this.between(cmp.from, cmp.to);
+    const cmpCond = inRanges(cmp.ranges);
     const sy = this.yearRanges(this.base.sameYearRanges(period, q.year, axis));
     const axisExpr = this.base.axisExpr(axis);
     const metric: QtMetric = q.metric ?? 'amount';
@@ -315,7 +316,7 @@ export class AnalyticsQuanTriService {
     return {
       ...this.head(q, period),
       compareLabel: cmp.label,
-      compareRange: { from: cmp.from, to: cmp.to },
+      compareRange: { from: cmp.from, to: cmp.to, months: cmp.months },
       axis,
       metric,
       updatedAt,
@@ -698,7 +699,7 @@ export class AnalyticsQuanTriService {
     if (!period) return { period: null, metric, axis, updatedAt };
     const cmp = compareWindow(period);
     const cur = this.base.periodCond(period);
-    const cmpCond = this.between(cmp.from, cmp.to);
+    const cmpCond = inRanges(cmp.ranges);
     const pivot = this.monthPivot(period);
     const cat = Prisma.sql`x.category`;
     const counts = this.needCounts(metric);
@@ -769,7 +770,7 @@ export class AnalyticsQuanTriService {
     return {
       ...this.head(q, period),
       compareLabel: cmp.label,
-      compareRange: { from: cmp.from, to: cmp.to },
+      compareRange: { from: cmp.from, to: cmp.to, months: cmp.months },
       metric,
       axis,
       updatedAt,
@@ -1455,10 +1456,6 @@ export class AnalyticsQuanTriService {
     return {
       period: { from: p.min, to: p.max, months: p.months, year: q.year },
     };
-  }
-
-  private between(from: IsoDate, to: IsoDate): Prisma.Sql {
-    return Prisma.sql`x.d BETWEEN ${from}::date AND ${to}::date`;
   }
 
   /** Điều kiện ngày chung của câu SQL = hợp các kỳ (mỗi spec tự lọc kỳ của nó). */

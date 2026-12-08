@@ -3,6 +3,7 @@ import {
   currentPeriod,
   daxDate,
   edate,
+  edateEom,
   isoWeekday,
   listDates,
   sameYearRange,
@@ -10,7 +11,7 @@ import {
   todayVn,
 } from './analytics-period';
 
-describe('analytics-period (logic DAX của Power BI)', () => {
+describe('analytics-period (gốc DAX, kỳ so sánh giữ cuối tháng)', () => {
   it('daxDate tự tràn như DATE() của DAX', () => {
     expect(daxDate(2025, 2, 29)).toBe('2025-03-01');
     expect(daxDate(2026, 13, 1)).toBe('2027-01-01');
@@ -38,6 +39,8 @@ describe('analytics-period (logic DAX của Power BI)', () => {
     expect(compareWindow(p)).toEqual({
       from: '2026-02-01',
       to: '2026-02-28',
+      ranges: [{ from: '2026-02-01', to: '2026-02-28' }],
+      months: [2],
       label: '02/2026',
     });
   });
@@ -48,17 +51,41 @@ describe('analytics-period (logic DAX của Power BI)', () => {
     expect(compareWindow(p)).toEqual({
       from: '2026-10-01',
       to: '2026-10-06',
+      ranges: [{ from: '2026-10-01', to: '2026-10-06' }],
+      months: [10],
       label: '10/2026',
     });
   });
 
-  it('cả năm đã qua: so cùng số ngày từ cùng ngày năm trước', () => {
+  it('chọn 1 tháng đủ 30 ngày: so cả tháng trước 31 ngày (không rơi 31/10)', () => {
+    const p = currentPeriod({ year: 2026, months: [11] }, '2026-12-08')!;
+    expect(p).toMatchObject({ min: '2026-11-01', max: '2026-11-30' });
+    expect(compareWindow(p)).toEqual({
+      from: '2026-10-01',
+      to: '2026-10-31',
+      ranges: [{ from: '2026-10-01', to: '2026-10-31' }],
+      months: [10],
+      label: '10/2026',
+    });
+  });
+
+  it('tháng 3 so cả tháng 2 năm nhuận', () => {
+    const p = currentPeriod({ year: 2024, months: [3] }, '2026-12-08')!;
+    expect(compareWindow(p)).toMatchObject({
+      from: '2024-02-01',
+      to: '2024-02-29',
+    });
+  });
+
+  it('cả năm đã qua: so cả năm trước (năm nhuận vẫn đủ 31/12)', () => {
     const p = currentPeriod({ year: 2025, months: [] }, '2026-11-06')!;
     expect(p.hasMonthFilter).toBe(false);
-    // 2025-01-01..2025-12-31 = 364 ngày chênh → 2024-01-01 + 364 = 2024-12-30 (đúng quirk DAX)
     expect(compareWindow(p)).toEqual({
       from: '2024-01-01',
-      to: '2024-12-30',
+      to: '2024-12-31',
+      // 12 tháng liền nhau nối thành 1 khoảng (tháng 2/2025 → 01–29/02/2024).
+      ranges: [{ from: '2024-01-01', to: '2024-12-31' }],
+      months: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
       label: '2024',
     });
   });
@@ -74,6 +101,8 @@ describe('analytics-period (logic DAX của Power BI)', () => {
     expect(compareWindow(p)).toEqual({
       from: '2025-01-01',
       to: '2025-11-06',
+      ranges: [{ from: '2025-01-01', to: '2025-11-06' }],
+      months: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
       label: '2025',
     });
   });
@@ -84,28 +113,72 @@ describe('analytics-period (logic DAX của Power BI)', () => {
     expect(compareWindow(p)).toEqual({
       from: '2025-12-01',
       to: '2025-12-10',
+      ranges: [{ from: '2025-12-01', to: '2025-12-10' }],
+      months: [12],
       label: '12/2025',
     });
   });
 
-  it('nhiều tháng không liền nhau: kỳ so sánh là cả khoảng min..max', () => {
+  it('nhiều tháng không liền nhau: so đúng các tháng đó năm trước (không gồm tháng giữa)', () => {
     const p = currentPeriod({ year: 2026, months: [1, 3] }, '2026-11-06')!;
     expect(compareWindow(p)).toEqual({
       from: '2025-01-01',
       to: '2025-03-31',
+      ranges: [
+        { from: '2025-01-01', to: '2025-01-31' },
+        { from: '2025-03-01', to: '2025-03-31' },
+      ],
+      months: [1, 3],
       label: '2025',
     });
+  });
+
+  it('tháng rời có tháng đang chạy: tháng đó tính tới cùng ngày năm trước', () => {
+    const p = currentPeriod({ year: 2026, months: [1, 2, 11] }, '2026-11-06')!;
+    expect(compareWindow(p).ranges).toEqual([
+      { from: '2025-01-01', to: '2025-02-28' },
+      { from: '2025-11-01', to: '2025-11-06' },
+    ]);
+  });
+
+  it('tháng 2 năm nhuận rời: 01–29/02/2024 → 01–28/02/2023', () => {
+    const p = currentPeriod({ year: 2024, months: [2, 4] }, '2026-11-06')!;
+    expect(compareWindow(p).ranges).toEqual([
+      { from: '2023-02-01', to: '2023-02-28' },
+      { from: '2023-04-01', to: '2023-04-30' },
+    ]);
   });
 
   it('năm tương lai → không có kỳ', () => {
     expect(currentPeriod({ year: 2027, months: [] }, '2026-11-06')).toBeNull();
   });
 
-  it('sameYearRange của tháng 2 năm nhuận lấn sang 1/3 (quirk DAX)', () => {
+  it('sameYearRange theo ngày lịch, giữ ngày cuối tháng', () => {
     expect(sameYearRange('2024-02-01', '2024-02-29')).toEqual({
       from: '2023-02-01',
-      to: '2023-03-01',
+      to: '2023-02-28',
     });
+    expect(sameYearRange('2025-02-01', '2025-02-28')).toEqual({
+      from: '2024-02-01',
+      to: '2024-02-29',
+    });
+    expect(sameYearRange('2025-01-01', '2025-03-31')).toEqual({
+      from: '2024-01-01',
+      to: '2024-03-31',
+    });
+    // Kỳ đang chạy: cùng ngày năm trước.
+    expect(sameYearRange('2026-01-01', '2026-12-08')).toEqual({
+      from: '2025-01-01',
+      to: '2025-12-08',
+    });
+  });
+
+  it('edateEom: cuối tháng → cuối tháng đích, ngày khác như EDATE', () => {
+    expect(edateEom('2026-11-30', -1)).toBe('2026-10-31');
+    expect(edateEom('2026-10-30', -1)).toBe('2026-09-30');
+    expect(edateEom('2026-03-31', -1)).toBe('2026-02-28');
+    expect(edateEom('2025-02-28', -12)).toBe('2024-02-29');
+    expect(edateEom('2026-12-08', -1)).toBe('2026-11-08');
   });
 
   it('shiftYear, listDates, isoWeekday', () => {

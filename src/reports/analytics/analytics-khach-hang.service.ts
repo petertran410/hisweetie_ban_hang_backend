@@ -8,7 +8,9 @@ import { AnalyticsPrismaService } from './analytics-prisma.service';
 import {
   AnalyticsReportsService,
   LineAgg,
+  VIP_GROUP_NAME,
   analyticsSettings,
+  inRanges,
   notExcludedSeller,
   productMultiConds,
 } from '../analytics-reports.service';
@@ -69,8 +71,13 @@ export const PRODUCT_PHASES = [
 interface CteOpts {
   /** Thêm cờ new_cust (invoice[Is New Customer This Month]). */
   firstPurchase?: boolean;
-  /** dim_customer_group[name] CONTAINS … (trang VIP / Key Persale). */
+  /** dim_customer_group[name] CONTAINS … (trang Key Persale). */
   groupContains?: string[];
+  /**
+   * Trang VIP: khách nhóm "Khách VIP Cty", gộp mã chính + mã phụ cùng mã gốc (KH005032 ↔ KH005032.1,
+   * kể cả mã cùng gốc chưa thêm vào nhóm). kgrp có bc (mã gốc), row_name (tên mã chính), row_parent.
+   */
+  vipCustomers?: boolean;
 }
 
 type Row = Record<string, unknown>;
@@ -83,15 +90,6 @@ export function weekNum(d: IsoDate): number {
   const doy = diffDays(`${y}-01-01`, d) + 1;
   return Math.floor((doy - 1 + jan1Dow(y) - 1) / 7) + 1;
 }
-/** Ngày đầu / cuối của tuần w trong năm (cắt theo năm, như ALL(dim_date) + Year + Week Number). */
-function weekRange(year: number, w: number): { from: IsoDate; to: IsoDate } {
-  const jan1 = `${year}-01-01`;
-  const firstEnd = addDays(jan1, 7 - jan1Dow(year));
-  const from = w <= 1 ? jan1 : addDays(firstEnd, 1 + 7 * (w - 2));
-  let to = w <= 1 ? firstEnd : addDays(from, 6);
-  if (to > `${year}-12-31`) to = `${year}-12-31`;
-  return { from, to };
-}
 /** dim_date[Week Visual]: "Tuần N (dd/MM - dd/MM)" theo thứ 2 – chủ nhật của tuần chứa ngày. */
 function weekLabel(d: IsoDate): string {
   const mon = addDays(d, 1 - isoWeekday(d));
@@ -102,7 +100,39 @@ function weekLabel(d: IsoDate): string {
 /** Biểu thức SQL WEEKNUM(x.d, 2). */
 const WEEK_SQL = Prisma.sql`((extract(doy FROM x.d)::int + extract(isodow FROM date_trunc('year', x.d))::int - 2) / 7 + 1)`;
 
-type WeekCell = { v: number | null; w: number | null };
+/** Ô của bảng tổng hợp VIP / Key Persale (giá trị theo chỉ số đang chọn; null = không có số). */
+export interface KhWeeklyCells {
+  /** Kỳ này. */
+  cur: number | null;
+  /** Kỳ trước (cùng kỳ so sánh với 10 KH tăng / giảm). */
+  prev: number | null;
+  /** (kỳ này − kỳ trước) / kỳ trước; null khi kỳ trước không có số. */
+  growth: number | null;
+  /** Ngày mua gần nhất tới hết kỳ này (yyyy-mm-dd). */
+  last: string | null;
+  /** Cột xu hướng trong kỳ này: m:YYYY-MM (tháng) / w:N (tuần); thiếu khoá = không có số. */
+  t: Record<string, number>;
+}
+export interface KhWeeklyCompare {
+  label: string;
+  previousLabel: string;
+  from: IsoDate;
+  to: IsoDate;
+  prevFrom: IsoDate;
+  prevTo: IsoDate;
+}
+export interface KhWeeklyTable {
+  months: { key: string; label: string }[];
+  weeks: { key: string; label: string }[];
+  total: KhWeeklyCells;
+  rows: {
+    key: string;
+    name: string;
+    parent: string | null;
+    cells: KhWeeklyCells;
+    products: { code: string; name: string; cells: KhWeeklyCells }[];
+  }[];
+}
 
 const num = (v: unknown) => Number(v ?? 0);
 const str = (v: unknown) =>
@@ -116,7 +146,8 @@ export class AnalyticsKhachHangService {
   ) {}
 
   // ─────────────────────────────────────────────────────────────────────────
-  // Trang VIP / Key Persale (cùng bố cục): % WoW theo khách cha + bảng theo tuần
+  // Trang VIP / Key Persale (cùng bố cục): 10 KH tăng / giảm mua + bảng tổng hợp
+  // (kỳ này / kỳ trước / +/− % / mua gần nhất + xu hướng theo tháng / tuần)
   // ─────────────────────────────────────────────────────────────────────────
   async getWeekly(q: KhachHangWeeklyQueryDto, kind: 'vip' | 'key') {
     const metric: KhMetric = q.metric ?? 'amount';
@@ -133,22 +164,11 @@ export class AnalyticsKhachHangService {
       metric,
       updatedAt,
       weekOptions: [] as { wk: number; label: string }[],
-      weeks: [] as { wk: number; label: string }[],
-      currentWeek: null as { wk: number; label: string } | null,
+      /** Kỳ này / kỳ trước — dùng chung cho bảng tổng hợp và 10 KH tăng / giảm. */
+      compare: null as KhWeeklyCompare | null,
       increase: [] as { name: string; value: number }[],
       decrease: [] as { name: string; value: number }[],
-      pivot: null as {
-        total: Record<number, WeekCell>;
-        parents: {
-          name: string;
-          cells: Record<number, WeekCell>;
-          products: {
-            code: string;
-            name: string;
-            cells: Record<number, WeekCell>;
-          }[];
-        }[];
-      } | null,
+      table: null as KhWeeklyTable | null,
     };
     if (!period) return empty;
 
@@ -158,57 +178,138 @@ export class AnalyticsKhachHangService {
     for (const d of allDates)
       if (!labelOf.has(weekNum(d))) labelOf.set(weekNum(d), weekLabel(d));
     empty.weekOptions = [...labelOf].map(([wk, label]) => ({ wk, label }));
-    const dates = q.week
+    // Kỳ này: chọn tuần → các ngày của tuần đó; không chọn → mọi ngày đang lọc.
+    const curDates = q.week
       ? allDates.filter((d) => weekNum(d) === q.week)
       : allDates;
-    if (!dates.length) return empty;
-    const weeks = [...new Set(dates.map(weekNum))].sort((a, b) => a - b);
-    const maxW = weeks[weeks.length - 1];
-    // Revenue WoW %: cả tuần (ALL(dim_date)) của tuần W và W-1 trong cùng năm.
-    const from = weekRange(q.year, Math.max(1, weeks[0] - 1)).from;
-    let to = weekRange(q.year, maxW).to;
-    if (to > today) to = today;
-    const wideCond = Prisma.sql`x.d BETWEEN ${from}::date AND ${to}::date`;
-    // Tuần cuối chưa hết (cắt ở hôm nay / 31-12): WoW so với cùng các thứ của tuần trước
-    // (vd thứ 2–3 với thứ 2–3) — rev_cut = doanh số tuần trước tới đúng thứ đó.
-    const cutDow = isoWeekday(to);
-    const partialW = cutDow < 7 ? maxW : null;
-    const prevW = weekRange(q.year, maxW - 1);
-    const sameDay = addDays(to, -7);
-    const cmp = {
-      from: prevW.from,
-      to: partialW && sameDay < prevW.to ? sameDay : prevW.to,
+    if (!curDates.length) return empty;
+    const curFrom = curDates[0];
+    const curTo = curDates[curDates.length - 1];
+    // Kỳ trước: chọn tuần → cùng các thứ của tuần trước (lùi 7 ngày); không chọn → kỳ so sánh
+    // của các thẻ (compareWindow: 1 tháng → tháng trước, còn lại → cùng các tháng năm trước;
+    // tháng rời → nhiều khoảng).
+    const cmpWin = q.week ? null : compareWindow(period);
+    const prevFrom = cmpWin ? cmpWin.from : addDays(curFrom, -7);
+    const prevTo = cmpWin ? cmpWin.to : addDays(curTo, -7);
+    const prevRanges = cmpWin
+      ? cmpWin.ranges
+      : [{ from: prevFrom, to: prevTo }];
+    const dmy = (d: IsoDate) =>
+      `${d.slice(8, 10)}/${d.slice(5, 7)}/${d.slice(0, 4)}`;
+    const contiguous = period.months.every(
+      (m, i) => i === 0 || m === period.months[i - 1] + 1,
+    );
+    const compare: KhWeeklyCompare = {
+      label: q.week
+        ? `Tuần ${q.week}: ${dmy(curFrom)} - ${dmy(curTo)}`
+        : contiguous
+          ? `${dmy(curFrom)} - ${dmy(curTo)}`
+          : `Tháng ${period.months.join(', ')}/${q.year}`,
+      previousLabel:
+        cmpWin && cmpWin.ranges.length > 1
+          ? `Tháng ${cmpWin.months.join(', ')}/${parts(prevFrom).y}`
+          : `${dmy(prevFrom)} - ${dmy(prevTo)}`,
+      from: curFrom,
+      to: curTo,
+      prevFrom,
+      prevTo,
     };
-    // Tuần 1 bắt đầu giữa tuần (1/1) có thể không có các thứ đó → không so được.
-    const compare = maxW > 1 && cmp.from <= cmp.to ? cmp : null;
-    const groupContains = kind === 'vip' ? ['VIP'] : ['KEY', 'VIP'];
+
+    // VIP: mỗi dòng = 1 khách nhóm "Khách VIP Cty" (gộp mã chính + mã phụ, khoá = mã gốc);
+    // Key Persale: nhóm có chữ KEY / VIP, dòng theo khách cha.
+    const byVip = kind === 'vip';
+    const cteOpts: CteOpts = byVip
+      ? { vipCustomers: true }
+      : { groupContains: ['KEY', 'VIP'] };
+    const grp = byVip ? Prisma.sql`kg.bc` : Prisma.sql`x.parent_name`;
+    const grpJoin = byVip
+      ? Prisma.sql`JOIN kgrp kg ON kg.code = x.customer_code`
+      : Prisma.empty;
     const full = metric === 'orders' || metric === 'customers';
     const cnt = (sql: Prisma.Sql) => (full ? sql : Prisma.sql`0`);
+    // Mỗi dòng bán gắn các khoá: C (kỳ này), P (kỳ trước), m:YYYY-MM / w:NN (cột xu hướng, chỉ kỳ này).
+    // Kỳ này liền mạch (hầu hết bộ lọc) → BETWEEN; chọn tháng rời (VD tháng 1, 3) → danh sách ngày.
+    const inCur =
+      diffDays(curFrom, curTo) + 1 === curDates.length
+        ? Prisma.sql`x.d BETWEEN ${curFrom}::date AND ${curTo}::date`
+        : Prisma.sql`x.d = ANY(${curDates}::date[])`;
+    const keys = Prisma.sql`CROSS JOIN LATERAL (SELECT ${inCur} AS cur) AS ic
+      CROSS JOIN LATERAL unnest(ARRAY[
+        CASE WHEN ic.cur THEN 'C' END,
+        CASE WHEN ${inRanges(prevRanges)} THEN 'P' END,
+        CASE WHEN ic.cur THEN 'm:' || to_char(x.d, 'YYYY-MM') END,
+        CASE WHEN ic.cur THEN 'w:' || ${WEEK_SQL}::text END
+      ]) AS b(k)`;
+    const dateCond = Prisma.sql`(x.d BETWEEN ${curFrom}::date AND ${curTo}::date
+      OR ${inRanges(prevRanges)})`;
+    const lake = await this.base.dataLakeReady();
+    // Ngày mua gần nhất (tới hết kỳ này, mọi lúc trước đó): VIP theo mọi mã cùng gốc, Key theo mã có trong kỳ.
+    const lastCodes = byVip
+      ? Prisma.sql`SELECT c.code, k.bc AS g FROM customers c
+          JOIN kvip k ON k.bc = regexp_replace(c.code, '\\.[0-9]+$', '')`
+      : Prisma.sql`SELECT DISTINCT customer_code AS code, parent_name AS g
+          FROM kline WHERE customer_code IS NOT NULL`;
+    const lakeLast = lake
+      ? Prisma.sql`UNION ALL
+          SELECT o."customerCode", (o."purchaseDate" + interval '7 hour')::date, od."productCode"
+          FROM data_lake.invoice o
+          JOIN data_lake.invoice_detail od ON od."invoiceCode" = o.code
+          WHERE o.status <> 2 AND o."customerCode" IN (SELECT code FROM klc)
+            AND (o."purchaseDate" + interval '7 hour')::date <= ${curTo}::date`
+      : Prisma.empty;
 
     const rows = await this.run(Prisma.sql`
-      WITH ${await this.ctes(q, wideCond, { groupContains })},
-      pname AS (SELECT DISTINCT ON (code) code, name FROM products ORDER BY code, id)
+      WITH ${await this.ctes(q, dateCond, cteOpts)},
+      pname AS (SELECT DISTINCT ON (code) code, name FROM products ORDER BY code, id),
+      klc AS (${lastCodes}),
+      klast AS (
+        SELECT CASE WHEN GROUPING(z.pc) = 0 THEN 'pp' ELSE 'p' END AS lvl,
+               lc.g, z.pc AS product_code, MAX(z.d)::text AS last_d
+        FROM (
+          SELECT c.code, (i."purchaseDate" + interval '7 hour')::date AS d, dt."productCode" AS pc
+          FROM invoices i
+          JOIN customers c ON c.id = i."customerId"
+          JOIN invoice_details dt ON dt."invoiceId" = i.id
+          WHERE i.status <> 2 AND ${notExcludedSeller(Prisma.raw('i."soldById"'))}
+            AND c.code IN (SELECT code FROM klc)
+            AND (i."purchaseDate" + interval '7 hour')::date <= ${curTo}::date
+          ${lakeLast}
+        ) z
+        JOIN klc lc ON lc.code = z.code
+        GROUP BY GROUPING SETS ((lc.g, z.pc), (lc.g))
+      )
       ${this.jsonSelect({
         line: Prisma.sql`
           SELECT CASE WHEN GROUPING(x.product_code) = 0 THEN 'pp'
-                      WHEN GROUPING(x.parent_name) = 0 THEN 'p' ELSE 't' END AS lvl,
-                 x.parent_name, x.product_code, x.wk,
-                 COALESCE(SUM(x.sub_total) FILTER (WHERE x.ok), 0)::float8 AS rev_full,
-                 COALESCE(SUM(x.sub_total) FILTER (WHERE x.ok AND extract(isodow FROM x.d) <= ${cutDow}), 0)::float8 AS rev_cut,
-                 COALESCE(SUM(x.sub_total) FILTER (WHERE x.ok AND x.inp), 0)::float8 AS amount,
-                 ${cnt(Prisma.sql`COUNT(DISTINCT (x.code) COLLATE "C") FILTER (WHERE x.ok AND x.inp)`)}::int AS orders,
-                 ${cnt(Prisma.sql`COUNT(DISTINCT (COALESCE(x.customer_code, ${BLANK})) COLLATE "C") FILTER (WHERE x.ok AND x.inp)`)}::int AS customers,
-                 COALESCE(SUM(x.qty_net) FILTER (WHERE x.inp), 0)::float8 AS quantity,
-                 bool_or(x.inp) AS has_inp
-          FROM (SELECT x.*, ${WEEK_SQL} AS wk, (x.d = ANY(${dates}::date[])) AS inp FROM kline x) x
-          GROUP BY GROUPING SETS ((x.parent_name, x.product_code, x.wk), (x.parent_name, x.wk), (x.wk))`,
+                      WHEN GROUPING(x.grp) = 0 THEN 'p' ELSE 't' END AS lvl,
+                 x.grp AS g, x.product_code, b.k,
+                 COALESCE(SUM(x.sub_total) FILTER (WHERE x.ok), 0)::float8 AS amount,
+                 ${cnt(Prisma.sql`COUNT(DISTINCT (x.code) COLLATE "C") FILTER (WHERE x.ok)`)}::int AS orders,
+                 ${cnt(Prisma.sql`COUNT(DISTINCT (COALESCE(x.customer_code, ${BLANK})) COLLATE "C") FILTER (WHERE x.ok)`)}::int AS customers,
+                 COALESCE(SUM(x.qty_net), 0)::float8 AS quantity
+          FROM (SELECT x.*, ${grp} AS grp FROM kline x ${grpJoin}) x
+          ${keys}
+          WHERE b.k IS NOT NULL
+          GROUP BY GROUPING SETS ((x.grp, x.product_code, b.k), (x.grp, b.k), (b.k))`,
         inv: Prisma.sql`
-          SELECT CASE WHEN GROUPING(x.parent_name) = 0 THEN 'p' ELSE 't' END AS lvl,
-                 x.parent_name, x.wk, ${this.base.invMetrics()}
-          FROM (SELECT x.*, ${WEEK_SQL} AS wk FROM kinv x WHERE x.d = ANY(${dates}::date[])) x
-          GROUP BY GROUPING SETS ((x.parent_name, x.wk), (x.wk))`,
+          SELECT CASE WHEN GROUPING(x.grp) = 0 THEN 'p' ELSE 't' END AS lvl,
+                 x.grp AS g, b.k, ${this.base.invMetrics()}
+          FROM (SELECT x.*, ${grp} AS grp FROM kinv x ${grpJoin}) x
+          ${keys}
+          WHERE b.k IS NOT NULL
+          GROUP BY GROUPING SETS ((x.grp, b.k), (b.k))`,
+        last: Prisma.sql`SELECT lvl, g, product_code, last_d FROM klast`,
         pnames: Prisma.sql`
           SELECT code, name FROM pname WHERE code IN (SELECT DISTINCT product_code FROM kline)`,
+        ...(byVip
+          ? {
+              // Mọi khách VIP (kể cả khách chỉ mua ở kỳ trước → có trong 10 KH giảm mua).
+              vnames: Prisma.sql`
+                SELECT n.bc, n.name AS row_name, g.row_parent
+                FROM kvipn n
+                LEFT JOIN (SELECT DISTINCT bc, row_parent FROM kgrp) g ON g.bc = n.bc`,
+            }
+          : {}),
       })}`);
     const res = rows[0] ?? {};
     const lineRows = (res.line ?? []) as Row[];
@@ -216,80 +317,135 @@ export class AnalyticsKhachHangService {
     const pnames = new Map(
       ((res.pnames ?? []) as Row[]).map((r) => [str(r.code), str(r.name)]),
     );
+    // VIP: khoá dòng là mã gốc → tên mã chính + khách cha (để tra người đại diện).
+    const vnames = new Map(
+      ((res.vnames ?? []) as Row[]).map((r) => [
+        str(r.bc),
+        {
+          name: str(r.row_name) || str(r.bc),
+          parent: (r.row_parent as string | null) ?? null,
+        },
+      ]),
+    );
+    const rowName = (g: string | null) =>
+      byVip ? (vnames.get(g ?? '')?.name ?? g ?? '') : (g ?? '');
 
-    const key = (lvl: string, parent: unknown, code: unknown, wk: unknown) =>
-      `${lvl}|${str(parent)}|${str(code)}|${str(wk)}`;
+    const id = (lvl: string, g: unknown, code: unknown, k: unknown) =>
+      `${lvl}|${str(g)}|${str(code)}|${str(k)}`;
     const line = new Map<string, Row>();
     for (const r of lineRows)
-      line.set(key(str(r.lvl), r.parent_name, r.product_code, r.wk), r);
+      line.set(id(str(r.lvl), r.g, r.product_code, r.k), r);
     const inv = new Map<string, Row>();
-    for (const r of invRows)
-      inv.set(key(str(r.lvl), r.parent_name, '', r.wk), r);
+    for (const r of invRows) inv.set(id(str(r.lvl), r.g, '', r.k), r);
+    const lastOf = new Map<string, string>();
+    for (const r of (res.last ?? []) as Row[])
+      lastOf.set(id(str(r.lvl), r.g, r.product_code, ''), str(r.last_d));
 
-    const wow = (lvl: string, parent: unknown, code: unknown, wk: number) => {
-      const cur = num(line.get(key(lvl, parent, code, wk))?.rev_full);
-      const prev = line.get(key(lvl, parent, code, wk - 1));
-      const last = num(wk === partialW ? prev?.rev_cut : prev?.rev_full);
-      return last ? (cur - last) / last : null;
-    };
-    const value = (lvl: string, parent: unknown, code: unknown, wk: number) => {
-      const l = line.get(key(lvl, parent, code, wk));
-      const lIn = l && l.has_inp ? l : undefined;
-      if (lvl === 'pp') return lIn ? this.agg(lIn)[metric] : null;
-      // Dòng khách cha / tổng: không lọc hàng → số cấp hoá đơn.
-      const i = inv.get(key(lvl, parent, '', wk));
-      if (!i && !lIn) return null;
+    /** Giá trị 1 ô: dòng sản phẩm = số cấp dòng; dòng khách / tổng = số cấp hoá đơn khi không lọc hàng. */
+    const val = (
+      lvl: string,
+      g: unknown,
+      code: unknown,
+      k: string,
+      m: KhMetric = metric,
+    ): number | null => {
+      const l = line.get(id(lvl, g, code, k));
+      if (lvl === 'pp') return l ? this.agg(l)[m] : null;
+      const i = inv.get(id(lvl, g, '', k));
+      if (!i && !l) return null;
       return this.base.pick(
         i ? this.agg(i) : undefined,
-        lIn ? this.agg(lIn) : undefined,
+        l ? this.agg(l) : undefined,
         productFilter,
         null,
-      )[metric];
+      )[m];
     };
-    const cells = (lvl: string, parent: unknown, code: unknown) => {
-      const out: Record<number, WeekCell> = {};
-      for (const wk of weeks)
-        out[wk] = {
-          v: value(lvl, parent, code, wk),
-          w: wow(lvl, parent, code, wk),
-        };
-      return out;
+    const growth = (cur: number | null, prev: number | null) =>
+      prev ? ((cur ?? 0) - prev) / prev : null;
+    const months = [...new Set(curDates.map((d) => d.slice(0, 7)))].map(
+      (ym) => ({ key: `m:${ym}`, label: `Tháng ${Number(ym.slice(5, 7))}` }),
+    );
+    const weeks = [...new Set(curDates.map(weekNum))].map((wk) => ({
+      key: `w:${wk}`,
+      label: labelOf.get(wk) ?? `Tuần ${wk}`,
+    }));
+    const trendKeys = [...months, ...weeks].map((c) => c.key);
+    const cells = (lvl: string, g: unknown, code: unknown): KhWeeklyCells => {
+      const cur = val(lvl, g, code, 'C');
+      const prev = val(lvl, g, code, 'P');
+      // Chỉ gửi ô có số (bỏ ô trống cho nhẹ: cả năm × từng sản phẩm có hàng chục nghìn ô).
+      const t: Record<string, number> = {};
+      for (const k of trendKeys) {
+        const v = val(lvl, g, code, k);
+        if (v !== null) t[k] = v;
+      }
+      return {
+        cur,
+        prev,
+        growth: growth(cur, prev),
+        last: lvl === 't' ? null : lastOf.get(id(lvl, g, code, '')) || null,
+        t,
+      };
     };
-    const hasAny = (c: Record<number, WeekCell>) =>
-      Object.values(c).some((x) => x.v !== null || x.w !== null);
+    const byCur = (
+      a: { name: string; cells: KhWeeklyCells },
+      b: { name: string; cells: KhWeeklyCells },
+    ) =>
+      (b.cells.cur ?? -Infinity) - (a.cells.cur ?? -Infinity) ||
+      (b.cells.prev ?? 0) - (a.cells.prev ?? 0) ||
+      a.name.localeCompare(b.name, 'vi');
 
-    // Khách cha / sản phẩm có số trong các tuần đang xem.
-    const parents = new Set<string | null>();
+    // Khách (VIP: mã gốc; Key: khách cha) / sản phẩm có số ở kỳ này hoặc kỳ trước.
+    const groups = new Set<string | null>();
     const products = new Map<string | null, Set<string>>();
     for (const r of lineRows) {
       if (r.lvl === 't') continue;
-      const p = (r.parent_name as string | null) ?? null;
-      parents.add(p);
+      const g = (r.g as string | null) ?? null;
+      groups.add(g);
       if (r.lvl === 'pp') {
-        if (!products.has(p)) products.set(p, new Set());
-        products.get(p)!.add(str(r.product_code));
+        if (!products.has(g)) products.set(g, new Set());
+        products.get(g)!.add(str(r.product_code));
       }
     }
-    const byName = (a: string, b: string) => a.localeCompare(b, 'vi');
-    const pivotParents = [...parents]
-      .map((p) => ({
-        name: p ?? '',
-        cells: cells('p', p, ''),
-        products: [...(products.get(p) ?? [])]
+    const tableRows = [...groups]
+      .map((g) => {
+        const prods = [...(products.get(g) ?? [])]
           .map((code) => ({
             code,
             name: pnames.get(code) ?? code,
-            cells: cells('pp', p, code),
+            cells: cells('pp', g, code),
           }))
-          .filter((x) => hasAny(x.cells))
-          .sort((a, b) => byName(a.name, b.name)),
-      }))
-      .filter((x) => hasAny(x.cells) || x.products.length)
-      .sort((a, b) => byName(a.name, b.name));
+          .sort(byCur);
+        const c = cells('p', g, '');
+        // Đang lọc hàng: "mua gần nhất" của khách = lần mua gần nhất các sản phẩm đang hiện.
+        if (productFilter)
+          c.last =
+            prods
+              .map((x) => x.cells.last)
+              .filter((d): d is string => !!d)
+              .sort()
+              .pop() ?? null;
+        return {
+          /** Khoá dòng (VIP: mã gốc; Key: tên khách cha). */
+          key: g ?? '',
+          name: rowName(g),
+          /** Khách cha để tra người đại diện (VIP: khách cha của mã chính). */
+          parent: byVip ? (vnames.get(g ?? '')?.parent ?? null) : g,
+          cells: c,
+          products: prods,
+        };
+      })
+      .sort(byCur);
 
-    // 10 KH tăng / giảm mua: Revenue WoW % của tuần lớn nhất đang lọc.
-    const wows = [...parents]
-      .map((p) => ({ name: p ?? '', value: wow('p', p, '', maxW) }))
+    // 10 KH tăng / giảm mua = đầu / cuối cột "+/− %" khi xem Doanh số (cùng kỳ này / kỳ trước).
+    const changes = tableRows
+      .map((r) => ({
+        name: r.name,
+        value: growth(
+          val('p', r.key || null, '', 'C', 'amount'),
+          val('p', r.key || null, '', 'P', 'amount'),
+        ),
+      }))
       .filter((r): r is { name: string; value: number } => r.value !== null);
     // TopN của Power BI giữ cả các khách bằng giá trị thứ 10.
     const topN = (list: { name: string; value: number }[], dir: 1 | -1) => {
@@ -300,32 +456,24 @@ export class AnalyticsKhachHangService {
       const cut = sorted[Math.min(9, sorted.length - 1)]?.value;
       return sorted.filter((r, i) => i < 10 || r.value === cut);
     };
-    const increase = topN(
-      wows.filter((r) => r.value > 0),
-      1,
-    );
-    const decrease = topN(
-      wows.filter((r) => r.value < 0),
-      -1,
-    );
 
     return {
       ...empty,
-      weeks: weeks.map((wk) => ({
-        wk,
-        label: labelOf.get(wk) ?? `Tuần ${wk}`,
-      })),
-      currentWeek: {
-        wk: maxW,
-        label: labelOf.get(maxW) ?? `Tuần ${maxW}`,
-        // Các ngày đang so: tuần cuối (tới hôm nay) và kỳ so sánh của tuần trước.
-        from: weekRange(q.year, maxW).from,
-        to,
-        previous: compare,
+      compare,
+      increase: topN(
+        changes.filter((r) => r.value > 0),
+        1,
+      ),
+      decrease: topN(
+        changes.filter((r) => r.value < 0),
+        -1,
+      ),
+      table: {
+        months,
+        weeks,
+        total: cells('t', '', ''),
+        rows: tableRows,
       },
-      increase,
-      decrease,
-      pivot: { total: cells('t', '', ''), parents: pivotParents },
     };
   }
 
@@ -542,7 +690,7 @@ export class AnalyticsKhachHangService {
       return { period: null, updatedAt, cards: null, byMonth: [], list: [] };
     const cmp = compareWindow(period);
     const opts: CteOpts = { firstPurchase: true };
-    const cmpCond = Prisma.sql`x.d BETWEEN ${cmp.from}::date AND ${cmp.to}::date`;
+    const cmpCond = inRanges(cmp.ranges);
     const [curRows, cmpRows] = await Promise.all([
       this.run(Prisma.sql`
         WITH ${await this.ctes(q, this.base.periodCond(period), opts)},
@@ -591,7 +739,7 @@ export class AnalyticsKhachHangService {
     return {
       period: this.periodInfo(period, q.year),
       compareLabel: cmp.label,
-      compareRange: { from: cmp.from, to: cmp.to },
+      compareRange: { from: cmp.from, to: cmp.to, months: cmp.months },
       updatedAt,
       cards: {
         newCustomers: this.base.card(
@@ -862,7 +1010,7 @@ export class AnalyticsKhachHangService {
         c.push(
           Prisma.sql`${t}.customer_code IN (SELECT code FROM cust_base WHERE name = ${q.customerName})`,
         );
-      if (opts.groupContains?.length)
+      if (opts.groupContains?.length || opts.vipCustomers)
         c.push(Prisma.sql`${t}.customer_code IN (SELECT code FROM kgrp)`);
       return c.length ? Prisma.join(c, ' AND ') : Prisma.sql`true`;
     };
@@ -914,6 +1062,36 @@ export class AnalyticsKhachHangService {
           JOIN customer_groups cg ON cg.id = g."customerGroupId"
           JOIN customers c ON c.id = g."customerId"
           WHERE cg.id <> ALL(${EXCLUDED_GROUP_IDS}::int[]) AND (${like})
+        )`);
+    } else if (opts.vipCustomers) {
+      // Mã gốc = mã bỏ đuôi ".N"; tên dòng = tên mã chính (mã = mã gốc, không có thì mã ngắn nhất),
+      // lấy trên cả bảng khách: cust_base của sổ chỉ có mã có hoá đơn trong kỳ, nếu kỳ đó chỉ
+      // mã phụ mua thì tên sẽ đổi theo bộ lọc. Khách cha (tra người đại diện) theo mã có trong kỳ.
+      const bc = (col: string) =>
+        Prisma.sql`regexp_replace(${Prisma.raw(col)}, '\\.[0-9]+$', '')`;
+      const mainFirst = (col: string) =>
+        Prisma.sql`(${Prisma.raw(col)} = k.bc) DESC, length(${Prisma.raw(col)}), ${Prisma.raw(col)}`;
+      chain.push(Prisma.sql`
+        kvip AS (
+          SELECT DISTINCT ${bc('c.code')} AS bc
+          FROM customer_group_details g
+          JOIN customer_groups cg ON cg.id = g."customerGroupId"
+          JOIN customers c ON c.id = g."customerId"
+          WHERE cg.name = ${VIP_GROUP_NAME}
+        ),
+        kvipn AS (
+          SELECT DISTINCT ON (k.bc) k.bc, c.name
+          FROM kvip k JOIN customers c ON ${bc('c.code')} = k.bc
+          ORDER BY k.bc, ${mainFirst('c.code')}
+        ),
+        kgrp AS (
+          SELECT cb.code, k.bc, n.name AS row_name,
+                 first_value(cu.parent_name) OVER w AS row_parent
+          FROM cust_base cb
+          JOIN kvip k ON k.bc = ${bc('cb.code')}
+          JOIN kvipn n ON n.bc = k.bc
+          LEFT JOIN cust cu ON cu.id = cb.id
+          WINDOW w AS (PARTITION BY k.bc ORDER BY ${mainFirst('cb.code')})
         )`);
     }
 

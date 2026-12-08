@@ -7,6 +7,7 @@ import { Prisma } from '@prisma/client';
 import { AnalyticsPrismaService } from './analytics-prisma.service';
 import {
   AnalyticsReportsService,
+  VIP_GROUP_NAME,
   analyticsSettings,
   notExcludedSeller,
   rangeDaysJoin,
@@ -1513,7 +1514,7 @@ export class AnalyticsKinhDoanhService {
           level: 'inv',
           needNew: true,
           sets: invSets,
-          ranges: [...cur, { k: 'p', from: cmp.from, to: cmp.to }],
+          ranges: [...cur, ...cmp.ranges.map((r) => ({ k: 'p', ...r }))],
         },
         // tháng trước (waterfall) / năm trước (xu hướng): chỉ cần tổng theo từng khoá
         { level: lvl, sets: [[]], ranges: extra },
@@ -1559,7 +1560,7 @@ export class AnalyticsKinhDoanhService {
       metric,
       level: lvl,
       compareLabel: cmp.label,
-      compareRange: { from: cmp.from, to: cmp.to },
+      compareRange: { from: cmp.from, to: cmp.to, months: cmp.months },
       cards: {
         revenue: card((r) => r?.amount ?? 0),
         newCustomers: card((r) => r?.newCustomers ?? 0),
@@ -1702,20 +1703,43 @@ export class AnalyticsKinhDoanhService {
   }
 
   /**
-   * Bookmark "Chi Tiết": 10 khách key (nhóm "Khách VIP Cty") tăng / giảm mua — doanh số dòng hàng
-   * của kỳ đang lọc so với kỳ so sánh của các thẻ ở "Tất Cả" (compareWindow: đúng 1 tháng → cùng
-   * ngày tháng trước; nhiều tháng / cả năm → cùng khoảng năm trước).
+   * Bookmark "Chi Tiết": 10 khách key (nhóm "Khách VIP Cty", theo khách cha) tăng / giảm mua — doanh
+   * số dòng hàng của kỳ đang lọc so với kỳ so sánh của các thẻ ở "Tất Cả" (compareWindow: đúng 1
+   * tháng → cùng ngày tháng trước; nhiều tháng / cả năm → cùng khoảng năm trước).
+   * vip: cùng kỳ, theo từng khách VIP Cty (gộp mã chính + mã phụ cùng mã gốc, kể cả mã cùng gốc
+   * chưa thêm vào nhóm) — cùng cách tính với tab VIP của Phân tích › Khách Hàng.
    */
   private async customerKeyChange(q: KdQueryDto, p: CurrentPeriod) {
     const cmp = compareWindow(p);
-    const res = await this.agg({ ...q, scope: 'vip' } as KdQueryDto, {
-      level: 'line',
-      sets: [['parent_name']],
-      ranges: [
-        ...this.periodRanges(p, q.year, 'w'),
-        { k: 'p', from: cmp.from, to: cmp.to },
-      ],
-    });
+    const ranges = [
+      ...this.periodRanges(p, q.year, 'w'),
+      ...cmp.ranges.map((r) => ({ k: 'p', ...r })),
+    ];
+    const vipBases = Prisma.sql`SELECT ${baseCode('c.code')} FROM customer_group_details g
+      JOIN customer_groups cg ON cg.id = g."customerGroupId"
+      JOIN customers c ON c.id = g."customerId"
+      WHERE cg.name = ${VIP_GROUP_NAME}`;
+    const [res, vipRes, vipNames] = await Promise.all([
+      this.agg({ ...q, scope: 'vip' } as KdQueryDto, {
+        level: 'line',
+        sets: [['parent_name']],
+        ranges,
+      }),
+      // Doanh số như tab VIP: cấp hoá đơn, đang lọc hàng → cấp dòng.
+      this.agg(q, {
+        level: this.productFiltered(q) ? 'line' : 'inv',
+        sets: [['customer_code', 'parent_name']],
+        ranges,
+        where: Prisma.sql`${baseCode('x.customer_code')} IN (${vipBases})`,
+      }),
+      // Tên dòng = tên tài khoản chính (mã = mã gốc, không có thì mã ngắn nhất).
+      this.qr<{ bc: string; name: string }[]>`
+        SELECT DISTINCT ON (bc) bc, name FROM (
+          SELECT ${baseCode('c.code')} AS bc, c.code, c.name FROM customers c
+          WHERE ${baseCode('c.code')} IN (${vipBases})
+        ) t
+        ORDER BY bc, (code = bc) DESC, length(code), code`,
+    ]);
     const dmy = (d: IsoDate) =>
       `${d.slice(8, 10)}/${d.slice(5, 7)}/${d.slice(0, 4)}`;
     const contiguous = p.months.every(
@@ -1734,13 +1758,66 @@ export class AnalyticsKinhDoanhService {
         };
       })
       .filter((r) => r.growth !== null);
+
+    // Khách VIP: gộp các mã cùng gốc; khách cha (tra người đại diện) theo mã chính.
+    const nameOf = new Map(vipNames.map((r) => [r.bc, r.name]));
+    const fam = new Map<
+      string,
+      { current: number; previous: number; code: string; parent: string | null }
+    >();
+    const mainFirst = (a: string, b: string, bc: string) =>
+      Number(b === bc) - Number(a === bc) ||
+      a.length - b.length ||
+      a.localeCompare(b);
+    for (const r of vipRes) {
+      const code = r.dims.customer_code;
+      if (!code || (r.k !== 'w' && r.k !== 'p')) continue;
+      const bc = code.replace(/\.[0-9]+$/, '');
+      const f = fam.get(bc) ?? {
+        current: 0,
+        previous: 0,
+        code,
+        parent: r.dims.parent_name,
+      };
+      if (r.k === 'w') f.current += r.amount;
+      else f.previous += r.amount;
+      if (mainFirst(code, f.code, bc) < 0) {
+        f.code = code;
+        f.parent = r.dims.parent_name;
+      }
+      fam.set(bc, f);
+    }
+    const vipList = [...fam]
+      .map(([bc, f]) => ({
+        key: bc,
+        name: nameOf.get(bc) ?? bc,
+        parent: f.parent,
+        current: f.current,
+        previous: f.previous,
+        growth: f.previous ? (f.current - f.previous) / f.previous : null,
+      }))
+      .filter((r) => r.growth !== null);
+    // Giữ cả các khách bằng giá trị thứ 10 (như tab VIP).
+    const topN = (rows: typeof vipList, dir: 1 | -1) => {
+      const sorted = rows.sort(
+        (a, b) =>
+          dir * (b.growth! - a.growth!) || a.name.localeCompare(b.name, 'vi'),
+      );
+      const cut = sorted[Math.min(9, sorted.length - 1)]?.growth;
+      return sorted.filter((r, i) => i < 10 || r.growth === cut);
+    };
+
     return {
       // Nhãn các ngày đang so (tháng không liền nhau → liệt kê tháng).
       compare: {
         label: contiguous
           ? `${dmy(p.min)} - ${dmy(p.max)}`
           : `Tháng ${p.months.join(', ')}/${q.year}`,
-        previousLabel: `${dmy(cmp.from)} - ${dmy(cmp.to)}`,
+        // Tháng rời → kỳ so sánh cũng rời (cùng các tháng năm trước).
+        previousLabel:
+          cmp.ranges.length > 1
+            ? `Tháng ${cmp.months.join(', ')}/${parts(cmp.from).y}`
+            : `${dmy(cmp.from)} - ${dmy(cmp.to)}`,
       },
       increase: [...list]
         .sort((a, b) => b.growth! - a.growth!)
@@ -1750,6 +1827,16 @@ export class AnalyticsKinhDoanhService {
         .sort((a, b) => a.growth! - b.growth!)
         .filter((r) => r.growth! < 0)
         .slice(0, 10),
+      vip: {
+        increase: topN(
+          vipList.filter((r) => r.growth! > 0),
+          1,
+        ),
+        decrease: topN(
+          vipList.filter((r) => r.growth! < 0),
+          -1,
+        ),
+      },
     };
   }
 
