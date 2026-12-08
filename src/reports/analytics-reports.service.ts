@@ -650,11 +650,11 @@ export class AnalyticsReportsService implements OnApplicationBootstrap {
   }
 
   /**
-   * Khách: khách cha (quy tắc), loại khách, VIP, vùng — tương đương dim_customers.
+   * Khách: khách cha (quy tắc), loại khách, VIP, vùng, tỉnh mới — tương đương dim_customers.
    * scope: điều kiện trên customers c để chỉ tính những khách cần.
    * Khách cha lấy từ danh sách trong bộ nhớ (xem parentMap) thay vì so 125 quy tắc
-   * với từng khách. Giữ nguyên tên các CTE phụ (rules, addr_new, addr_old, ctype,
-   * vip, cust_base) vì scope / báo cáo khác có thể dùng tới.
+   * với từng khách. Giữ nguyên tên các CTE phụ (rules, addr_pick, ctype, vip,
+   * cust_base) vì scope / báo cáo khác có thể dùng tới. Chỉ đọc, không ghi gì vào dữ liệu gốc.
    */
   custCte(scope: Prisma.Sql): Prisma.Sql {
     return Prisma.sql`
@@ -674,15 +674,19 @@ export class AnalyticsReportsService implements OnApplicationBootstrap {
         SELECT id, match_type, lower(pattern) AS pat, parent_name, priority
         FROM analytics_customer_parent_rules WHERE is_active
       ),
-      addr_new AS (
-        SELECT DISTINCT ON ("customerId") "customerId", "newCityName"
-        FROM customer_addresses WHERE "newCityCode" IS NOT NULL
-        ORDER BY "customerId", "updatedAt" DESC, id DESC
-      ),
-      addr_old AS (
-        SELECT DISTINCT ON ("customerId") "customerId", "cityName"
-        FROM customer_addresses
-        ORDER BY "customerId", "updatedAt" DESC, id DESC
+      -- Tỉnh của khách: 1 địa chỉ có tỉnh / khách — địa chỉ mặc định trước, rồi địa chỉ có tỉnh
+      -- mới (sau sáp nhập 2025), rồi địa chỉ sửa gần nhất. Mỗi địa chỉ lấy tỉnh mới, không có thì tỉnh cũ.
+      addr_pick AS (
+        SELECT DISTINCT ON (a."customerId") a."customerId", a.city
+        FROM (
+          SELECT "customerId", id, "isDefault", "updatedAt",
+            ("newCityCode" IS NOT NULL AND NULLIF(trim("newCityName"), '') IS NOT NULL) AS has_new,
+            COALESCE(CASE WHEN "newCityCode" IS NOT NULL THEN NULLIF(trim("newCityName"), '') END,
+                     NULLIF(trim("cityName"), '')) AS city
+          FROM customer_addresses
+        ) a
+        WHERE a.city IS NOT NULL
+        ORDER BY a."customerId", a."isDefault" DESC, a.has_new DESC, a."updatedAt" DESC, a.id DESC
       ),
       ctype AS (
         SELECT DISTINCT ON (g."customerId") g."customerId", cg.name
@@ -737,10 +741,10 @@ export class AnalyticsReportsService implements OnApplicationBootstrap {
       ? Prisma.sql`CASE WHEN cb.id > ${pm.maxId}::int THEN ${live}
           ELSE COALESCE(pm.parent_name, cb.name) END`
       : live;
-    // Tỉnh trong địa chỉ: tỉnh mới (địa chỉ sửa gần nhất có mã tỉnh mới), không có thì tỉnh cũ
-    // (địa chỉ sửa gần nhất). Tỉnh / vùng báo cáo = tỉnh mới theo prov_region (tỉnh cũ đã gộp →
-    // tỉnh mới, tên viết như data_lake.new_province); không tra được thì giữ tên trong địa chỉ.
-    const prov = Prisma.sql`NULLIF(trim(COALESCE(NULLIF(trim(na."newCityName"), ''), oa."cityName")), '')`;
+    // Tỉnh trong địa chỉ (addr_pick: địa chỉ mặc định trước). Tỉnh / vùng báo cáo = tỉnh mới theo
+    // prov_region (tỉnh cũ đã gộp → tỉnh mới, tên viết như data_lake.new_province); không tra được
+    // thì giữ tên trong địa chỉ.
+    const prov = Prisma.sql`ap.city`;
     const lake = this.hasDataLake;
     const regionJoin = lake
       ? Prisma.sql`LEFT JOIN prov_region pr ON pr.k = ${provinceKeySql(prov)}`
@@ -754,8 +758,7 @@ export class AnalyticsReportsService implements OnApplicationBootstrap {
         ${lake ? Prisma.sql`COALESCE(pr.name, ${prov})` : prov} AS province
       FROM cust_base cb
       LEFT JOIN parent_map pm ON pm.customer_id = cb.id
-      LEFT JOIN addr_new na ON na."customerId" = cb.id
-      LEFT JOIN addr_old oa ON oa."customerId" = cb.id
+      LEFT JOIN addr_pick ap ON ap."customerId" = cb.id
       LEFT JOIN ctype ct ON ct."customerId" = cb.id
       LEFT JOIN vip v ON v."customerId" = cb.id
       ${regionJoin}`;
