@@ -178,10 +178,33 @@ export class TripPlannerService {
   ): Promise<void> {
     try {
       await this.serial(`trip:${tripId}`, () =>
-        this.reoptimizeNow(tripId, stopId, expectedStopId, at),
+        this.reoptimizeNow(tripId, { stopId }, expectedStopId, at),
       );
     } catch (error) {
       this.logger.warn(`reoptimize chuyến ${tripId} lỗi: ${errorText(error)}`);
+    }
+  }
+
+  /**
+   * Xe chạy lệch hẳn chặng tới điểm dự kiến kế tiếp `expectedStopId` (tài xế đi thứ tự khác): tối ưu lại thứ tự
+   * các điểm chưa thực hiện tính từ vị trí `from`. Thứ tự không đổi → chỉ tính lại ETA (không ghi phiên bản / sự kiện).
+   * Ghi ROUTE_REORDERED (reason off_leg) 1 lần cho mỗi điểm dự kiến kế tiếp.
+   */
+  async reoptimizeFrom(
+    tripId: number,
+    from: LatLng,
+    expectedStopId: number,
+    offLegM: number,
+    at: Date,
+  ): Promise<void> {
+    try {
+      await this.serial(`trip:${tripId}`, () =>
+        this.reoptimizeNow(tripId, { from, offLegM }, expectedStopId, at),
+      );
+    } catch (error) {
+      this.logger.warn(
+        `reoptimizeFrom chuyến ${tripId} lỗi: ${errorText(error)}`,
+      );
     }
   }
 
@@ -901,11 +924,15 @@ export class TripPlannerService {
 
   private async reoptimizeNow(
     tripId: number,
-    stopId: number,
+    /** Điểm xe vừa đến sai thứ tự, hoặc vị trí xe khi chạy lệch chặng */
+    start: { stopId: number } | { from: LatLng; offLegM: number },
     expectedStopId: number | null,
     at: Date,
   ) {
-    const dedupeKey = `${tripId}:${stopId}:ROUTE_REORDERED`;
+    const byPosition = 'from' in start;
+    const dedupeKey = byPosition
+      ? `${tripId}:${expectedStopId ?? 'trip'}:ROUTE_REORDERED_OFF_LEG`
+      : `${tripId}:${start.stopId}:ROUTE_REORDERED`;
     const [trip, done] = await Promise.all([
       this.prisma.deliveryTrip.findUnique({
         where: { id: tripId },
@@ -913,11 +940,15 @@ export class TripPlannerService {
       }),
       this.prisma.deliveryTripEvent.findUnique({ where: { dedupeKey } }),
     ]);
-    if (!trip || trip.status !== 'running' || done) return;
-    const trigger = trip.stops.find((s) => s.id === stopId);
+    // Lệch chặng: vẫn tìm đường lại khi đã có sự kiện (sự kiện ghi 1 lần — skipDuplicates)
+    if (!trip || trip.status !== 'running' || (done && !byPosition)) return;
+    const trigger = byPosition
+      ? null
+      : (trip.stops.find((s) => s.id === start.stopId) ?? null);
     const depotOut = trip.stops.find((s) => s.kind === 'depot_out');
     const depotIn = trip.stops.find((s) => s.kind === 'depot_in');
-    if (!trigger || !hasPoint(trigger) || !depotOut || !depotIn) return;
+    if (!byPosition && (!trigger || !hasPoint(trigger))) return;
+    if (!depotOut || !depotIn) return;
     const branch = await this.prisma.branch.findUnique({
       where: { id: trip.branchId },
       select: { latitude: true, longitude: true },
@@ -942,12 +973,12 @@ export class TripPlannerService {
       ...route
         .filter(
           (s) =>
-            s.id !== trigger.id &&
+            s.id !== trigger?.id &&
             s.status !== 'skipped' &&
             (s.status !== 'pending' || !!s.actualArriveAt || !!s.deliveredAt),
         )
         .sort((a, b) => executedAt(a) - executedAt(b) || a.seq - b.seq),
-      trigger,
+      ...(trigger ? [trigger] : []),
     ];
     const remaining = route.filter(
       (s) => !executed.includes(s) && s.status === 'pending' && hasPoint(s),
@@ -957,16 +988,17 @@ export class TripPlannerService {
       (s) => !executed.includes(s) && !remaining.includes(s),
     );
     const before = this.versionStops(route);
-    await this.ensurePlannedVersion(tripId, trip.stops, trip);
 
     const profile = (trip.routingProfile as RoutingProfile) ?? 'car';
     const factors = await this.peakFactors();
-    // Xe rời điểm vừa đến sau thời gian dừng dự kiến (không sớm hơn lúc tính)
+    // Xe rời điểm vừa đến sau thời gian dừng dự kiến (không sớm hơn lúc tính); lệch chặng: xe đang chạy từ vị trí
     const startMs = Math.max(
       Date.now(),
-      at.getTime() + trigger.dwellMin * 60_000,
+      at.getTime() + (trigger ? trigger.dwellMin * 60_000 : 0),
     );
-    const here = { lat: trigger.lat!, lng: trigger.lng! };
+    const here = trigger
+      ? { lat: trigger.lat!, lng: trigger.lng! }
+      : (start as { from: LatLng }).from;
     let ordered = remaining;
     let optimized = false;
     const problems: string[] = [];
@@ -993,10 +1025,19 @@ export class TripPlannerService {
       }
     } else optimized = true;
 
-    // Tuyến hiện hành: kho → điểm đã thực hiện (thực tế) → điểm còn lại (tối ưu) → kho
+    // Lệch chặng mà thứ tự tối ưu vẫn như cũ (tài xế chỉ đi đường khác / đang về kho): chỉ tìm đường lại từ vị trí
+    // xe (đường dự kiến luôn là đường đi được) + ETA; không đổi thứ tự, không ghi phiên bản / sự kiện
+    const sameOrder =
+      byPosition &&
+      ordered.map((s) => s.id).join() === remaining.map((s) => s.id).join();
+    if (!sameOrder) await this.ensurePlannedVersion(tripId, trip.stops, trip);
+
+    // Tuyến hiện hành: kho → điểm đã thực hiện (thực tế) → [vị trí xe khi lệch chặng] → điểm còn lại (tối ưu) → kho
     const path = [
       depot,
-      ...[...executed, ...ordered].map((s) => ({ lat: s.lat!, lng: s.lng! })),
+      ...executed.map((s) => ({ lat: s.lat!, lng: s.lng! })),
+      ...(byPosition ? [here] : []),
+      ...ordered.map((s) => ({ lat: s.lat!, lng: s.lng! })),
       depot,
     ];
     let directions: Awaited<
@@ -1007,8 +1048,13 @@ export class TripPlannerService {
     } catch (error) {
       problems.push(`chưa tính được đường đi (${errorText(error)})`);
     }
-    // Chặng từ điểm vừa đến trở đi (→ điểm còn lại → kho) và ETA tương ứng
-    const from = executed.length;
+    // Không tìm được đường mới khi thứ tự không đổi → giữ đường cũ, chỉ tính lại ETA
+    if (sameOrder && !directions) {
+      await this.recomputeEtaNow(tripId, here, at);
+      return;
+    }
+    // Chặng từ điểm vừa đến / vị trí xe trở đi (→ điểm còn lại → kho) và ETA tương ứng
+    const from = executed.length + (byPosition ? 1 : 0);
     const legs = directions?.legs.slice(from) ?? null;
     const eta = legs
       ? scheduleRoute({
@@ -1032,12 +1078,15 @@ export class TripPlannerService {
       updates.push(
         this.prisma.deliveryTripStop.update({ where: { id }, data }),
       );
+    // Thứ tự không đổi (chỉ tìm đường lại) → giữ nguyên seq
+    const seq = (value: number) => (sameOrder ? {} : { seq: value });
     // Điểm đã thực hiện / bỏ qua: chỉ đổi thứ tự, không đụng dữ liệu thực tế
-    for (const s of [...executed, ...others])
-      setStop(s.id, { seq: seqOf.get(s.id)! });
+    if (!sameOrder)
+      for (const s of [...executed, ...others])
+        setStop(s.id, { seq: seqOf.get(s.id)! });
     ordered.forEach((s, i) =>
       setStop(s.id, {
-        seq: seqOf.get(s.id)!,
+        ...seq(seqOf.get(s.id)!),
         ...(legs && eta
           ? {
               legDistanceM: Math.round(legs[i].distanceM),
@@ -1050,7 +1099,7 @@ export class TripPlannerService {
     );
     const back = ordered.length;
     setStop(depotIn.id, {
-      seq: routeLen + 1,
+      ...seq(routeLen + 1),
       ...(legs && eta
         ? {
             legDistanceM: Math.round(legs[back].distanceM),
@@ -1059,7 +1108,8 @@ export class TripPlannerService {
           }
         : {}),
     });
-    flagged.forEach((s, i) => setStop(s.id, { seq: routeLen + 2 + i }));
+    if (!sameOrder)
+      flagged.forEach((s, i) => setStop(s.id, { seq: routeLen + 2 + i }));
 
     const distanceM = directions
       ? Math.round(directions.legs.reduce((sum, l) => sum + l.distanceM, 0))
@@ -1083,6 +1133,11 @@ export class TripPlannerService {
         },
       }),
     );
+    if (sameOrder) {
+      await this.prisma.$transaction(updates);
+      this.emit(tripId, trip.branchId);
+      return;
+    }
 
     const arriveOf = new Map<number, Date | null>();
     ordered.forEach((s, i) =>
@@ -1109,7 +1164,7 @@ export class TripPlannerService {
           tripId,
           version,
           kind: 'optimized',
-          triggerStopId: trigger.id,
+          triggerStopId: trigger?.id ?? null,
           expectedStopId,
           stops: after as unknown as Prisma.InputJsonValue,
           routeGeometry: directions?.polyline ?? null,
@@ -1134,19 +1189,22 @@ export class TripPlannerService {
         data: [
           {
             tripId,
-            stopId: trigger.id,
+            stopId: trigger?.id ?? expectedStopId,
             type: 'ROUTE_REORDERED',
             at,
             dedupeKey,
             detail: {
-              message:
-                'Xe thực hiện điểm không đúng thứ tự dự kiến. Hệ thống đã tự động cập nhật và tối ưu lại lộ trình theo thực tế.',
+              message: trigger
+                ? 'Xe thực hiện điểm không đúng thứ tự dự kiến. Hệ thống đã tự động cập nhật và tối ưu lại lộ trình theo thực tế.'
+                : 'Xe đi lệch chặng tới điểm dự kiến kế tiếp. Hệ thống đã tối ưu lại thứ tự các điểm còn lại theo vị trí xe.',
+              reason: trigger ? 'out_of_order' : 'off_leg',
+              ...(byPosition ? { from: here, offLegM: start.offLegM } : {}),
               tripCode: loading?.code ?? null,
               plate: vehicle?.plate ?? null,
               expectedStopId,
               expectedStopName: expected?.name ?? null,
-              actualStopId: trigger.id,
-              actualStopName: trigger.name,
+              actualStopId: trigger?.id ?? null,
+              actualStopName: trigger?.name ?? null,
               before,
               after,
               version,

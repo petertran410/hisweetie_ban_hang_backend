@@ -676,6 +676,133 @@ describe('TripPlannerService', () => {
       ).toBe(2);
     });
 
+    /** Xe chạy lệch chặng tới A, đang ở gần C: chưa tới điểm nào (C còn chờ) */
+    function offLeg(matrix?: number[][]) {
+      const ctx = running();
+      ctx.stops[3] = {
+        ...ctx.stops[3],
+        status: 'pending',
+        actualArriveAt: null,
+      };
+      // Nút: 0 = vị trí xe, 1 = A, 2 = B, 3 = C, 4 = kho — xe → C → B → A → kho ngắn nhất
+      const D = matrix ?? [
+        [0, 1000, 600, 100, 1000],
+        [1000, 0, 300, 600, 300],
+        [600, 300, 0, 300, 600],
+        [100, 600, 300, 0, 1000],
+        [1000, 300, 600, 1000, 0],
+      ];
+      ctx.routing.matrix.mockResolvedValue({ durations: D, distances: D });
+      return ctx;
+    }
+    const HERE = { lat: 10.8005, lng: 106.701 };
+
+    it('lệch chặng: tối ưu lại các điểm còn lại từ vị trí xe; không đánh dấu điểm nào đã tới', async () => {
+      const { svc, prisma, routing } = offLeg();
+      await svc.reoptimizeFrom(5, HERE, 2, 1500, AT);
+
+      expect(routing.matrix.mock.calls[0][1][0]).toEqual(HERE);
+      // Tuyến: kho → vị trí xe → C → B → A → kho
+      const path = routing.directions.mock.calls[0][1];
+      expect(path.slice(1, -1)).toEqual([HERE, P.C, P.B, P.A]);
+      const data = seqs(prisma);
+      expect([data[4].seq, data[3].seq, data[2].seq]).toEqual([1, 2, 3]);
+      // ETA tính từ lúc tối ưu (xe đang chạy, không cộng thời gian dừng); chặng Directions 600s
+      expect(data[4].plannedArriveAt).toEqual(new Date(AT.getTime() + 600_000));
+      // Không ghi giờ tới / trạng thái thực tế
+      expect(data[4].status).toBeUndefined();
+      expect(data[4].actualArriveAt).toBeUndefined();
+
+      const v = prisma.deliveryTripRouteVersion.create.mock.calls[0][0].data;
+      expect(v).toMatchObject({
+        kind: 'optimized',
+        triggerStopId: null,
+        expectedStopId: 2,
+      });
+      expect(v.stops.map((s: any) => s.name)).toEqual(['C', 'B', 'A', 'D']);
+      const event =
+        prisma.deliveryTripEvent.createMany.mock.calls[0][0].data[0];
+      expect(event).toMatchObject({
+        stopId: 2,
+        type: 'ROUTE_REORDERED',
+        dedupeKey: '5:2:ROUTE_REORDERED_OFF_LEG',
+      });
+      expect(event.detail).toMatchObject({
+        reason: 'off_leg',
+        offLegM: 1500,
+        from: HERE,
+        expectedStopName: 'A',
+        actualStopName: null,
+      });
+    });
+
+    // xe → A → B → C → kho ngắn nhất (đúng thứ tự cũ)
+    const SAME = [
+      [0, 100, 600, 1000, 1000],
+      [100, 0, 300, 600, 1000],
+      [600, 300, 0, 300, 600],
+      [1000, 600, 300, 0, 300],
+      [1000, 1000, 600, 300, 0],
+    ];
+
+    it('lệch chặng mà thứ tự không đổi → tìm đường lại từ vị trí xe + ETA; giữ seq, không ghi phiên bản / sự kiện', async () => {
+      const { svc, prisma, routing } = offLeg(SAME);
+      await svc.reoptimizeFrom(5, HERE, 2, 450, AT);
+      // Đường mới đi qua vị trí xe → đường dự kiến luôn là đường đi được
+      const path = routing.directions.mock.calls[0][1];
+      expect(path.slice(1, -1)).toEqual([HERE, P.A, P.B, P.C]);
+      const data = seqs(prisma);
+      expect(data[2]).toMatchObject({
+        legDurationS: 600,
+        plannedArriveAt: new Date(AT.getTime() + 600_000),
+      });
+      expect(data[2].seq).toBeUndefined();
+      expect(data[6].seq).toBeUndefined();
+      expect(data[6].plannedArriveAt).toBeInstanceOf(Date);
+      expect(prisma.deliveryTrip.update).toHaveBeenCalledWith({
+        where: { id: 5 },
+        data: expect.objectContaining({ routeGeometry: 'poly' }),
+      });
+      expect(prisma.deliveryTripRouteVersion.create).not.toHaveBeenCalled();
+      expect(prisma.deliveryTripRouteVersion.createMany).not.toHaveBeenCalled();
+      expect(prisma.deliveryTripEvent.createMany).not.toHaveBeenCalled();
+    });
+
+    it('lệch chặng, thứ tự không đổi mà không tìm được đường → giữ đường cũ, chỉ tính lại ETA', async () => {
+      const { svc, prisma, routing, stops } = offLeg(SAME);
+      routing.directions.mockRejectedValue(new Error('timeout'));
+      prisma.deliveryTripStop.findMany.mockResolvedValue(
+        stops.filter((s: any) => !s.flag && s.status !== 'skipped'),
+      );
+      await svc.reoptimizeFrom(5, HERE, 2, 450, AT);
+      expect(routing.matrix).toHaveBeenCalledTimes(2);
+      expect(routing.matrix.mock.calls[1][1][0]).toEqual(HERE);
+      expect(
+        prisma.deliveryTrip.update.mock.calls.some(
+          (c: any) => 'routeGeometry' in c[0].data,
+        ),
+      ).toBe(false);
+    });
+
+    it('chặng về kho đi đường khác → tìm đường lại xe → kho, ETA về kho', async () => {
+      const { svc, prisma, routing, stops } = offLeg();
+      for (const i of [1, 2, 3])
+        (stops as any[])[i] = {
+          ...stops[i],
+          status: 'departed',
+          actualArriveAt: new Date(AT.getTime() - (4 - i) * 1_800_000),
+        };
+      await svc.reoptimizeFrom(5, HERE, 6, 900, AT);
+      const path = routing.directions.mock.calls[0][1];
+      expect(path.slice(1, -1)).toEqual([P.A, P.B, P.C, HERE]);
+      const data = seqs(prisma);
+      expect(data[6]).toMatchObject({
+        legDurationS: 600,
+        plannedArriveAt: new Date(AT.getTime() + 600_000),
+      });
+      expect(prisma.deliveryTripEvent.createMany).not.toHaveBeenCalled();
+    });
+
     it('Matrix lỗi → vẫn đổi thứ tự theo thực tế (phần còn lại giữ thứ tự cũ), ghi lỗi, vẫn cảnh báo', async () => {
       const { svc, prisma, routing } = running();
       routing.matrix.mockRejectedValue(new Error('timeout'));

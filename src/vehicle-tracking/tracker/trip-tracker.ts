@@ -6,6 +6,11 @@ import {
   EARLY_MIN,
   GPS_OFFLINE_AFTER_MS,
   GPS_STOPPED_SPEED_KMH,
+  LONG_STOP_MIN_MS,
+  LONG_STOP_RADIUS_M,
+  OFF_LEG_COOLDOWN_MS,
+  OFF_LEG_M,
+  OFF_LEG_MIN_MS,
   OFF_ROUTE_M,
   OFF_ROUTE_MIN_TICKS,
   OUT_OF_ORDER_MIN_STAY_MS,
@@ -26,6 +31,8 @@ import type {
  * Service đọc chuyến từ DB → trackTick() mỗi lần poll → ghi thay đổi + event + gọi planner theo `effects`.
  * Xét điểm kế tiếp chưa xong; điểm `skipped`, có `flag` hoặc thiếu toạ độ bị bỏ qua. Xe đứng lâu ở một điểm
  * khác (đến sai thứ tự) → ghi nhận đã tới điểm đó + effect `reoptimize` (planner tối ưu lại các điểm còn lại).
+ * Xe đứng ≥ 5 phút gần một điểm chưa tới (≤ 400 m, ngoài geofence) → cũng tính là đã tới. Xe chạy lệch hẳn chặng
+ * đang đi (kể cả chặng về kho) → effect `reoptimizeFrom` (tính lại thứ tự / đường đi các điểm còn lại từ vị trí xe).
  */
 
 const MIN = 60_000;
@@ -85,6 +92,13 @@ export interface TrackMemory {
   jumpSince: Date | null;
   /** Chuyến planned: đã thấy xe trong geofence kho (chuyến mới khi xe còn chuyến running — xem trackTick) */
   seenInDepot: boolean;
+  /** Đứng yên liên tục từ lúc này (giờ GPS của tick đứng yên đầu tiên); xe chạy → null */
+  standSince: Date | null;
+  /** Số tick liên tiếp xe đang chạy mà cách đường chặng đang đi > OFF_LEG_M (tick đứng yên không tính) */
+  offLegTicks: number;
+  offLegSince: Date | null;
+  /** Lần gần nhất yêu cầu tính lại vì lệch chặng cho điểm kế tiếp hiện tại (đổi điểm → reset) */
+  offLegFiredAt: Date | null;
 }
 
 export interface TrackEvent {
@@ -103,6 +117,14 @@ export type TrackEffect =
       kind: 'reoptimize';
       stopId: number;
       expectedStopId: number | null;
+      at: Date;
+    }
+  /** Xe chạy lệch hẳn chặng tới `expectedStopId` → tối ưu lại thứ tự các điểm chưa thực hiện từ vị trí `from` */
+  | {
+      kind: 'reoptimizeFrom';
+      from: LatLng;
+      expectedStopId: number;
+      offLegM: number;
       at: Date;
     };
 
@@ -134,6 +156,10 @@ export const emptyMemory = (): TrackMemory => ({
   jumpTicks: 0,
   jumpSince: null,
   seenInDepot: false,
+  standSince: null,
+  offLegTicks: 0,
+  offLegSince: null,
+  offLegFiredAt: null,
 });
 
 export const dedupeKey = (
@@ -218,6 +244,58 @@ function nearestOtherPending(
       best = { stop: s, distanceM: d };
   }
   return best;
+}
+
+/** Điểm gần `pos` nhất trong mọi điểm có toạ độ, không bị đánh dấu (kể cả kho, điểm đã giao) */
+function nearestAnyStop(
+  trip: TrackTrip,
+  pos: LatLng,
+): { stop: TrackStop; distanceM: number } | null {
+  let best: { stop: TrackStop; distanceM: number } | null = null;
+  for (const s of trip.stops) {
+    if (s.flag || !hasCoords(s) || s.status === 'skipped') continue;
+    const d = haversineM(pos, s);
+    if (!best || d < best.distanceM) best = { stop: s, distanceM: d };
+  }
+  return best;
+}
+
+/** Chỉ số điểm polyline gần `p` nhất, xét từ `start` */
+function nearestIndex(line: LatLng[], p: LatLng, start = 0) {
+  let best = -1;
+  let bestD = Infinity;
+  for (let i = start; i < line.length; i++) {
+    const d = haversineM(p, line[i]);
+    if (d < bestD) {
+      bestD = d;
+      best = i;
+    }
+  }
+  return { index: best, distanceM: bestD };
+}
+
+/** Polyline kế hoạch phải đi qua sát điểm (waypoint Directions); xa hơn = polyline không khớp thứ tự hiện hành */
+const LEG_SNAP_M = 300;
+
+/**
+ * Đoạn polyline kế hoạch của chặng đang đi: từ điểm vừa rời (giờ rời muộn nhất; chưa rời điểm nào thì kho) tới
+ * `target`. Polyline không khớp (chưa có, thứ tự cũ) → [] (không xét lệch chặng).
+ */
+export function legPath(trip: TrackTrip, target: TrackStop): LatLng[] {
+  if (trip.route.length < 2 || !hasCoords(target)) return [];
+  const left = trip.stops
+    .filter((s) => s.actualDepartAt && !s.flag && hasCoords(s))
+    .sort(
+      (a, b) => b.actualDepartAt!.getTime() - a.actualDepartAt!.getTime(),
+    )[0];
+  const from =
+    left ?? trip.stops.find((s) => s.kind === 'depot_out' && hasCoords(s));
+  if (!from || !hasCoords(from)) return [];
+  const i = nearestIndex(trip.route, from);
+  if (i.index < 0 || i.distanceM > LEG_SNAP_M) return [];
+  const j = nearestIndex(trip.route, target, i.index + 1);
+  if (j.index <= i.index || j.distanceM > LEG_SNAP_M) return [];
+  return trip.route.slice(i.index, j.index + 1);
 }
 
 const minutesBetween = (a: Date, b: Date) =>
@@ -326,6 +404,15 @@ export function trackTick(
   if (pos && fresh) {
     const d = haversineM(pos, target as LatLng);
     insideTarget = d <= target.radiusM;
+    // Xe đỗ: thiết bị thường ngừng gửi toạ độ mới nhưng vẫn gửi tín hiệu sống → coi như còn đứng tới lúc đó
+    const seenAt = new Date(
+      Math.max(
+        at.getTime(),
+        Math.min((pos.heartTime ?? at).getTime(), now.getTime()),
+      ),
+    );
+    if (pos.speed < GPS_STOPPED_SPEED_KMH) mem.standSince ??= at;
+    else mem.standSince = null;
 
     if (target.kind === 'depot_in') {
       if (insideTarget) {
@@ -400,7 +487,7 @@ export function trackTick(
         mem.jumpSince ??= at;
         if (
           mem.jumpTicks >= ARRIVE_MIN_TICKS &&
-          at.getTime() - mem.jumpSince.getTime() >= OUT_OF_ORDER_MIN_STAY_MS
+          seenAt.getTime() - mem.jumpSince.getTime() >= OUT_OF_ORDER_MIN_STAY_MS
         ) {
           const arriveAt = mem.jumpSince;
           patchStop(other.stop, {
@@ -427,6 +514,91 @@ export function trackTick(
         mem.jumpStopId = null;
         mem.jumpTicks = 0;
         mem.jumpSince = null;
+      }
+    }
+
+    // Đứng lâu gần một điểm chưa tới nhưng ngoài geofence (toạ độ khách lệch / xe đỗ xa cửa): điểm gần nhất (xét
+    // mọi điểm, kể cả kho / điểm đã giao) là điểm khách / chành chưa tới trong LONG_STOP_RADIUS_M → đã tới điểm đó
+    const onWay =
+      targetStatus === 'pending' &&
+      (target.kind === 'customer' || target.kind === 'carrier');
+    if (
+      onWay &&
+      mem.standSince &&
+      seenAt.getTime() - mem.standSince.getTime() >= LONG_STOP_MIN_MS
+    ) {
+      const near = nearestAnyStop(trip, pos);
+      if (
+        near &&
+        near.distanceM <= LONG_STOP_RADIUS_M &&
+        near.stop.status === 'pending' &&
+        (near.stop.kind === 'customer' || near.stop.kind === 'carrier')
+      ) {
+        const arriveAt = mem.standSince;
+        const stop = near.stop;
+        patchStop(stop, { status: 'arrived', actualArriveAt: arriveAt });
+        const outOfOrder = stop !== target;
+        emit('ARRIVED', stop.id, arriveAt, {
+          distanceM: Math.round(near.distanceM),
+          plannedArriveAt: stop.plannedArriveAt,
+          longStop: true,
+          ...(outOfOrder
+            ? { outOfOrder: true, expectedStopId: target.id }
+            : {}),
+        });
+        if (outOfOrder) {
+          result.effects.push({
+            kind: 'reoptimize',
+            stopId: stop.id,
+            expectedStopId: target.id,
+            at: arriveAt,
+          });
+          Object.assign(mem, emptyMemory(), { targetStopId: stop.id });
+          return result;
+        }
+        targetStatus = 'arrived';
+        mem.insideTicks = 0;
+        mem.insideSince = null;
+      }
+    }
+
+    // Lệch chặng: đang chạy trên đường tới điểm kế tiếp / về kho mà cách đường của chặng đó > OFF_LEG_M liên tục
+    // OFF_LEG_MIN_MS (tick đứng yên không tính) → tính lại từ vị trí xe (thứ tự nếu cần + đường đi)
+    if (
+      (onWay || target.kind === 'depot_in') &&
+      targetStatus === 'pending' &&
+      !insideTarget &&
+      !atOtherStop &&
+      pos.speed >= GPS_STOPPED_SPEED_KMH
+    ) {
+      const leg = legPath(trip, target);
+      if (leg.length >= 2) {
+        const off = distanceToPolylineM(pos, leg);
+        if (off > OFF_LEG_M) {
+          mem.offLegTicks += 1;
+          mem.offLegSince ??= at;
+        } else {
+          mem.offLegTicks = 0;
+          mem.offLegSince = null;
+        }
+        if (
+          mem.offLegSince &&
+          mem.offLegTicks >= OFF_ROUTE_MIN_TICKS &&
+          at.getTime() - mem.offLegSince.getTime() >= OFF_LEG_MIN_MS &&
+          (!mem.offLegFiredAt ||
+            at.getTime() - mem.offLegFiredAt.getTime() >= OFF_LEG_COOLDOWN_MS)
+        ) {
+          mem.offLegFiredAt = at;
+          mem.offLegTicks = 0;
+          mem.offLegSince = null;
+          result.effects.push({
+            kind: 'reoptimizeFrom',
+            from: { lat: pos.lat, lng: pos.lng },
+            expectedStopId: target.id,
+            offLegM: Math.round(off),
+            at,
+          });
+        }
       }
     }
 

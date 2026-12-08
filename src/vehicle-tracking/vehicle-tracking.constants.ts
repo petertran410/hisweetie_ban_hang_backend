@@ -91,6 +91,20 @@ export const ARRIVE_MIN_TICKS = 2;
  * (tránh tối ưu lại lộ trình chỉ vì xe đi ngang / dừng đèn đỏ trước cửa khách)
  */
 export const OUT_OF_ORDER_MIN_STAY_MS = 3 * 60_000;
+/**
+ * Xe đứng yên lâu gần một điểm chưa tới nhưng ngoài geofence (toạ độ khách lệch, xe đỗ xa cửa): đứng ≥ 5 phút trong
+ * vòng 400 m, không có điểm nào khác (kể cả điểm đã giao, kho) gần hơn → tính là đã tới điểm đó
+ */
+export const LONG_STOP_RADIUS_M = 400;
+export const LONG_STOP_MIN_MS = 5 * 60_000;
+/**
+ * Xe đang chạy lệch đường của chặng đang đi (tới điểm kế tiếp hoặc về kho) > 300 m, liên tục ≥ 2 phút → tính lại từ
+ * vị trí xe: thứ tự tối ưu đổi thì sắp lại các điểm còn lại, không đổi thì chỉ tìm đường lại (đường dự kiến luôn là
+ * đường xe đi được). Mỗi chuyến tối đa 1 lần / OFF_LEG_COOLDOWN_MS cho cùng điểm kế tiếp.
+ */
+export const OFF_LEG_M = 300;
+export const OFF_LEG_MIN_MS = 2 * 60_000;
+export const OFF_LEG_COOLDOWN_MS = 5 * 60_000;
 export const DEPART_EXTRA_M = 300;
 export const DELAY_THRESHOLDS_MIN = [10, 20, 30] as const;
 export const EARLY_MIN = 30;
