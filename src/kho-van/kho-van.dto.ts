@@ -24,7 +24,21 @@ export class KhoVanQueryDto {
   @IsOptional()
   @IsIn(DELIVERY_MODES)
   mode?: DeliveryModeFilter;
+
+  /**
+   * Thời gian tạo phiếu (YYYY-MM-DD giờ VN, cần đủ cả hai) — trang Đóng hàng / Loading / Giao hàng: chỉ tính phiếu
+   * của trang lập trong khoảng này (của các hoá đơn đã lọc theo thời gian tạo hoá đơn).
+   */
+  @IsOptional()
+  @Matches(/^\d{4}-\d{2}-\d{2}$/)
+  slipFrom?: string;
+
+  @IsOptional()
+  @Matches(/^\d{4}-\d{2}-\d{2}$/)
+  slipTo?: string;
 }
+
+export const SLIP_KINDS = ['dong', 'loading', 'delivery'] as const;
 
 /**
  * Danh sách hoá đơn của một mục "Cần xử lý": on_truck = đã lên xe quá 24 giờ chưa có phiếu giao; package_mismatch
@@ -44,6 +58,11 @@ export type IssueType = (typeof ISSUE_TYPES)[number];
 export class KhoVanIssueQueryDto extends KhoVanQueryDto {
   @IsIn(ISSUE_TYPES)
   type: IssueType;
+
+  /** Loại phiếu áp dụng slipFrom / slipTo (trang đang xem). */
+  @IsOptional()
+  @IsIn(SLIP_KINDS)
+  slipKind?: (typeof SLIP_KINDS)[number];
 
   @IsOptional()
   @Type(() => Number)
