@@ -15,6 +15,7 @@
 // thêm vào onHand. Hàng tốt (available) = onHand − damaged − nearExpiry − promo.
 // ====================================================================
 
+import { Prisma } from '@prisma/client';
 import { getActiveLogKeys, isLogActive } from './inventory-onhand.util';
 
 export const BUCKET_DAMAGED = 'DAMAGED';
@@ -296,4 +297,146 @@ export async function computeNearExpiryLots(
     return a.expiryDate.localeCompare(b.expiryDate);
   });
   return lots;
+}
+
+// ====================================================================
+// LOẠI HÀNG TRÊN DÒNG CHỨNG TỪ (chuyển kho, xuất hủy...)
+// conditionType của dòng → bucket sổ cái. 'normal' (hoặc rỗng) → null.
+// ====================================================================
+export type LineConditionType = 'normal' | 'damaged' | 'near_expiry' | 'promo';
+
+export function conditionToBucket(
+  conditionType?: string | null,
+): Bucket | null {
+  if (conditionType === 'damaged') return BUCKET_DAMAGED;
+  if (conditionType === 'near_expiry') return BUCKET_NEAR_EXPIRY;
+  if (conditionType === 'promo') return BUCKET_PROMO;
+  return null;
+}
+
+// Lô cận date luôn quy về ngày 1 của tháng (UTC) — cùng quy ước với CLT,
+// trả hàng, xuất dùng nội bộ. Giá trị rác → null (lô chưa xác định).
+export function normalizeLotMonth(value?: string | Date | null): Date | null {
+  if (!value) return null;
+  const d = new Date(value);
+  if (Number.isNaN(d.getTime())) return null;
+  return new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1));
+}
+
+const lotKeyOf = (value?: string | Date | null): string => {
+  const d = normalizeLotMonth(value);
+  return d ? d.toISOString().slice(0, 10) : '';
+};
+
+const monthYearLabel = (lotKey: string): string =>
+  lotKey ? `${lotKey.slice(5, 7)}/${lotKey.slice(0, 4)}` : '';
+
+const BUCKET_LABEL: Record<Bucket, string> = {
+  [BUCKET_DAMAGED]: 'hàng bục rách',
+  [BUCKET_NEAR_EXPIRY]: 'hàng cận date',
+  [BUCKET_PROMO]: 'hàng KM',
+};
+
+export interface ConditionDemandRow {
+  productId: number;
+  productName?: string | null;
+  conditionType?: string | null;
+  soldExpiryDate?: string | Date | null;
+  quantity: number;
+}
+
+// Kiểm kho `branchId` còn đủ hàng ĐÚNG LOẠI (và đúng lô cận date) cho các dòng
+// sắp xuất. Dòng hàng thường bỏ qua (tồn âm là hợp lệ — bán trước chờ hàng).
+// `excludeRef`: chứng từ đang sửa — phần log còn hiệu lực của chính nó được
+// cộng trả lại trước khi so, để sửa phiếu không tự chặn mình.
+// Ném BadRequest (message tiếng Việt) khi thiếu. CHỈ ĐỌC.
+export async function assertConditionAvailable(
+  tx: Prisma.TransactionClient,
+  branchId: number,
+  rows: ConditionDemandRow[],
+  opts: {
+    excludeRef?: { refType: string; refId: number };
+    errorFactory?: (message: string) => Error;
+  } = {},
+): Promise<void> {
+  const makeError =
+    opts.errorFactory ?? ((message: string) => new Error(message));
+  const demand = new Map<
+    string,
+    {
+      productId: number;
+      name: string;
+      bucket: Bucket;
+      lot: string;
+      qty: number;
+    }
+  >();
+  for (const r of rows) {
+    const bucket = conditionToBucket(r.conditionType);
+    if (!bucket || !(Number(r.quantity) > 0)) continue;
+    const lot = bucket === BUCKET_NEAR_EXPIRY ? lotKeyOf(r.soldExpiryDate) : '';
+    const key = `${r.productId}|${bucket}|${lot}`;
+    const cur = demand.get(key);
+    if (cur) cur.qty += Number(r.quantity);
+    else
+      demand.set(key, {
+        productId: r.productId,
+        name: r.productName || `ID ${r.productId}`,
+        bucket,
+        lot,
+        qty: Number(r.quantity),
+      });
+  }
+  if (demand.size === 0) return;
+
+  // Phần log còn hiệu lực của chính chứng từ đang sửa (thường là số âm).
+  const own = new Map<string, number>();
+  if (opts.excludeRef) {
+    const ownLogs = await tx.stockConditionLog.findMany({
+      where: {
+        branchId,
+        refType: opts.excludeRef.refType,
+        refId: opts.excludeRef.refId,
+      },
+      select: {
+        productId: true,
+        bucket: true,
+        expiryDate: true,
+        quantity: true,
+        refType: true,
+        refId: true,
+      },
+    });
+    const activeKeys = await getActiveLogKeys(tx, ownLogs);
+    for (const l of ownLogs) {
+      if (!isLogActive(l, activeKeys)) continue;
+      const lot = l.bucket === BUCKET_NEAR_EXPIRY ? lotKeyOf(l.expiryDate) : '';
+      const key = `${l.productId}|${l.bucket}|${lot}`;
+      own.set(key, (own.get(key) ?? 0) + Number(l.quantity));
+    }
+  }
+
+  for (const [key, d] of demand) {
+    let available: number;
+    if (d.bucket === BUCKET_NEAR_EXPIRY) {
+      const lots = await computeNearExpiryLots(tx, d.productId, branchId);
+      available =
+        lots.find((l) => (l.expiryDate ?? '') === d.lot)?.quantity ?? 0;
+    } else {
+      const totals = await computeBucketTotals(tx, d.productId, branchId);
+      available = d.bucket === BUCKET_DAMAGED ? totals.damaged : totals.promo;
+    }
+    available -= own.get(key) ?? 0;
+    if (d.qty > available + 1e-9) {
+      const what =
+        d.bucket === BUCKET_NEAR_EXPIRY
+          ? d.lot
+            ? `lô cận date ${monthYearLabel(d.lot)}`
+            : 'lô cận date chưa xác định NSX'
+          : BUCKET_LABEL[d.bucket];
+      throw makeError(
+        `${d.name} chỉ còn ${Math.max(0, available)} ${what}, không đủ ${d.qty}`,
+      );
+    }
+  }
 }

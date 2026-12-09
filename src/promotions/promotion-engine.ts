@@ -13,6 +13,9 @@ export interface EngineItem {
   parentName?: string | null;
   middleName?: string | null;
   childName?: string | null;
+  // Thương hiệu + đơn vị cơ bản ("dạng đóng gói") — service nạp sẵn, dùng cho ref bộ lọc.
+  tradeMarkId?: number | null;
+  unit?: string | null;
   // Số gói/thùng (Product.conversionValue) — dùng khi unitMode=carton để quy
   // đổi quantity (gói) trong giỏ sang thùng. Service nạp sẵn, mặc định 1.
   conversionValue?: number;
@@ -24,7 +27,13 @@ export interface EngineItem {
 
 export interface EngineProductRef {
   productId?: number | null;
+  // Ref bộ lọc (khi không có productId): AND mọi tiêu chí khác null.
+  // categoryName khớp 1 trong 3 cấp (parent/middle/child).
   categoryName?: string | null;
+  tradeMarkId?: number | null;
+  // Đơn vị cơ bản (Product.unit) — "dạng đóng gói" (Túi, Chai…). So khớp
+  // không phân biệt hoa thường, bỏ khoảng trắng đầu/cuối.
+  unitName?: string | null;
   // Chỉ dùng cho rewardItems (Y): trần lifetime riêng cho dòng quà này.
   // Với category: trần dùng chung cho cả nhóm (tổng SL tặng mọi SP trong nhóm).
   rewardLimit?: number | null;
@@ -41,6 +50,10 @@ export interface EngineReward {
   // multi X/Y: danh sách SP/nhóm hàng làm điều kiện mua (buy) và phần thưởng (reward)
   buyItems?: EngineProductRef[];
   rewardItems?: EngineProductRef[];
+  // SP loại trừ khỏi mọi ref (cả X lẫn Y) của CT.
+  excludeProductIds?: number[];
+  // Bộ lọc loại trừ (nhóm/TH/đơn vị, AND) — ví dụ loại cả nhóm "Mẫu thử".
+  excludeRefs?: EngineProductRef[];
 }
 
 export interface EnginePromotion {
@@ -54,6 +67,9 @@ export interface EnginePromotion {
   // kiện (X) lẫn hàng tặng (Y) đều trừ vào tồn kho khuyến mãi (PROMO bucket)
   // thay vì trừ hàng tốt. Mặc định true.
   deductPromoStock?: boolean;
+  // Nguồn trừ tồn: 'all' | 'gift_only' | 'none'. 'none' → quà lấy tồn thường,
+  // nên availableStock/stockEnough tính theo normalStockMap. Mặc định 'all'.
+  promoStockMode?: string;
   // "unit" (gói) | "carton" (thùng). carton: buyQuantity/rewardQuantity tính
   // theo thùng; engine quy đổi số gói trong giỏ → thùng theo conversionValue.
   unitMode?: string;
@@ -130,6 +146,11 @@ export interface PromotionResult {
   stackable: boolean;
   // Xem EnginePromotion.deductPromoStock. FE dùng để cảnh báo tồn PROMO.
   deductPromoStock?: boolean;
+  // Xem EnginePromotion.promoStockMode. FE chọn tồn để cảnh báo (KM hay thường).
+  promoStockMode?: string;
+  // true: hệ thống tự chọn SP quà (BUY_N_GET_M_SAME: SP đơn giá thấp nhất mỗi
+  // suất) — FE không cho thu ngân đổi quà.
+  autoGift?: boolean;
   discountAmount: number;
   giftLines: GiftLine[];
   discountedBuyLines: DiscountedBuyLine[];
@@ -180,12 +201,18 @@ export interface EngineContext {
   items: EngineItem[];
   // map productId -> tồn được phép khuyến mãi (promoQuantity) tại branch
   stockMap: Record<number, number>;
+  // map productId -> hàng tốt (onHand − bục rách − cận date − KM) tại branch.
+  // Dùng cho CT promoStockMode='none'. Thiếu → fallback stockMap.
+  normalStockMap?: Record<number, number>;
   // tên SP để hiển thị
   productNameMap: Record<number, string>;
   // mã SP (productCode)
   productCodeMap: Record<number, string>;
   // resolve danh sách SP thuộc 1 category (parent/middle/child name) -> [productId]
   categoryProductMap: Record<string, number[]>;
+  // resolve danh sách SP thuộc 1 ref bộ lọc, key = refKey(ref). Ưu tiên hơn
+  // categoryProductMap. Optional để giữ tương thích test/luồng cũ.
+  refProductMap?: Record<string, number[]>;
   // map productId -> conversionValue (số gói/thùng). Dùng cho unitMode=carton.
   // Optional để giữ tương thích test/luồng cũ — thiếu thì mặc định 1.
   conversionValueMap?: Record<number, number>;
@@ -260,6 +287,7 @@ function inTimeWindow(now: Date, from?: string | null, to?: string | null) {
 }
 
 function matchItemToReward(it: EngineItem, rw: EngineReward): boolean {
+  if (isExcluded(it.productId, rw, { item: it })) return false;
   if (rw.buyProductId) return it.productId === rw.buyProductId;
   if (rw.buyCategoryName) {
     return (
@@ -271,17 +299,66 @@ function matchItemToReward(it: EngineItem, rw: EngineReward): boolean {
   return false;
 }
 
-/** Item có khớp 1 product-ref (SP cụ thể hoặc nhóm hàng) không. */
+const normUnit = (u?: string | null) => (u ?? '').trim().toLowerCase();
+
+/** Ref là bộ lọc (không chọn SP cụ thể) và có ít nhất 1 tiêu chí. */
+export function isFilterRef(ref: EngineProductRef): boolean {
+  return (
+    !ref.productId &&
+    !!(ref.categoryName || ref.tradeMarkId || normUnit(ref.unitName))
+  );
+}
+
+/** Khóa ổn định cho 1 ref bộ lọc (dùng cho refProductMap). */
+export function refKey(ref: EngineProductRef): string {
+  return `c:${ref.categoryName ?? ''}|t:${ref.tradeMarkId ?? ''}|u:${normUnit(ref.unitName)}`;
+}
+
+/**
+ * SP có bị CT loại trừ không: theo productId, hoặc khớp 1 bộ lọc loại trừ.
+ * Dòng trong giỏ (item) so khớp trực tiếp thuộc tính; SP ứng viên quà (chỉ có
+ * productId) tra trong refProductMap đã resolve sẵn.
+ */
+function isExcluded(
+  productId: number,
+  rw?: EngineReward,
+  src: { item?: EngineItem; ctx?: EngineContext } = {},
+): boolean {
+  if (!rw) return false;
+  if (rw.excludeProductIds?.includes(productId)) return true;
+  return (rw.excludeRefs ?? []).some((ref) =>
+    src.item
+      ? itemMatchesRef(src.item, ref)
+      : !!src.ctx?.refProductMap?.[refKey(ref)]?.includes(productId),
+  );
+}
+
+/** Item có khớp 1 product-ref (SP cụ thể hoặc bộ lọc nhóm/TH/đơn vị) không.
+ *  Bộ lọc: AND mọi tiêu chí khác null. */
 function itemMatchesRef(it: EngineItem, ref: EngineProductRef): boolean {
   if (ref.productId) return it.productId === ref.productId;
-  if (ref.categoryName) {
-    return (
-      it.parentName === ref.categoryName ||
-      it.middleName === ref.categoryName ||
-      it.childName === ref.categoryName
-    );
-  }
-  return false;
+  if (!isFilterRef(ref)) return false;
+  if (
+    ref.categoryName &&
+    it.parentName !== ref.categoryName &&
+    it.middleName !== ref.categoryName &&
+    it.childName !== ref.categoryName
+  )
+    return false;
+  if (ref.tradeMarkId && it.tradeMarkId !== ref.tradeMarkId) return false;
+  if (normUnit(ref.unitName) && normUnit(it.unit) !== normUnit(ref.unitName))
+    return false;
+  return true;
+}
+
+/** Item khớp BẤT KỲ buyItem và không bị loại trừ. */
+function itemMatchesBuy(
+  it: EngineItem,
+  buyItems: EngineProductRef[],
+  rw?: EngineReward,
+): boolean {
+  if (isExcluded(it.productId, rw, { item: it })) return false;
+  return buyItems.some((ref) => itemMatchesRef(it, ref));
 }
 
 /** Danh sách buyItems hiệu dụng: ưu tiên buyItems[], fallback field đơn cũ. */
@@ -312,13 +389,14 @@ function sumBoughtQty(
   buyItems: EngineProductRef[],
   promotionId: number,
   unitMode?: string,
+  rw?: EngineReward,
 ): number {
   const carton = unitMode === 'carton';
   return ctx.items
     .filter(
       (it) =>
         itemEnabledForPromo(it, promotionId) &&
-        buyItems.some((ref) => itemMatchesRef(it, ref)),
+        itemMatchesBuy(it, buyItems, rw),
     )
     .reduce((s, it) => {
       if (carton) {
@@ -334,6 +412,7 @@ function matchedProductIds(
   ctx: EngineContext,
   buyItems: EngineProductRef[],
   promotionId: number,
+  rw?: EngineReward,
 ): number[] {
   return [
     ...new Set(
@@ -341,7 +420,7 @@ function matchedProductIds(
         .filter(
           (it) =>
             itemEnabledForPromo(it, promotionId) &&
-            buyItems.some((ref) => itemMatchesRef(it, ref)),
+            itemMatchesBuy(it, buyItems, rw),
         )
         .map((it) => it.productId),
     ),
@@ -370,6 +449,74 @@ function combineRemaining(
   return parts.length ? Math.min(...parts) : null;
 }
 
+/** Tồn hiển thị cho quà: tồn thường khi CT trừ tồn thường, ngược lại tồn KM. */
+function stockFor(
+  ctx: EngineContext,
+  p: EnginePromotion,
+  productId: number,
+): number {
+  if (p.promoStockMode === 'none' && ctx.normalStockMap) {
+    return ctx.normalStockMap[productId] ?? 0;
+  }
+  return ctx.stockMap[productId] ?? 0;
+}
+
+/**
+ * BUY_N_GET_M_SAME: chọn SP quà theo suất, mỗi suất tặng SP có ĐƠN GIÁ BÁN TRÊN
+ * ĐƠN thấp nhất trong suất đó.
+ * - Mỗi dòng X (opt-in, khớp nhóm) → (SL, giá) theo đơn vị CT. carton: SL = gói/conv,
+ *   giá/thùng = (price − discount) × conv — vì SP có thể khác số gói/thùng.
+ * - Xếp dòng từ đắt → rẻ; suất k gồm các đơn vị ở vị trí ((k−1)N, kN]; quà của
+ *   suất k là SP chứa vị trí kN (đơn vị cuối = rẻ nhất trong suất).
+ * - maxTimes: số suất tối đa sau khi cắt theo trần tổng (null = không cắt).
+ * Trả về map productId → số suất được tặng.
+ */
+function allocateCheapestPerSet(
+  ctx: EngineContext,
+  buyItems: EngineProductRef[],
+  p: EnginePromotion,
+  times: number,
+): Map<number, number> {
+  const rw = p.rewards[0];
+  const carton = isCartonMode(p);
+  const N = Number(rw.buyQuantity);
+  const lines = ctx.items
+    .filter(
+      (it) => itemEnabledForPromo(it, p.id) && itemMatchesBuy(it, buyItems, rw),
+    )
+    .map((it) => {
+      const conv = carton
+        ? (it.conversionValue ?? convOf(ctx, it.productId) ?? 1)
+        : 1;
+      const unitPrice = Number(it.price || 0) - Number(it.discount || 0);
+      return {
+        productId: it.productId,
+        qty: it.quantity / (conv || 1),
+        price: unitPrice * (conv || 1),
+      };
+    })
+    .filter((l) => l.qty > 0)
+    .sort((a, b) =>
+      b.price !== a.price ? b.price - a.price : a.productId - b.productId,
+    );
+
+  const result = new Map<number, number>();
+  const EPS = 1e-9;
+  let cursor = 0; // index dòng
+  let cumBefore = 0; // tổng SL các dòng trước cursor
+  for (let k = 1; k <= times; k++) {
+    const pos = k * N;
+    while (cursor < lines.length && cumBefore + lines[cursor].qty < pos - EPS) {
+      cumBefore += lines[cursor].qty;
+      cursor++;
+    }
+    const line = lines[Math.min(cursor, lines.length - 1)];
+    if (!line) break;
+    result.set(line.productId, (result.get(line.productId) ?? 0) + 1);
+  }
+  return result;
+}
+
 /** Cap số muốn tặng theo suất còn lại (null = không giới hạn). */
 function capByRemaining(want: number, remaining?: number | null): number {
   if (remaining == null) return want;
@@ -388,14 +535,21 @@ function resolveRewardOptions(
 ): RewardOption[] {
   const issued = getIssuedForMode(ctx, p).byProduct;
   const overallRemaining = overallRemainingOf(p, ctx);
+  const rw = p.rewards[0];
 
   const options: RewardOption[] = [];
   const seen = new Set<number>();
   for (const ref of rewardItems) {
     let pids: number[] = [];
     if (ref.productId) pids = [ref.productId];
-    else if (ref.categoryName)
-      pids = ctx.categoryProductMap[ref.categoryName] || [];
+    else if (isFilterRef(ref))
+      pids =
+        ctx.refProductMap?.[refKey(ref)] ??
+        (ref.categoryName ? ctx.categoryProductMap[ref.categoryName] : null) ??
+        [];
+    // SP loại trừ không bao giờ là quà (trừ khi chọn đích danh productId).
+    if (!ref.productId)
+      pids = pids.filter((id) => !isExcluded(id, rw, { ctx }));
     if (pids.length === 0) continue;
 
     let groupRemaining: number | null = null;
@@ -411,7 +565,7 @@ function resolveRewardOptions(
         productId,
         productName: ctx.productNameMap[productId] ?? '',
         productCode: ctx.productCodeMap[productId] ?? '',
-        availableStock: ctx.stockMap[productId] ?? 0,
+        availableStock: stockFor(ctx, p, productId),
         remaining: combineRemaining(groupRemaining, overallRemaining),
         conversionValue: convOf(ctx, productId),
       });
@@ -466,9 +620,10 @@ export function computeReward(
     priority: p.priority,
     stackable: p.stackable,
     deductPromoStock: p.deductPromoStock,
+    promoStockMode: p.promoStockMode ?? 'all',
   };
 
-  const stockOf = (pid: number) => ctx.stockMap[pid] ?? 0;
+  const stockOf = (pid: number) => stockFor(ctx, p, pid);
   const nameOf = (pid: number) => ctx.productNameMap[pid] ?? '';
   const codeOf = (pid: number) => ctx.productCodeMap[pid] ?? '';
 
@@ -562,7 +717,7 @@ export function computeReward(
       const buyItems = getBuyItems(rw);
       if (buyItems.length === 0 || rw.buyQuantity <= 0) return null;
       const carton = isCartonMode(p);
-      const boughtQty = sumBoughtQty(ctx, buyItems, p.id, p.unitMode);
+      const boughtQty = sumBoughtQty(ctx, buyItems, p.id, p.unitMode, rw);
       const times = Math.floor(boughtQty / Number(rw.buyQuantity));
       if (times === 0) return null;
       // Số quà "muốn tặng" theo số lần đạt điều kiện (chưa cap theo trần).
@@ -570,14 +725,20 @@ export function computeReward(
       const wantQty = times * Number(rw.rewardQuantity);
       if (wantQty <= 0) return null;
 
-      // BUY_N_GET_M_SAME: tặng chính SP đã mua (các SP trong giỏ khớp X).
-      //   → không có trần riêng dòng quà, chỉ chịu trần tổng chương trình.
-      // BUY_X_GET_Y: tặng SP thuộc nhóm Y (rewardItems) → có thể có trần riêng.
-      let options: RewardOption[];
+      // BUY_N_GET_M_SAME: hệ thống tự chọn quà — mỗi suất tặng SP có đơn giá
+      // bán trên đơn thấp nhất trong suất (xem allocateCheapestPerSet). Thu ngân
+      // không chọn/đổi quà. Chỉ chịu trần tổng chương trình (maxRewardQuantity).
       if (p.type === 'BUY_N_GET_M_SAME') {
+        const perTime = Number(rw.rewardQuantity);
         const overallRemaining = overallRemainingOf(p, ctx);
-        const boughtIds = matchedProductIds(ctx, buyItems, p.id);
-        options = boughtIds.map((productId) => ({
+        const allowedTimes =
+          overallRemaining == null
+            ? times
+            : Math.min(times, Math.floor(overallRemaining / perTime + 1e-9));
+        if (allowedTimes <= 0) return null;
+        const alloc = allocateCheapestPerSet(ctx, buyItems, p, allowedTimes);
+        const boughtIds = matchedProductIds(ctx, buyItems, p.id, rw);
+        const options: RewardOption[] = boughtIds.map((productId) => ({
           productId,
           productName: nameOf(productId),
           productCode: codeOf(productId),
@@ -585,9 +746,47 @@ export function computeReward(
           remaining: overallRemaining,
           conversionValue: convOf(ctx, productId),
         }));
-      } else {
-        options = resolveRewardOptions(ctx, getRewardItems(rw), p);
+        const giftLines: GiftLine[] = [];
+        let totalGoi = 0;
+        for (const [productId, setCount] of alloc) {
+          const qtyCT = setCount * perTime;
+          const qtyGoi = carton ? round(qtyCT * convOf(ctx, productId)) : qtyCT;
+          if (qtyGoi <= 0) continue;
+          totalGoi += qtyGoi;
+          const stock = stockOf(productId);
+          giftLines.push({
+            productId,
+            productName: nameOf(productId),
+            productCode: codeOf(productId),
+            quantity: qtyGoi,
+            price: 0,
+            lineType: 'gift',
+            isGift: true,
+            promotionId: p.id,
+            availableStock: stock,
+            stockEnough: stock >= qtyGoi,
+          });
+        }
+        if (giftLines.length === 0) return null;
+        return {
+          ...base,
+          scope: `buy:${p.id}`,
+          discountAmount: 0,
+          giftLines,
+          discountedBuyLines: [],
+          discountLines: [],
+          rewardQuantity: totalGoi,
+          rewardOptions: options,
+          requiresChoice: false,
+          autoGift: true,
+          rewardTimes: allowedTimes,
+          matchedProductIds: boughtIds,
+          unitMode: p.unitMode,
+        };
       }
+
+      // BUY_X_GET_Y: tặng SP thuộc nhóm Y (rewardItems) → có thể có trần riêng.
+      let options = resolveRewardOptions(ctx, getRewardItems(rw), p);
       // Loại option đã hết suất tặng (còn lại = 0).
       options = options.filter((o) => o.remaining == null || o.remaining > 0);
       if (options.length === 0) return null;
@@ -632,7 +831,7 @@ export function computeReward(
         rewardOptions: options,
         requiresChoice,
         rewardTimes: times,
-        matchedProductIds: matchedProductIds(ctx, buyItems, p.id),
+        matchedProductIds: matchedProductIds(ctx, buyItems, p.id, rw),
         unitMode: p.unitMode,
       };
     }
@@ -647,7 +846,7 @@ export function computeReward(
       )
         return null;
       const carton = isCartonMode(p);
-      const boughtQty = sumBoughtQty(ctx, buyItems, p.id, p.unitMode);
+      const boughtQty = sumBoughtQty(ctx, buyItems, p.id, p.unitMode, rw);
       const times = Math.floor(boughtQty / Number(rw.buyQuantity));
       if (times === 0) return null;
       const wantQty = times * Number(rw.rewardQuantity); // đơn vị CT
@@ -692,7 +891,7 @@ export function computeReward(
         promoPrice,
         requiresChoice,
         rewardTimes: times,
-        matchedProductIds: matchedProductIds(ctx, buyItems, p.id),
+        matchedProductIds: matchedProductIds(ctx, buyItems, p.id, rw),
         unitMode: p.unitMode,
       };
     }
@@ -764,11 +963,11 @@ function buildProgress(
   const buyItems = getBuyItems(rw);
   if (buyItems.length === 0 || rw.buyQuantity <= 0) return null;
 
-  const matched = matchedProductIds(ctx, buyItems, p.id);
+  const matched = matchedProductIds(ctx, buyItems, p.id, rw);
   if (matched.length === 0) return null;
 
   // carton: currentQuantity tính theo thùng (Σ gói/conversionValue).
-  const currentQuantity = sumBoughtQty(ctx, buyItems, p.id, p.unitMode);
+  const currentQuantity = sumBoughtQty(ctx, buyItems, p.id, p.unitMode, rw);
   const requiredQuantity = Number(rw.buyQuantity);
   const completedTimes = Math.floor(currentQuantity / requiredQuantity);
   const remainingToNextReward =
@@ -827,7 +1026,7 @@ export function evaluatePromotions(
     if (p.stackable) {
       const rw = p.rewards[0];
       const buyItems = getBuyItems(rw);
-      const matched = matchedProductIds(ctx, buyItems, p.id);
+      const matched = matchedProductIds(ctx, buyItems, p.id, rw);
       const r = computeReward(p, ctx, subtotal);
       if (!r) continue;
       results.push({
@@ -848,8 +1047,7 @@ export function evaluatePromotions(
         ctx.items
           .filter(
             (it) =>
-              itemEnabledForPromo(it, p.id) &&
-              buyItems.some((ref) => itemMatchesRef(it, ref)),
+              itemEnabledForPromo(it, p.id) && itemMatchesBuy(it, buyItems, rw),
           )
           .map((it) => it.productId),
       ),

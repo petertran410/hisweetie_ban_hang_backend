@@ -16,7 +16,10 @@ import {
   EnginePromotion,
   EngineContext,
   EngineItem,
+  EngineProductRef,
   evaluatePromotions,
+  isFilterRef,
+  refKey,
 } from './promotion-engine';
 import { INVOICE_STATUS } from '../invoices/dto/invoice-status.constants';
 import { ORDER_STATUS } from '../orders/dto/order-status.constants';
@@ -73,7 +76,7 @@ export class PromotionsService {
         priority: dto.priority ?? 0,
         stackable: dto.stackable ?? false,
         unitMode: dto.unitMode ?? 'unit',
-        deductPromoStock: dto.deductPromoStock ?? true,
+        ...this.promoStockFields(dto, 'all'),
         startDate: dto.startDate ? new Date(dto.startDate) : null,
         endDate: dto.endDate ? new Date(dto.endDate) : null,
         applyTimeFrom: dto.applyTimeFrom,
@@ -198,7 +201,7 @@ export class PromotionsService {
           priority: dto.priority,
           stackable: dto.stackable,
           unitMode: dto.unitMode,
-          deductPromoStock: dto.deductPromoStock,
+          ...this.promoStockFields(dto),
           startDate: dto.startDate ? new Date(dto.startDate) : undefined,
           endDate: dto.endDate ? new Date(dto.endDate) : undefined,
           applyTimeFrom: dto.applyTimeFrom,
@@ -264,20 +267,54 @@ export class PromotionsService {
     });
   }
 
-  /** Dựng các dòng promotion_products từ rewards (buyItems → role 'buy', rewardItems → role 'reward'). */
+  /**
+   * Nguồn trừ tồn → 2 cột promoStockMode + deductPromoStock (giữ đồng bộ cho
+   * client cũ). Client cũ chỉ gửi deductPromoStock: true → 'all', false → 'gift_only'.
+   * fallback: giá trị mặc định khi không gửi gì (create = 'all', update = giữ nguyên).
+   */
+  private promoStockFields(
+    dto: Partial<CreatePromotionDto>,
+    fallback?: string,
+  ): { promoStockMode?: string; deductPromoStock?: boolean } {
+    const mode =
+      dto.promoStockMode ??
+      (dto.deductPromoStock === true
+        ? 'all'
+        : dto.deductPromoStock === false
+          ? 'gift_only'
+          : fallback);
+    if (!mode) return {};
+    return { promoStockMode: mode, deductPromoStock: mode === 'all' };
+  }
+
+  /**
+   * Dựng các dòng promotion_products từ rewards:
+   * buyItems → role 'buy', rewardItems → role 'reward', excludeItems → role 'exclude'.
+   * Dòng bộ lọc (không productId) lưu categoryName + tradeMarkId + unitName (AND).
+   */
   private buildProductRows(rewards: any[]) {
     const rows: {
       role: string;
       productId: number | null;
       categoryName: string | null;
+      tradeMarkId: number | null;
+      unitName: string | null;
       rewardLimit: number | null;
     }[] = [];
+    const filterFields = (ref: any) =>
+      ref.productId
+        ? { categoryName: null, tradeMarkId: null, unitName: null }
+        : {
+            categoryName: ref.categoryName?.trim() || null,
+            tradeMarkId: ref.tradeMarkId ?? null,
+            unitName: ref.unitName?.trim() || null,
+          };
     for (const r of rewards) {
       for (const b of r.buyItems ?? []) {
         rows.push({
           role: 'buy',
           productId: b.productId ?? null,
-          categoryName: b.categoryName ?? null,
+          ...filterFields(b),
           rewardLimit: null,
         });
       }
@@ -285,11 +322,27 @@ export class PromotionsService {
         rows.push({
           role: 'reward',
           productId: y.productId ?? null,
-          categoryName: y.categoryName ?? null,
+          ...filterFields(y),
           rewardLimit:
             y.rewardLimit != null && y.rewardLimit !== ''
               ? Number(y.rewardLimit)
               : null,
+        });
+      }
+      // Loại trừ: SP cụ thể hoặc bộ lọc (nhóm/TH/đơn vị). Bỏ dòng trùng.
+      const seenExclude = new Set<string>();
+      for (const e of r.excludeItems ?? []) {
+        const pid = Number(e.productId) || null;
+        const fields = filterFields({ ...e, productId: pid });
+        const key = pid ? `p:${pid}` : refKey(fields);
+        if (!pid && !isFilterRef(fields)) continue;
+        if (seenExclude.has(key)) continue;
+        seenExclude.add(key);
+        rows.push({
+          role: 'exclude',
+          productId: pid,
+          ...fields,
+          rewardLimit: null,
         });
       }
     }
@@ -1182,14 +1235,30 @@ export class PromotionsService {
         .map((pp) => ({
           productId: pp.productId,
           categoryName: pp.categoryName,
+          tradeMarkId: pp.tradeMarkId,
+          unitName: pp.unitName,
         }));
       const rewardItems = p.products
         .filter((pp) => pp.role === 'reward')
         .map((pp) => ({
           productId: pp.productId,
           categoryName: pp.categoryName,
+          tradeMarkId: pp.tradeMarkId,
+          unitName: pp.unitName,
           rewardLimit: pp.rewardLimit != null ? Number(pp.rewardLimit) : null,
         }));
+      const excludeRows = p.products.filter((pp) => pp.role === 'exclude');
+      const excludeProductIds = excludeRows
+        .filter((pp) => pp.productId != null)
+        .map((pp) => pp.productId as number);
+      const excludeRefs = excludeRows
+        .filter((pp) => pp.productId == null)
+        .map((pp) => ({
+          categoryName: pp.categoryName,
+          tradeMarkId: pp.tradeMarkId,
+          unitName: pp.unitName,
+        }))
+        .filter((ref) => isFilterRef(ref));
       return {
         id: p.id,
         code: p.code,
@@ -1198,6 +1267,7 @@ export class PromotionsService {
         priority: p.priority,
         stackable: p.stackable,
         deductPromoStock: p.deductPromoStock,
+        promoStockMode: p.promoStockMode ?? 'all',
         unitMode: p.unitMode ?? 'unit',
         autoApply: p.autoApply,
         startDate: p.startDate,
@@ -1223,6 +1293,10 @@ export class PromotionsService {
           rewardValue: Number(r.rewardValue),
           buyItems: buyItems.length ? buyItems : undefined,
           rewardItems: rewardItems.length ? rewardItems : undefined,
+          excludeProductIds: excludeProductIds.length
+            ? excludeProductIds
+            : undefined,
+          excludeRefs: excludeRefs.length ? excludeRefs : undefined,
         })),
       };
     });
@@ -1236,57 +1310,59 @@ export class PromotionsService {
     items: EngineItem[],
     promotions: EnginePromotion[],
   ): Promise<EngineContext> {
-    // Tập hợp productId + categoryName cần biết
+    // Tập hợp productId cần biết + các ref bộ lọc (nhóm/TH/đơn vị) cần resolve.
     const productIds = new Set<number>();
-    const categoryNames = new Set<string>();
+    const filterRefs = new Map<string, EngineProductRef>();
+    // SP bị loại trừ theo từng ref — key ref dùng chung giữa các CT nên chỉ
+    // resolve SP thô ở đây; engine tự loại trừ theo excludeProductIds /
+    // excludeRefs của CT (bộ lọc loại trừ cũng được resolve vào refProductMap).
     items.forEach((it) => productIds.add(it.productId));
     promotions.forEach((p) =>
       p.rewards.forEach((r) => {
         if (r.buyProductId) productIds.add(r.buyProductId);
         if (r.rewardProductId) productIds.add(r.rewardProductId);
-        (r.buyItems ?? []).forEach((b) => {
-          if (b.productId) productIds.add(b.productId);
-          if (b.categoryName) categoryNames.add(b.categoryName);
-        });
-        (r.rewardItems ?? []).forEach((y) => {
-          if (y.productId) productIds.add(y.productId);
-          if (y.categoryName) categoryNames.add(y.categoryName);
+        (r.excludeProductIds ?? []).forEach((id) => productIds.add(id));
+        [
+          ...(r.buyItems ?? []),
+          ...(r.rewardItems ?? []),
+          ...(r.excludeRefs ?? []),
+        ].forEach((ref) => {
+          if (ref.productId) productIds.add(ref.productId);
+          else if (isFilterRef(ref)) filterRefs.set(refKey(ref), ref);
         });
       }),
     );
 
-    // Resolve các SP thuộc category (parent/middle/child name)
+    // Resolve SP thuộc từng ref bộ lọc (AND: nhóm 1 trong 3 cấp + TH + đơn vị).
+    // Đơn vị so khớp không phân biệt hoa thường (Prisma mode insensitive).
+    const refProductMap: Record<string, number[]> = {};
     const categoryProductMap: Record<string, number[]> = {};
-    if (categoryNames.size > 0) {
-      const catList = [...categoryNames];
-      const catProducts = await this.prisma.product.findMany({
-        where: {
-          isActive: true,
+    for (const [key, ref] of filterRefs) {
+      const and: any[] = [{ isActive: true }];
+      if (ref.categoryName) {
+        and.push({
           OR: [
-            { parentName: { in: catList } },
-            { middleName: { in: catList } },
-            { childName: { in: catList } },
+            { parentName: ref.categoryName },
+            { middleName: ref.categoryName },
+            { childName: ref.categoryName },
           ],
-        },
-        select: {
-          id: true,
-          name: true,
-          parentName: true,
-          middleName: true,
-          childName: true,
-        },
+        });
+      }
+      if (ref.tradeMarkId) and.push({ tradeMarkId: ref.tradeMarkId });
+      if (ref.unitName?.trim()) {
+        and.push({
+          unit: { equals: ref.unitName.trim(), mode: 'insensitive' },
+        });
+      }
+      const rows = await this.prisma.product.findMany({
+        where: { AND: and },
+        select: { id: true },
       });
-      for (const cp of catProducts) {
-        productIds.add(cp.id);
-        for (const name of catList) {
-          if (
-            cp.parentName === name ||
-            cp.middleName === name ||
-            cp.childName === name
-          ) {
-            (categoryProductMap[name] ||= []).push(cp.id);
-          }
-        }
+      refProductMap[key] = rows.map((r) => r.id);
+      rows.forEach((r) => productIds.add(r.id));
+      // Giữ map cũ theo tên nhóm cho ref chỉ có categoryName (tương thích).
+      if (ref.categoryName && !ref.tradeMarkId && !ref.unitName) {
+        categoryProductMap[ref.categoryName] = refProductMap[key];
       }
     }
     const ids = [...productIds];
@@ -1300,6 +1376,8 @@ export class PromotionsService {
         parentName: true,
         middleName: true,
         childName: true,
+        tradeMarkId: true,
+        unit: true,
         conversionValue: true,
       },
     });
@@ -1315,24 +1393,42 @@ export class PromotionsService {
       catMap[p.id] = p;
     });
 
-    // Tồn được phép khuyến mãi (promoQuantity) tại branch cho các productId.
-    // Quà KM chỉ được lấy từ bucket này, không phải tổng tồn onHand.
+    // Tồn tại branch cho các productId (cột cache Inventory — chỉ để hiển thị /
+    // cảnh báo; trừ kho thật đi qua sổ cái khi lưu HĐ).
+    // - stockMap: tồn khuyến mãi (promoQuantity) — quà của CT dùng tồn KM.
+    // - normalStockMap: hàng tốt = onHand − bục rách − cận date − KM — quà của
+    //   CT promoStockMode='none' (trừ tồn thường).
     const inventories = await this.prisma.inventory.findMany({
       where: { branchId, productId: { in: ids } },
-      select: { productId: true, promoQuantity: true },
+      select: {
+        productId: true,
+        onHand: true,
+        damagedQuantity: true,
+        nearExpiryQuantity: true,
+        promoQuantity: true,
+      },
     });
     const stockMap: Record<number, number> = {};
+    const normalStockMap: Record<number, number> = {};
     inventories.forEach((inv) => {
-      stockMap[inv.productId] = Number(inv.promoQuantity || 0);
+      const promo = Number(inv.promoQuantity || 0);
+      stockMap[inv.productId] = promo;
+      normalStockMap[inv.productId] =
+        Number(inv.onHand || 0) -
+        Number(inv.damagedQuantity || 0) -
+        Number(inv.nearExpiryQuantity || 0) -
+        promo;
     });
 
-    // Bổ sung category + conversionValue cho item trong giỏ (để engine match
-    // CATEGORY_DISCOUNT và quy đổi gói↔thùng khi unitMode=carton).
+    // Bổ sung category/TH/đơn vị + conversionValue cho item trong giỏ (để engine
+    // match bộ lọc và quy đổi gói↔thùng khi unitMode=carton).
     const enrichedItems: EngineItem[] = items.map((it) => ({
       ...it,
       parentName: catMap[it.productId]?.parentName ?? null,
       middleName: catMap[it.productId]?.middleName ?? null,
       childName: catMap[it.productId]?.childName ?? null,
+      tradeMarkId: catMap[it.productId]?.tradeMarkId ?? null,
+      unit: catMap[it.productId]?.unit ?? null,
       conversionValue: conversionValueMap[it.productId] ?? 1,
     }));
 
@@ -1365,10 +1461,12 @@ export class PromotionsService {
       now,
       items: enrichedItems,
       stockMap,
+      normalStockMap,
       productNameMap,
       productCodeMap,
       conversionValueMap,
       categoryProductMap,
+      refProductMap,
       rewardIssuedMap,
     };
   }
@@ -1409,6 +1507,22 @@ export class PromotionsService {
       throw new BadRequestException('Cần ít nhất 1 cấu hình phần thưởng');
 
     const rw = rewards[0];
+    // Dòng bộ lọc (không chọn SP cụ thể) phải có ít nhất 1 tiêu chí.
+    for (const ref of [
+      ...(rw.buyItems ?? []),
+      ...(rw.rewardItems ?? []),
+      ...(rw.excludeItems ?? []),
+    ]) {
+      if (ref.productId) continue;
+      if (
+        !ref.categoryName?.trim() &&
+        !ref.tradeMarkId &&
+        !ref.unitName?.trim()
+      )
+        throw new BadRequestException(
+          'Dòng nhóm hàng cần ít nhất 1 tiêu chí: nhóm hàng, thương hiệu hoặc đơn vị',
+        );
+    }
     const hasBuy = !!(
       rw.buyProductId ||
       rw.buyCategoryName ||

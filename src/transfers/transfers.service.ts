@@ -5,6 +5,7 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { Response } from 'express';
+import type { TransferDetail } from '@prisma/client';
 import * as ExcelJS from 'exceljs';
 import { PrismaService } from '../prisma/prisma.service';
 import {
@@ -16,6 +17,7 @@ import {
   TransferPlanningQueryDto,
   SaveTempQuantityDto,
   QuickCreateTransferDto,
+  TransferDetailDto,
 } from './dto';
 import { searchProductIds } from '../common/product-search.util';
 import { AuditLogsService } from '../audit-logs/audit-logs.service';
@@ -27,6 +29,13 @@ import {
 import { buildChanges } from '../audit-logs/audit-diff.utils';
 import { recalcOnHandForPairs } from '../common/inventory-onhand.util';
 import {
+  assertConditionAvailable,
+  ConditionDemandRow,
+  normalizeLotMonth,
+  recalcConditionBucketsForPairs,
+  writeConditionLogs,
+} from '../common/stock-condition-onhand.util';
+import {
   buildInventoryLogActor,
   buildInventoryLogBase,
   InventoryLogActor,
@@ -37,6 +46,55 @@ import {
   ORDER_STATUS,
 } from '../orders/dto/order-status.constants';
 import { USER_PUBLIC_SELECT } from '../common/user-select.util';
+
+/** Phần bục rách / cận date / KM nằm trong SL chuyển / SL nhận của 1 dòng. */
+interface TransferLineSplit {
+  damagedQuantity: number;
+  nearExpiryQuantity: number;
+  promoQuantity: number;
+  damagedReceived: number;
+  nearExpiryReceived: number;
+  promoReceived: number;
+  soldExpiryDate: Date | null;
+}
+
+interface TransferConditionLine extends TransferLineSplit {
+  productId: number;
+  productName?: string | null;
+  sendQuantity: number;
+  receivedQuantity: number;
+}
+
+const QTY_EPSILON = 1e-9;
+
+/** Nhu cầu hàng đúng loại của 1 dòng, theo phần chuyển hoặc phần nhận. */
+function splitDemandRows(
+  line: TransferConditionLine,
+  side: 'sent' | 'received',
+): ConditionDemandRow[] {
+  const base = { productId: line.productId, productName: line.productName };
+  const sent = side === 'sent';
+  return [
+    {
+      ...base,
+      conditionType: 'damaged',
+      soldExpiryDate: null,
+      quantity: sent ? line.damagedQuantity : line.damagedReceived,
+    },
+    {
+      ...base,
+      conditionType: 'near_expiry',
+      soldExpiryDate: line.soldExpiryDate,
+      quantity: sent ? line.nearExpiryQuantity : line.nearExpiryReceived,
+    },
+    {
+      ...base,
+      conditionType: 'promo',
+      soldExpiryDate: null,
+      quantity: sent ? line.promoQuantity : line.promoReceived,
+    },
+  ].filter((row) => row.quantity > QTY_EPSILON);
+}
 
 @Injectable()
 export class TransfersService {
@@ -683,7 +741,24 @@ export class TransfersService {
       }
 
       // Cho phép chuyển vượt quá tồn kho hiện có — tồn kho chi nhánh nguồn
-      // được phép âm (cộng dồn) theo yêu cầu nghiệp vụ.
+      // được phép âm (cộng dồn) theo yêu cầu nghiệp vụ. Riêng hàng bục rách /
+      // cận date / KM phải đủ đúng loại ở kho chuyển.
+      await this.assertTransferConditionStock({
+        transferId: null,
+        fromBranchId: dto.fromBranchId,
+        toBranchId: dto.toBranchId,
+        toBranchName: toBranch.name,
+        oldStatus: null,
+        newStatus: finalStatus,
+        oldLines: [],
+        newLines: dto.transferDetails.map((item) => ({
+          productId: item.productId,
+          productName: productMap.get(item.productId) || item.productCode,
+          sendQuantity: item.sendQuantity,
+          receivedQuantity: item.receivedQuantity || 0,
+          ...this.resolveLineSplit(item),
+        })),
+      });
     }
 
     const code = dto.code || (await this.generateTransferCode());
@@ -717,6 +792,7 @@ export class TransfersService {
             receivePrice: item.price,
             totalTransfer: item.sendQuantity * item.price,
             totalReceive: (item.receivedQuantity || 0) * item.price,
+            ...this.resolveLineSplit(item),
           })),
         },
       },
@@ -737,6 +813,7 @@ export class TransfersService {
       await this.decrementInventoryFromBranch(transfer.id, createLogActor);
       await this.incrementInventoryToBranch(transfer.id, createLogActor);
     }
+    await this.syncTransferConditionLogs(transfer.id, createLogActor);
 
     await this.auditLogsService.create({
       actionType: 'POST',
@@ -805,6 +882,28 @@ export class TransfersService {
       }
     }
 
+    const currentLines = currentTransfer.details.map((d) =>
+      this.lineFromDetail(d),
+    );
+    await this.assertTransferConditionStock({
+      transferId: id,
+      fromBranchId: dto.fromBranchId ?? currentTransfer.fromBranchId,
+      toBranchId: currentTransfer.toBranchId,
+      toBranchName: currentTransfer.toBranchName,
+      oldStatus: currentTransfer.status,
+      newStatus,
+      oldLines: currentLines,
+      newLines: dto.transferDetails
+        ? dto.transferDetails.map((item) => ({
+            productId: item.productId,
+            productName: item.productCode,
+            sendQuantity: item.sendQuantity,
+            receivedQuantity: item.receivedQuantity || 0,
+            ...this.resolveLineSplit(item, currentTransfer.details),
+          }))
+        : currentLines,
+    });
+
     const totalTransfer =
       dto.transferDetails?.reduce((sum, item) => {
         return sum + item.sendQuantity * item.price;
@@ -855,6 +954,8 @@ export class TransfersService {
               receivePrice: item.price,
               totalTransfer: item.sendQuantity * item.price,
               totalReceive: (item.receivedQuantity || 0) * item.price,
+              // Thiếu ô theo loại → giữ phân loại dòng cũ / chia SL nhận.
+              ...this.resolveLineSplit(item, currentTransfer.details),
             })),
           },
         }),
@@ -905,6 +1006,9 @@ export class TransfersService {
     } else if (oldStatus === 3 && newStatus === 2) {
       await this.decrementInventoryToBranch(id, updateLogActor);
     }
+    await this.syncTransferConditionLogs(id, updateLogActor, [
+      ...currentTransfer.details.map((d) => d.productId),
+    ]);
 
     if (userId) {
       const user = await this.prisma.user.findUnique({
@@ -950,7 +1054,19 @@ export class TransfersService {
   async remove(id: number, userId?: number) {
     const transfer = await this.findOne(id);
 
-    await this.prisma.transfer.delete({ where: { id } });
+    await this.prisma.$transaction(async (tx) => {
+      const condLogs = await tx.stockConditionLog.findMany({
+        where: { refType: 'transfer', refId: id },
+        select: { productId: true, branchId: true },
+      });
+      await tx.transfer.delete({ where: { id } });
+      if (condLogs.length > 0) {
+        await tx.stockConditionLog.deleteMany({
+          where: { refType: 'transfer', refId: id },
+        });
+        await recalcConditionBucketsForPairs(tx, condLogs);
+      }
+    });
 
     if (userId) {
       const user = await this.prisma.user.findUnique({
@@ -1390,6 +1506,275 @@ export class TransfersService {
       inventories.map((inv) => [inv.productId, Number(inv.cost) || 0]),
     );
     for (const d of missing) d.price = costMap.get(d.productId) ?? 0;
+  }
+
+  /**
+   * Phần bục rách / cận date / KM của 1 dòng gửi lên (nằm TRONG SL chuyển /
+   * SL nhận, phần còn lại là hàng thường):
+   * - Bỏ trống cả 3 ô chuyển → giữ phân loại + lô của dòng hiện có cùng SP.
+   * - Bỏ trống cả 3 ô nhận → chia SL nhận theo phần đã chuyển; nhận thiếu thì
+   *   coi như thiếu hàng thường trước.
+   */
+  private resolveLineSplit(
+    item: TransferDetailDto,
+    existing: TransferDetail[] = [],
+  ): TransferLineSplit {
+    const num = (v: unknown) => Number(v) || 0;
+    const old = existing.find((d) => d.productId === item.productId);
+    const label = item.productCode || `ID ${item.productId}`;
+    const sendQuantity = num(item.sendQuantity);
+    const receivedQuantity = num(item.receivedQuantity);
+
+    const sentGiven =
+      item.damagedQuantity !== undefined ||
+      item.nearExpiryQuantity !== undefined ||
+      item.promoQuantity !== undefined;
+    const sent = sentGiven
+      ? {
+          damaged: num(item.damagedQuantity),
+          nearExpiry: num(item.nearExpiryQuantity),
+          promo: num(item.promoQuantity),
+        }
+      : {
+          damaged: num(old?.damagedQuantity),
+          nearExpiry: num(old?.nearExpiryQuantity),
+          promo: num(old?.promoQuantity),
+        };
+    const sentTotal = sent.damaged + sent.nearExpiry + sent.promo;
+    if (sentTotal > sendQuantity + QTY_EPSILON) {
+      throw new BadRequestException(
+        `${label}: hàng bục rách + cận date + KM (${sentTotal}) vượt SL chuyển (${sendQuantity})`,
+      );
+    }
+
+    const receivedGiven =
+      item.damagedReceived !== undefined ||
+      item.nearExpiryReceived !== undefined ||
+      item.promoReceived !== undefined;
+    let received: typeof sent;
+    if (receivedGiven) {
+      received = {
+        damaged: num(item.damagedReceived),
+        nearExpiry: num(item.nearExpiryReceived),
+        promo: num(item.promoReceived),
+      };
+    } else {
+      let left = receivedQuantity;
+      const take = (qty: number) => {
+        const got = Math.max(0, Math.min(qty, left));
+        left -= got;
+        return got;
+      };
+      received = {
+        damaged: take(sent.damaged),
+        nearExpiry: take(sent.nearExpiry),
+        promo: take(sent.promo),
+      };
+    }
+    const receivedTotal =
+      received.damaged + received.nearExpiry + received.promo;
+    if (receivedTotal > receivedQuantity + QTY_EPSILON) {
+      throw new BadRequestException(
+        `${label}: hàng bục rách + cận date + KM nhận (${receivedTotal}) vượt SL nhận (${receivedQuantity})`,
+      );
+    }
+
+    const hasNearExpiry = sent.nearExpiry > 0 || received.nearExpiry > 0;
+    return {
+      damagedQuantity: sent.damaged,
+      nearExpiryQuantity: sent.nearExpiry,
+      promoQuantity: sent.promo,
+      damagedReceived: received.damaged,
+      nearExpiryReceived: received.nearExpiry,
+      promoReceived: received.promo,
+      soldExpiryDate: !hasNearExpiry
+        ? null
+        : sentGiven
+          ? normalizeLotMonth(item.soldExpiryDate)
+          : (old?.soldExpiryDate ?? null),
+    };
+  }
+
+  /** Dòng đã lưu → số lượng (Decimal → number) để kiểm tồn theo loại. */
+  private lineFromDetail(d: TransferDetail): TransferConditionLine {
+    return {
+      productId: d.productId,
+      productName: d.productName,
+      sendQuantity: Number(d.sendQuantity),
+      receivedQuantity: Number(d.receivedQuantity),
+      damagedQuantity: Number(d.damagedQuantity),
+      nearExpiryQuantity: Number(d.nearExpiryQuantity),
+      promoQuantity: Number(d.promoQuantity),
+      damagedReceived: Number(d.damagedReceived),
+      nearExpiryReceived: Number(d.nearExpiryReceived),
+      promoReceived: Number(d.promoReceived),
+      soldExpiryDate: d.soldExpiryDate,
+    };
+  }
+
+  /**
+   * Chặn TRƯỚC khi đổi kho nếu thiếu hàng đúng loại (bục rách / cận date / KM):
+   * - Trạng thái mới 2/3: kho chuyển phải đủ (đang chuyển theo SL chuyển, đã
+   *   nhận theo SL nhận), không tính phần sổ của chính phiếu.
+   * - Đang "đã nhận" mà lùi/hủy: kho nhận phải còn đủ hàng đúng loại đã nhận.
+   * Hàng thường không kiểm (tồn âm hợp lệ — bán/chuyển trước chờ hàng).
+   */
+  private async assertTransferConditionStock(params: {
+    transferId: number | null;
+    fromBranchId: number;
+    toBranchId: number;
+    toBranchName?: string | null;
+    oldStatus: number | null;
+    newStatus: number;
+    oldLines: TransferConditionLine[];
+    newLines: TransferConditionLine[];
+  }): Promise<void> {
+    const { transferId, oldStatus, newStatus } = params;
+
+    if (newStatus === 2 || newStatus === 3) {
+      const rows = params.newLines.flatMap((l) =>
+        splitDemandRows(l, newStatus === 2 ? 'sent' : 'received'),
+      );
+      await assertConditionAvailable(this.prisma, params.fromBranchId, rows, {
+        excludeRef: transferId
+          ? { refType: 'transfer', refId: transferId }
+          : undefined,
+        errorFactory: (m) =>
+          new BadRequestException(`Kho chuyển không đủ hàng: ${m}`),
+      });
+    }
+
+    if (oldStatus === 3) {
+      // Phần hàng đúng loại kho nhận phải nhả ra: toàn bộ khi bỏ nhận/hủy,
+      // hoặc phần giảm khi vẫn "đã nhận" mà sửa SL nhận / đổi lô.
+      const rows = params.oldLines.flatMap((old) => {
+        const kept =
+          newStatus === 3
+            ? params.newLines.find((n) => n.productId === old.productId)
+            : undefined;
+        const sameLot =
+          !!kept &&
+          (normalizeLotMonth(kept.soldExpiryDate)?.getTime() ?? 0) ===
+            (normalizeLotMonth(old.soldExpiryDate)?.getTime() ?? 0);
+        return splitDemandRows(
+          {
+            ...old,
+            damagedReceived: old.damagedReceived - (kept?.damagedReceived ?? 0),
+            nearExpiryReceived:
+              old.nearExpiryReceived -
+              (sameLot ? (kept?.nearExpiryReceived ?? 0) : 0),
+            promoReceived: old.promoReceived - (kept?.promoReceived ?? 0),
+          },
+          'received',
+        );
+      });
+      await assertConditionAvailable(this.prisma, params.toBranchId, rows, {
+        errorFactory: (m) =>
+          new BadRequestException(
+            `Không thể bỏ nhận / giảm SL nhận / hủy: kho nhận ${params.toBranchName || ''} ${m} — hàng loại này đã được bán/xuất sau khi nhận.`,
+          ),
+      });
+    }
+  }
+
+  /**
+   * Ghi lại sổ tồn loại (bục rách / cận date / KM) của phiếu theo TRẠNG THÁI
+   * hiện tại — idempotent, gọi sau mọi thao tác đổi kho:
+   *   2 (đang chuyển): kho chuyển −SL chuyển.
+   *   3 (đã nhận): kho chuyển −SL nhận, kho nhận +SL nhận (cùng lô). Thiếu
+   *     → tự trả về kho chuyển; dư → tự trừ thêm kho chuyển (khớp onHand).
+   *   1 (nháp): không có sổ. 4 (hủy): giữ nguyên, finder tự loại.
+   * Chỉ dòng có loại khác "thường" mới sinh sổ.
+   */
+  private async syncTransferConditionLogs(
+    transferId: number,
+    actor?: InventoryLogActor,
+    extraProductIds: number[] = [],
+  ): Promise<void> {
+    await this.prisma.$transaction(async (tx) => {
+      const transfer = await tx.transfer.findUnique({
+        where: { id: transferId },
+        include: { details: true },
+      });
+      if (!transfer || transfer.status === 4) return;
+
+      const oldLogs = await tx.stockConditionLog.findMany({
+        where: { refType: 'transfer', refId: transferId },
+        select: { productId: true, branchId: true },
+      });
+      if (oldLogs.length > 0) {
+        await tx.stockConditionLog.deleteMany({
+          where: { refType: 'transfer', refId: transferId },
+        });
+      }
+
+      for (const d of transfer.details) {
+        const line = this.lineFromDetail(d);
+        const qty =
+          transfer.status === 2
+            ? {
+                damaged: line.damagedQuantity,
+                nearExpiry: line.nearExpiryQuantity,
+                promo: line.promoQuantity,
+              }
+            : transfer.status === 3
+              ? {
+                  damaged: line.damagedReceived,
+                  nearExpiry: line.nearExpiryReceived,
+                  promo: line.promoReceived,
+                }
+              : null;
+        if (!qty || !(qty.damaged > 0 || qty.nearExpiry > 0 || qty.promo > 0))
+          continue;
+        const amounts = (sign: number) => ({
+          damaged: sign * qty.damaged,
+          nearExpiry: sign * qty.nearExpiry,
+          promo: sign * qty.promo,
+          nearExpiryDate: qty.nearExpiry > 0 ? d.soldExpiryDate : null,
+        });
+        const base = {
+          productId: d.productId,
+          productCode: d.productCode,
+          productName: d.productName,
+          refCode: transfer.code,
+          refType: 'transfer',
+          refId: transfer.id,
+          costPrice: Number(d.sendPrice),
+          createdByName: actor?.userName ?? null,
+        };
+        await writeConditionLogs(tx, {
+          ...base,
+          branchId: transfer.fromBranchId,
+          branchName: transfer.fromBranchName,
+          transactionType: 'TRANSFER_OUT',
+          transactionDate:
+            transfer.transferredDate ?? transfer.receivedDate ?? new Date(),
+          ...amounts(-1),
+        });
+        if (transfer.status === 3) {
+          await writeConditionLogs(tx, {
+            ...base,
+            branchId: transfer.toBranchId,
+            branchName: transfer.toBranchName,
+            transactionType: 'TRANSFER_IN',
+            transactionDate: transfer.receivedDate ?? new Date(),
+            ...amounts(1),
+          });
+        }
+      }
+
+      const productIds = new Set<number>([
+        ...transfer.details.map((d) => d.productId),
+        ...extraProductIds,
+      ]);
+      await recalcConditionBucketsForPairs(tx, [
+        ...oldLogs,
+        ...[...productIds].flatMap((productId) => [
+          { productId, branchId: transfer.fromBranchId },
+          { productId, branchId: transfer.toBranchId },
+        ]),
+      ]);
+    });
   }
 
   private async generateTransferCode(db: any = this.prisma): Promise<string> {
@@ -2087,6 +2472,19 @@ export class TransfersService {
       throw new BadRequestException('Phiếu chuyển hàng đã bị hủy');
     }
 
+    if (transfer.status === 3) {
+      await this.assertTransferConditionStock({
+        transferId: id,
+        fromBranchId: transfer.fromBranchId,
+        toBranchId: transfer.toBranchId,
+        toBranchName: transfer.toBranchName,
+        oldStatus: 3,
+        newStatus: 4,
+        oldLines: transfer.details.map((d) => this.lineFromDetail(d)),
+        newLines: [],
+      });
+    }
+
     if (transfer.status === 1) {
       await this.prisma.transfer.update({
         where: { id },
@@ -2359,7 +2757,7 @@ export class TransfersService {
 
       // NGUỒN CHÂN LÝ: phiếu đã hủy (status=4) → mọi log transfer thành
       // inactive → recalc loại sạch tác động transfer khỏi cả 2 chi nhánh.
-      await recalcOnHandForPairs(tx, [
+      const cancelPairs = [
         ...transfer.details.map((d) => ({
           productId: d.productId,
           branchId: transfer.fromBranchId,
@@ -2368,7 +2766,10 @@ export class TransfersService {
           productId: d.productId,
           branchId: transfer.toBranchId,
         })),
-      ]);
+      ];
+      await recalcOnHandForPairs(tx, cancelPairs);
+      // Sổ tồn loại (bục rách / cận date / KM) của phiếu cũng thành inactive.
+      await recalcConditionBucketsForPairs(tx, cancelPairs);
     });
 
     if (userId) {

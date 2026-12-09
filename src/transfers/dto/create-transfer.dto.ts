@@ -6,6 +6,8 @@ import {
   ValidateNested,
   IsNumber,
   IsBoolean,
+  IsDateString,
+  Min,
 } from 'class-validator';
 import { Type } from 'class-transformer';
 
@@ -28,6 +30,44 @@ export class TransferDetailDto {
   @IsNumber()
   @IsOptional()
   price: number;
+
+  // Phần hàng bục rách / cận date / KM nằm TRONG sendQuantity /
+  // receivedQuantity (phần còn lại là hàng thường). Bỏ trống cả 6 khi sửa →
+  // giữ phân loại của dòng hiện có.
+  @IsOptional()
+  @IsNumber()
+  @Min(0)
+  damagedQuantity?: number;
+
+  @IsOptional()
+  @IsNumber()
+  @Min(0)
+  nearExpiryQuantity?: number;
+
+  @IsOptional()
+  @IsNumber()
+  @Min(0)
+  promoQuantity?: number;
+
+  @IsOptional()
+  @IsNumber()
+  @Min(0)
+  damagedReceived?: number;
+
+  @IsOptional()
+  @IsNumber()
+  @Min(0)
+  nearExpiryReceived?: number;
+
+  @IsOptional()
+  @IsNumber()
+  @Min(0)
+  promoReceived?: number;
+
+  // Lô NSX của phần cận date (null = chưa xác định NSX).
+  @IsOptional()
+  @IsDateString()
+  soldExpiryDate?: string | null;
 }
 
 export class CreateTransferDto {
