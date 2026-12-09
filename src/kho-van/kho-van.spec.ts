@@ -78,6 +78,13 @@ describe('KhoVanService — chi nhánh được xem', () => {
     await expect(
       svc.overview({ id: 9 }, { from: '2026-01-01', to: '2026-12-07' }),
     ).rejects.toBeInstanceOf(BadRequestException);
+    // thời gian tạo phiếu phải đủ cả 2 ngày
+    await expect(
+      svc.packing(
+        { id: 9 },
+        { from: '2026-12-01', to: '2026-12-07', slipFrom: '2026-12-07' },
+      ),
+    ).rejects.toBeInstanceOf(BadRequestException);
     const none = make({});
     await expect(
       none.svc.packing({ id: 9 }, { from: '2026-12-01', to: '2026-12-07' }),
