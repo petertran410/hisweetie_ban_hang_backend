@@ -48,6 +48,10 @@ import {
   fundCashSourceLabel,
 } from './internal-fund-template.registry';
 import {
+  loadCheckedPendingExpenses,
+  pendingByDay,
+} from './checked-pending-expenses';
+import {
   FUND_EXPORT_SELECT,
   fundExportColumns,
   writeFundExport,
@@ -475,23 +479,63 @@ export class InternalFundService {
     const date =
       query.fromDate ||
       new Date(Date.now() + 7 * 3600000).toISOString().slice(0, 10);
+    const day = fundDateKey(date);
+    const pending = await loadCheckedPendingExpenses(this.prisma, branches);
     const result: Array<{
       branchId: number;
       opening: string;
       receipt: string;
       expense: string;
       closing: string;
+      /** Phiếu đã đồng kiểm chưa ghi quỹ của ngày này. */
+      pendingExpense: string;
+      pendingEntries: Array<{
+        id: number;
+        code: string;
+        category: string;
+        amount: string;
+        description: string | null;
+      }>;
+      /** Số quỹ nếu mọi phiếu đã đồng kiểm được ghi (sau khi Approval duyệt). */
+      checkedOpening: string;
+      checkedExpense: string;
+      checkedClosing: string;
     }> = [];
     for (const branchId of branches) {
       const summary = await this.prisma.$transaction((tx) =>
         this.ledger.balance(tx, branchId, date),
       );
+      const mine = pending.filter((row) => row.branchId === branchId);
+      const today = mine.filter((row) => row.day === day);
+      const sum = (rows: typeof mine) =>
+        rows.reduce(
+          (total, row) => total.plus(row.amount),
+          new Prisma.Decimal(0),
+        );
+      const pendingBefore = sum(mine.filter((row) => row.day < day));
+      const pendingToday = sum(today);
+      const checkedOpening = summary.opening.minus(pendingBefore);
+      const checkedExpense = summary.expense.plus(pendingToday);
       result.push({
         branchId,
         opening: summary.opening.toString(),
         receipt: summary.receipt.toString(),
         expense: summary.expense.toString(),
         closing: summary.closing.toString(),
+        pendingExpense: pendingToday.toString(),
+        pendingEntries: today.map((row) => ({
+          id: row.id,
+          code: row.code,
+          category: row.category,
+          amount: row.amount.toString(),
+          description: row.description,
+        })),
+        checkedOpening: checkedOpening.toString(),
+        checkedExpense: checkedExpense.toString(),
+        checkedClosing: checkedOpening
+          .plus(summary.receipt)
+          .minus(checkedExpense)
+          .toString(),
       });
     }
     return result;
@@ -1386,7 +1430,7 @@ export class InternalFundService {
     const page = query.page || 1;
     const limit = Math.min(query.limit || 30, 100);
     if (!branches.length) return { data: [], total: 0, page, limit };
-    const [sums, closings] = await Promise.all([
+    const [sums, closings, pending] = await Promise.all([
       this.prisma.$queryRaw<
         Array<{
           branchId: number;
@@ -1405,11 +1449,15 @@ export class InternalFundService {
       this.prisma.internalFundDailyClosing.findMany({
         where: { branchId: { in: branches } },
       }),
+      loadCheckedPendingExpenses(this.prisma, branches),
     ]);
     const zero = new Prisma.Decimal(0);
     const from = query.fromDate ? fundDateKey(query.fromDate) : null;
     const to = query.toDate ? fundDateKey(query.toDate) : null;
     const rows: Array<Record<string, unknown> & { closingDate: string }> = [];
+    // Giống bảng chốt sổ cũ: chỉ so số cuối kỳ.
+    const statusOf = (actual: Prisma.Decimal | null, system: Prisma.Decimal) =>
+      !actual ? 'PENDING' : actual.equals(system) ? 'MATCHED' : 'MISMATCHED';
     for (const branchId of branches) {
       const moves = new Map(
         sums
@@ -1421,13 +1469,22 @@ export class InternalFundService {
           .filter((row) => row.branchId === branchId)
           .map((row) => [row.closingDate.toISOString().slice(0, 10), row]),
       );
-      const days = [...new Set([...moves.keys(), ...saved.keys()])].sort();
+      const waiting = pendingByDay(pending, branchId);
+      const days = [
+        ...new Set([...moves.keys(), ...saved.keys(), ...waiting.keys()]),
+      ].sort();
       let balance = zero;
+      // Số dư nếu mọi phiếu đã đồng kiểm được ghi quỹ (sau khi Approval duyệt).
+      let checkedBalance = zero;
       for (const day of days) {
         const opening = balance;
+        const checkedOpening = checkedBalance;
         const receipt = new Prisma.Decimal(moves.get(day)?.receipt ?? 0);
         const expense = new Prisma.Decimal(moves.get(day)?.expense ?? 0);
+        const pendingExpense = waiting.get(day) ?? zero;
+        const checkedExpense = expense.plus(pendingExpense);
         balance = opening.plus(receipt).minus(expense);
+        checkedBalance = checkedOpening.plus(receipt).minus(checkedExpense);
         const closing = saved.get(day);
         // Ngày chỉ có giao dịch mà chưa ai tạo chốt sổ thì không hiện.
         if (!closing || (from && day < from) || (to && day > to)) continue;
@@ -1440,16 +1497,17 @@ export class InternalFundService {
           systemReceipt: receipt,
           systemExpense: expense,
           systemClosingBalance: balance,
+          checkedPendingExpense: pendingExpense,
+          checkedOpeningBalance: checkedOpening,
+          checkedReceipt: receipt,
+          checkedExpense,
+          checkedClosingBalance: checkedBalance,
           actualOpeningBalance: closing.actualOpeningBalance,
           actualReceipt: closing.actualReceipt,
           actualExpense: closing.actualExpense,
           actualClosingBalance: actualClosing,
-          // Giống bảng chốt sổ cũ: chỉ so số cuối kỳ.
-          reconciliationStatus: !actualClosing
-            ? 'PENDING'
-            : actualClosing.equals(balance)
-              ? 'MATCHED'
-              : 'MISMATCHED',
+          reconciliationStatus: statusOf(actualClosing, balance),
+          checkedStatus: statusOf(actualClosing, checkedBalance),
           notes: closing.notes,
           closedBy: closing.closedBy,
           closedAt: closing.closedAt,

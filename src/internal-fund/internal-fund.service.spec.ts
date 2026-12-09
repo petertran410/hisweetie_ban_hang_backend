@@ -81,6 +81,8 @@ function fixture(options: { auditLedger?: boolean } = {}) {
     },
     internalFinanceEntry: {
       findUnique: jest.fn(async () => entry),
+      // Phiếu đã đồng kiểm chưa ghi quỹ (chốt sổ "Theo đồng kiểm").
+      findMany: jest.fn().mockResolvedValue([]),
       update: jest.fn(async ({ data }: any) => Object.assign(entry, data)),
     },
     internalFundTransfer: {
@@ -1055,6 +1057,155 @@ describe('Internal fund ledger', () => {
     });
     expect(String(result.data[0].systemOpeningBalance)).toBe('1000');
     expect(String(result.data[0].systemClosingBalance)).toBe('1120');
+    // Không có phiếu chờ duyệt: số theo đồng kiểm bằng số hệ thống.
+    expect(String(result.data[0].checkedClosingBalance)).toBe('1120');
+    expect(result.data[0].checkedStatus).toBe('MISMATCHED');
+  });
+
+  // Phiếu đủ hai tick nhưng Approval tuần chưa duyệt: quỹ chưa trừ.
+  const pendingEntries = [
+    {
+      id: 21,
+      code: 'TCNB-CHI-HN-21',
+      branchId: 6,
+      category: 'DELIVERY_FEE',
+      amount: new Prisma.Decimal(5),
+      occurredAt: fundDayStart('2026-11-20'),
+      description: 'Ship ngày 20',
+      sourceSnapshot: null,
+    },
+    {
+      id: 22,
+      code: 'TCNB-CHI-HN-22',
+      branchId: 6,
+      category: 'OTHER_EXPENSE',
+      amount: new Prisma.Decimal(15),
+      occurredAt: new Date('2026-11-21T10:00:00+07:00'),
+      description: 'Chi ngày 21',
+      sourceSnapshot: null,
+    },
+    // Phiếu xăng Kho HN trừ tiền ứng: duyệt xong cũng không trừ quỹ.
+    {
+      id: 23,
+      code: 'TCNB-CHI-HN-23',
+      branchId: 6,
+      category: 'FUEL',
+      amount: new Prisma.Decimal(999),
+      occurredAt: new Date('2026-11-21T09:00:00+07:00'),
+      description: 'Xăng',
+      sourceSnapshot: null,
+    },
+    // Đã trừ trên sổ quỹ Lark: không trừ lần hai.
+    {
+      id: 24,
+      code: 'TCNB-CHI-HN-24',
+      branchId: 6,
+      category: 'OTHER_EXPENSE',
+      amount: new Prisma.Decimal(888),
+      occurredAt: fundDayStart('2026-11-21'),
+      description: 'Đã trừ trên Lark',
+      sourceSnapshot: { larkLedgerRecorded: true },
+    },
+    // Trước mốc quỹ lên POS (14/10): Approval ghi vào ngày mốc.
+    {
+      id: 25,
+      code: 'TCNB-CHI-HN-25',
+      branchId: 6,
+      category: 'OTHER_EXPENSE',
+      amount: new Prisma.Decimal(2),
+      occurredAt: fundDayStart('2026-10-01'),
+      description: 'Phiếu cũ',
+      sourceSnapshot: null,
+    },
+  ];
+
+  it('adds a "checked" view that counts co-checked expenses still waiting for weekly approval', async () => {
+    const f = fixture();
+    (f.prisma as any).$queryRaw = jest.fn().mockResolvedValue([
+      { branchId: 6, day: '2026-11-20', receipt: 1000, expense: 0 },
+      { branchId: 6, day: '2026-11-21', receipt: 150, expense: 30 },
+    ]);
+    f.prisma.internalFinanceEntry.findMany.mockResolvedValue(pendingEntries);
+    f.prisma.internalFundDailyClosing.findMany.mockResolvedValue([
+      {
+        id: 3,
+        branchId: 6,
+        closingDate: new Date('2026-11-21T00:00:00Z'),
+        actualOpeningBalance: new Prisma.Decimal(993),
+        actualReceipt: new Prisma.Decimal(150),
+        actualExpense: new Prisma.Decimal(45),
+        actualClosingBalance: new Prisma.Decimal(1098),
+        notes: null,
+        closedBy: 7,
+        closedAt: new Date(),
+      },
+    ]);
+    const result = await f.service.listDailyClosings(
+      { branchId: 6, page: 1, limit: 30 },
+      { id: 7 },
+    );
+    const where = f.prisma.internalFinanceEntry.findMany.mock.calls[0][0].where;
+    expect(where).toMatchObject({
+      branchId: { in: [6] },
+      direction: 'EXPENSE',
+      managerReviewedAt: { not: null },
+      accountantReviewedAt: { not: null },
+      cashIssued: false,
+      cashFlowId: null,
+      fundTransaction: null,
+    });
+    // Ngày mốc 14/10 chỉ có phiếu chờ duyệt, chưa ai chốt sổ: không hiện.
+    expect(result.total).toBe(1);
+    const row = result.data[0];
+    // Hệ thống (chỉ phiếu đã ghi quỹ): 1000 + 150 − 30 = 1120 → lệch.
+    expect(String(row.systemClosingBalance)).toBe('1120');
+    expect(row.reconciliationStatus).toBe('MISMATCHED');
+    // Theo đồng kiểm: trừ 2 (mốc 14/10), 5 (ngày 20), 15 (ngày 21) → khớp.
+    expect(String(row.checkedPendingExpense)).toBe('15');
+    expect(String(row.checkedOpeningBalance)).toBe('993');
+    expect(String(row.checkedExpense)).toBe('45');
+    expect(String(row.checkedClosingBalance)).toBe('1098');
+    expect(row.checkedStatus).toBe('MATCHED');
+  });
+
+  it('returns the checked numbers and the waiting vouchers of the day in summary', async () => {
+    const f = fixture();
+    f.prisma.internalFundTransaction.groupBy.mockResolvedValue([
+      {
+        transactionType: 'RECEIPT',
+        _sum: { amount: new Prisma.Decimal(1000) },
+      },
+    ]);
+    f.prisma.internalFundTransaction.findMany.mockResolvedValue([
+      {
+        id: 1,
+        transactionType: 'RECEIPT',
+        amount: new Prisma.Decimal(150),
+        occurredAt: fundDayStart('2026-11-21'),
+      },
+      {
+        id: 2,
+        transactionType: 'EXPENSE',
+        amount: new Prisma.Decimal(30),
+        occurredAt: fundDayStart('2026-11-21'),
+      },
+    ]);
+    f.prisma.internalFinanceEntry.findMany.mockResolvedValue(pendingEntries);
+    const [summary] = await f.service.summary(
+      { branchId: 6, fromDate: '2026-11-21', page: 1, limit: 30 },
+      { id: 7 },
+    );
+    expect(summary).toMatchObject({
+      opening: '1000',
+      closing: '1120',
+      pendingExpense: '15',
+      checkedOpening: '993',
+      checkedExpense: '45',
+      checkedClosing: '1098',
+    });
+    expect(summary.pendingEntries.map((row) => row.code)).toEqual([
+      'TCNB-CHI-HN-22',
+    ]);
   });
 
   it('lists fund rows with their source voucher and finds them by voucher code', async () => {
