@@ -32,6 +32,12 @@ export const REWARD_TYPES = [
 // unit  = gói/đơn lẻ (hành vi cũ). carton = thùng (quy đổi theo conversionValue).
 export const UNIT_MODES = ['unit', 'carton'] as const;
 
+// Nguồn trừ tồn của CTKM sinh quà.
+// all       = hàng X + quà Y trừ tồn khuyến mãi (PROMO bucket)
+// gift_only = chỉ quà Y trừ tồn khuyến mãi, hàng X trừ tồn thường
+// none      = tất cả trừ tồn thường (không dùng tồn khuyến mãi)
+export const PROMO_STOCK_MODES = ['all', 'gift_only', 'none'] as const;
+
 export class PromotionProductRefDto {
   @IsOptional()
   @IsInt()
@@ -46,6 +52,36 @@ export class PromotionProductRefDto {
   @IsNumber()
   @Min(0)
   rewardLimit?: number;
+
+  // Tiêu chí lọc bổ sung (AND với categoryName) khi không chọn SP cụ thể.
+  @IsOptional()
+  @IsInt()
+  tradeMarkId?: number;
+
+  // Đơn vị cơ bản (Product.unit) — "dạng đóng gói" (Túi, Chai…).
+  @IsOptional()
+  @IsString()
+  unitName?: string;
+}
+
+// Loại trừ: 1 SP cụ thể (productId) HOẶC 1 bộ lọc nhóm/TH/đơn vị (AND), ví dụ
+// loại cả nhóm "Mẫu thử" khỏi điều kiện "Mứt · Lermao · Túi".
+export class PromotionExcludeItemDto {
+  @IsOptional()
+  @IsInt()
+  productId?: number;
+
+  @IsOptional()
+  @IsString()
+  categoryName?: string;
+
+  @IsOptional()
+  @IsInt()
+  tradeMarkId?: number;
+
+  @IsOptional()
+  @IsString()
+  unitName?: string;
 }
 
 export class CreatePromotionRewardDto {
@@ -92,6 +128,13 @@ export class CreatePromotionRewardDto {
   @ValidateNested({ each: true })
   @Type(() => PromotionProductRefDto)
   rewardItems?: PromotionProductRefDto[];
+
+  // SP / nhóm hàng loại trừ khỏi mọi nhóm hàng/bộ lọc của CT (cả X lẫn Y).
+  @IsOptional()
+  @IsArray()
+  @ValidateNested({ each: true })
+  @Type(() => PromotionExcludeItemDto)
+  excludeItems?: PromotionExcludeItemDto[];
 }
 
 export class CreatePromotionDto {
@@ -127,11 +170,17 @@ export class CreatePromotionDto {
   @IsIn(UNIT_MODES as unknown as string[])
   unitMode?: string;
 
-  // Chỉ áp dụng cho BUY_X_GET_Y / BUY_N_GET_M_SAME: trừ cả hàng X và hàng
-  // tặng Y vào tồn kho khuyến mãi (promoQuantity). Mặc định bật.
+  // Cũ: tương đương promoStockMode 'all' (true) / 'gift_only' (false).
+  // Chỉ dùng khi client không gửi promoStockMode.
   @IsOptional()
   @IsBoolean()
   deductPromoStock?: boolean;
+
+  // Nguồn trừ tồn — xem PROMO_STOCK_MODES. Mặc định 'all'.
+  @IsOptional()
+  @IsString()
+  @IsIn(PROMO_STOCK_MODES as unknown as string[])
+  promoStockMode?: string;
 
   @IsOptional()
   @IsString()

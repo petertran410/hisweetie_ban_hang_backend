@@ -2031,7 +2031,14 @@ export class OrdersService {
         items: {
           include: {
             product: { include: { inventories: true } },
-            promotion: { select: { id: true, code: true, name: true } },
+            promotion: {
+              select: {
+                id: true,
+                code: true,
+                name: true,
+                promoStockMode: true,
+              },
+            },
           },
         },
         payments: true,

@@ -27,6 +27,28 @@ export const MAX_NOTES_LENGTH = 5000;
 export const MAX_CHUNK_BYTES = 8 * 1024 * 1024;
 /** Một file app (zip / dmg) tối đa. */
 export const MAX_RELEASE_FILE_BYTES = 200 * 1024 * 1024;
+/**
+ * Kênh báo bản mới cho Salo (`GET /salo-releases/events`, server-sent events).
+ * - Nhịp giữ kết nối: Cloudflare cắt phản hồi im lặng quá 100 giây.
+ * - Mỗi kết nối tự đóng sau một lúc để Salo mở lại bằng token mới, nên quyền bị thu hồi thì thôi nhận.
+ * - Đọc lại releases.json định kỳ (chỉ khi có Salo đang nghe) để thấy cả bản phát hành ở tiến trình khác
+ *   (blue/green dùng chung thư mục uploads).
+ */
+export const SALO_EVENTS_HEARTBEAT_MS = 20_000;
+export const SALO_EVENTS_LIFETIME_MS = 50 * 60_000;
+export const SALO_WATCH_INTERVAL_MS = 10_000;
+
+/** Bản mới nhất gửi cho Salo: Salo so `build` với CFBundleVersion của chính nó. Chưa có bản nào → build 0. */
+export interface SaloReleaseNotice {
+  version: string | null;
+  build: number;
+}
+
+/** Một sự kiện SSE: `data: {"type":"release","version":"1.4.2","build":1004002}` rồi dòng trống. */
+export function saloReleaseEvent(notice: SaloReleaseNotice): string {
+  return `data: ${JSON.stringify({ type: 'release', ...notice })}\n\n`;
+}
+
 /** File đang tải dở, trong thư mục bản phát hành (riêng tư như cả thư mục; tên bắt đầu bằng "." nên không bao giờ được phục vụ). */
 export const SALO_INCOMING_DIR = '.incoming';
 

@@ -33,6 +33,15 @@ export class BankAccountsController {
     return this.bankAccountsService.findAll();
   }
 
+  /**
+   * TK ngân hàng gắn với chính người gọi (Cài đặt › Sổ quỹ) + ảnh VietQR — "Gửi nhanh số tài khoản" của Salo.
+   * Không cần quyền như mã QR trên phiếu in bán hàng: chỉ trả TK của chính mình. Khai báo trước ':id'.
+   */
+  @Get('mine')
+  findMine(@Req() req: any) {
+    return this.bankAccountsService.findMine(req.user.id);
+  }
+
   @Get(':id')
   @RequirePermissions('bank_accounts:view')
   findOne(@Param('id') id: string) {

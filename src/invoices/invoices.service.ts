@@ -1610,7 +1610,14 @@ export class InvoicesService {
         details: {
           include: {
             product: { include: { inventories: true } },
-            promotion: { select: { id: true, code: true, name: true } },
+            promotion: {
+              select: {
+                id: true,
+                code: true,
+                name: true,
+                promoStockMode: true,
+              },
+            },
           },
         },
         payments: true,
@@ -2554,6 +2561,7 @@ export class InvoicesService {
             data: this.buildInventoryDeductData(item.quantity, condition, {
               isGift: !!(item.isGift || item.lineType === 'gift'),
               deductPromoStock: !!item.deductPromoStock,
+              promoBucket: item.promoBucket,
             }),
           });
           touchedProductIds.add(item.productId);
@@ -3192,6 +3200,12 @@ export class InvoicesService {
           },
         });
       }
+      // Sổ tồn loại: HĐ nguồn vừa hủy → log SALE_OUT của chúng thành inactive
+      // (bucket được hoàn). Chép sang HĐ đích để trừ lại đúng phần đó — nếu
+      // không, recalc bên dưới đè mất phần trừ cache ở trên và bucket bị thừa.
+      await this.copySaleConditionLogsToInvoice(tx, sourceInvoices, target, {
+        createdByName: buildInventoryLogBase(actor).createdByName,
+      });
 
       // Chuyển relation active theo từng document, rồi tạo duy nhất một row target.
       await tx.packingSlipInvoice.deleteMany({
@@ -3794,6 +3808,7 @@ export class InvoicesService {
             data: this.buildInventoryDeductData(item.quantity, condition, {
               isGift: !!(item.isGift || item.lineType === 'gift'),
               deductPromoStock: !!item.deductPromoStock,
+              promoBucket: item.promoBucket,
             }),
           });
           touchedProductIds.add(item.productId);
@@ -5231,6 +5246,7 @@ export class InvoicesService {
           data: this.buildInventoryDeductData(item.quantity, condition, {
             isGift: !!(item.isGift || item.lineType === 'gift'),
             deductPromoStock: !!item.deductPromoStock,
+            promoBucket: item.promoBucket,
           }),
         });
         touchedProductIds.add(item.productId);
@@ -6806,57 +6822,82 @@ export class InvoicesService {
   }
 
   /**
-   * Đánh dấu dòng X phải trừ vào bucket PROMO theo cấu hình CTKM.
-   * Dòng quà Y vốn đã trừ PROMO qua isGift; damaged/near_expiry không bị đổi.
+   * Quyết định từng dòng hàng có trừ vào bucket PROMO (tồn khuyến mãi) không,
+   * theo `Promotion.promoStockMode`:
+   * - 'all'       : dòng X (BUY_X_GET_Y / BUY_N_GET_M_SAME) + quà Y trừ PROMO.
+   * - 'gift_only' : chỉ quà Y trừ PROMO, dòng X trừ tồn thường.
+   * - 'none'      : mọi dòng trừ tồn thường (không đụng tồn KM).
+   * Quà thủ công (không promotionId) hoặc CT không còn → giữ hành vi cũ (PROMO).
+   * damaged/near_expiry luôn trừ bucket riêng của chúng, không bao giờ PROMO.
+   * Kết quả ghi vào `item.promoBucket` (+ `deductPromoStock` cho dòng X, giữ tương thích).
    */
   private async markPromoStockDeductionItems(
     tx: any,
     items: any[],
   ): Promise<any[]> {
+    const isNormal = (item: any) =>
+      (item.conditionType || 'normal') === 'normal';
+    const isGiftLine = (item: any) =>
+      !!(item.isGift || item.lineType === 'gift');
+
     const promotionIds = Array.from(
       new Set(
         items
-          .filter(
-            (item) =>
-              item.promotionId != null &&
-              (item.conditionType || 'normal') === 'normal',
-          )
+          .filter((item) => item.promotionId != null && isNormal(item))
           .map((item) => Number(item.promotionId)),
       ),
     ).filter((id) => Number.isInteger(id));
 
-    if (promotionIds.length === 0) return items;
-
-    const promotions = await tx.promotion.findMany({
-      where: {
-        id: { in: promotionIds },
-        type: { in: ['BUY_X_GET_Y', 'BUY_N_GET_M_SAME'] },
-        deductPromoStock: true,
-      },
-      select: { id: true },
-    });
-    const enabledIds = new Set(
-      promotions.map((promotion: any) => promotion.id),
+    const promotions = promotionIds.length
+      ? await tx.promotion.findMany({
+          where: { id: { in: promotionIds } },
+          select: { id: true, type: true, promoStockMode: true },
+        })
+      : [];
+    const promoById = new Map<number, { type: string; promoStockMode: string }>(
+      promotions.map((p: any) => [p.id, p]),
     );
+    const X_PROMO_TYPES = new Set(['BUY_X_GET_Y', 'BUY_N_GET_M_SAME']);
 
-    return items.map((item) => ({
-      ...item,
-      deductPromoStock:
-        (item.conditionType || 'normal') === 'normal' &&
-        item.promotionId != null &&
-        enabledIds.has(Number(item.promotionId)),
-    }));
+    return items.map((item) => {
+      if (!isNormal(item)) {
+        return { ...item, deductPromoStock: false, promoBucket: false };
+      }
+      const promo =
+        item.promotionId != null
+          ? promoById.get(Number(item.promotionId))
+          : undefined;
+      const mode = promo?.promoStockMode || 'all';
+
+      if (isGiftLine(item)) {
+        // Quà thủ công / CT không tìm thấy → PROMO như cũ.
+        const promoBucket = !promo || mode !== 'none';
+        return { ...item, deductPromoStock: false, promoBucket };
+      }
+
+      const xPromo =
+        !!promo &&
+        item.lineType !== 'discounted_buy' &&
+        X_PROMO_TYPES.has(promo.type) &&
+        mode === 'all';
+      return { ...item, deductPromoStock: xPromo, promoBucket: xPromo };
+    });
   }
 
   /**
    * Trừ kho khi xuất HĐ.
    * - conditionType damaged/near_expiry: trừ bucket tương ứng
-   * - isGift/deductPromoStock: trừ promoQuantity (cho phép âm)
+   * - promoBucket (đã tính bởi markPromoStockDeductionItems): trừ promoQuantity
+   *   (cho phép âm). Luồng chưa đánh dấu (undefined) → fallback isGift/deductPromoStock.
    */
   private buildInventoryDeductData(
     quantity: number,
     conditionType?: string,
-    opts?: { isGift?: boolean; deductPromoStock?: boolean },
+    opts?: {
+      isGift?: boolean;
+      deductPromoStock?: boolean;
+      promoBucket?: boolean;
+    },
   ): Record<string, any> {
     const data: Record<string, any> = {
       onHand: { decrement: quantity },
@@ -6866,7 +6907,9 @@ export class InvoicesService {
     } else if (conditionType === 'near_expiry') {
       data.nearExpiryQuantity = { decrement: quantity };
     }
-    if (opts?.isGift || opts?.deductPromoStock) {
+    const toPromo =
+      opts?.promoBucket ?? !!(opts?.isGift || opts?.deductPromoStock);
+    if (toPromo) {
       data.promoQuantity = { decrement: quantity };
     }
     return data;
@@ -6973,7 +7016,8 @@ export class InvoicesService {
     let bucket: string | null = null;
     if (item.conditionType === 'damaged') bucket = BUCKET_DAMAGED;
     else if (item.conditionType === 'near_expiry') bucket = BUCKET_NEAR_EXPIRY;
-    else if (isGift || item.deductPromoStock) bucket = BUCKET_PROMO;
+    else if (item.promoBucket ?? (isGift || item.deductPromoStock))
+      bucket = BUCKET_PROMO;
     if (!bucket) return;
 
     await tx.stockConditionLog.create({
@@ -6998,6 +7042,50 @@ export class InvoicesService {
         createdByName: params.createdByName ?? null,
       },
     });
+  }
+
+  /**
+   * Gộp HĐ: chép sổ tồn loại (bục rách / cận date / tồn KM) của các HĐ nguồn
+   * sang HĐ đích. HĐ nguồn bị hủy nên log của chúng thành inactive; bản chép
+   * trỏ HĐ đích trừ lại y hệt, nên gộp HĐ không làm đổi tồn loại.
+   *
+   * Chép nguyên log thay vì tính lại từ dòng hàng: giữ đúng lô cận date, giá
+   * vốn và quyết định trừ tồn KM lúc bán (CTKM có thể đã đổi nguồn trừ tồn).
+   * HĐ nguồn không có log (dữ liệu cũ) → không chép gì → tồn loại vẫn giữ nguyên.
+   */
+  private async copySaleConditionLogsToInvoice(
+    tx: Prisma.TransactionClient,
+    sourceInvoiceIds: number[],
+    target: { id: number; code: string; purchaseDate: Date },
+    opts: { createdByName?: string | null } = {},
+  ): Promise<number> {
+    if (sourceInvoiceIds.length === 0) return 0;
+    const logs = await tx.stockConditionLog.findMany({
+      where: { refType: 'invoice', refId: { in: sourceInvoiceIds } },
+      orderBy: { id: 'asc' },
+    });
+    if (logs.length === 0) return 0;
+    await tx.stockConditionLog.createMany({
+      data: logs.map((log) => ({
+        productId: log.productId,
+        productCode: log.productCode,
+        productName: log.productName,
+        branchId: log.branchId,
+        branchName: log.branchName,
+        bucket: log.bucket,
+        transactionType: log.transactionType,
+        refCode: target.code,
+        refType: 'invoice',
+        refId: target.id,
+        quantity: log.quantity,
+        expiryDate: log.expiryDate,
+        costPrice: log.costPrice,
+        note: log.note,
+        transactionDate: target.purchaseDate,
+        createdByName: opts.createdByName ?? log.createdByName,
+      })),
+    });
+    return logs.length;
   }
 
   private async buildInvoiceExportWhere(

@@ -18,8 +18,10 @@ import {
   SALO_INCOMING_DIR,
   SALO_MANIFEST_FILE,
   SALO_RELEASES_SUBDIR,
+  SALO_WATCH_INTERVAL_MS,
   SaloRelease,
   SaloReleaseDescriptor,
+  SaloReleaseNotice,
   buildAppcast,
   looksLikeDmg,
   looksLikeZip,
@@ -47,6 +49,11 @@ export class SaloReleasesService {
   readonly dir: string;
   /** Mỗi lần chỉ một bản được ghi (đọc → kiểm build → ghi file → ghi releases.json). */
   private publishing: Promise<unknown> = Promise.resolve();
+  /** Salo đang nghe /salo-releases/events trên tiến trình này. */
+  private readonly watchers = new Set<(notice: SaloReleaseNotice) => void>();
+  private watchTimer: NodeJS.Timeout | null = null;
+  /** Build đã báo gần nhất (undefined khi chưa có ai nghe). */
+  private announcedBuild: number | undefined;
 
   constructor(@Optional() @Inject(SALO_RELEASES_DIR) dir?: string) {
     this.dir = dir ?? join(process.cwd(), 'uploads', SALO_RELEASES_SUBDIR);
@@ -67,6 +74,70 @@ export class SaloReleasesService {
 
   async appcast(): Promise<string> {
     return buildAppcast(await this.list());
+  }
+
+  // MARK: Báo bản mới cho Salo
+
+  /**
+   * Gọi `listener` ngay với bản mới nhất, rồi mỗi khi có bản mới hơn: tức thì khi phát hành ở tiến trình này, chậm
+   * nhất SALO_WATCH_INTERVAL_MS khi phát hành ở tiến trình khác. Trả về hàm huỷ; hết người nghe thì thôi đọc file.
+   */
+  watchLatest(listener: (notice: SaloReleaseNotice) => void): () => void {
+    this.watchers.add(listener);
+    this.latestNotice()
+      .then((notice) => {
+        if (!this.watchers.has(listener)) return;
+        this.announcedBuild ??= notice.build;
+        listener(notice);
+      })
+      .catch((error: unknown) =>
+        this.logger.warn(`Không đọc được releases.json: ${String(error)}`),
+      );
+    if (!this.watchTimer) {
+      this.watchTimer = setInterval(
+        () => void this.announceIfNew(),
+        SALO_WATCH_INTERVAL_MS,
+      );
+      this.watchTimer.unref();
+    }
+    return () => {
+      this.watchers.delete(listener);
+      if (this.watchers.size === 0 && this.watchTimer) {
+        clearInterval(this.watchTimer);
+        this.watchTimer = null;
+        this.announcedBuild = undefined;
+      }
+    };
+  }
+
+  /** Có bản mới hơn bản đã báo → báo cho mọi Salo đang nghe. Không bao giờ ném lỗi. */
+  async announceIfNew(): Promise<void> {
+    if (this.watchers.size === 0) return;
+    let notice: SaloReleaseNotice;
+    try {
+      notice = await this.latestNotice();
+    } catch (error) {
+      this.logger.warn(`Không đọc được releases.json: ${String(error)}`);
+      return;
+    }
+    if (
+      this.announcedBuild !== undefined &&
+      notice.build <= this.announcedBuild
+    )
+      return;
+    this.announcedBuild = notice.build;
+    for (const listener of [...this.watchers]) {
+      try {
+        listener(notice);
+      } catch {
+        // Một kết nối hỏng không được chặn các máy khác.
+      }
+    }
+  }
+
+  private async latestNotice(): Promise<SaloReleaseNotice> {
+    const [latest] = await this.list();
+    return { version: latest?.version ?? null, build: latest?.build ?? 0 };
   }
 
   /** Đường dẫn file app (zip/dmg) để tải; tên lạ hoặc không có → 404. */
@@ -287,6 +358,8 @@ export class SaloReleasesService {
     this.logger.log(
       `Salo ${releaseLabel(release)} phát hành bởi ${release.uploadedBy?.name ?? '?'}`,
     );
+    // Các Salo đang mở hiện cửa sổ cập nhật ngay, không chờ lần kiểm tra 6 giờ.
+    await this.announceIfNew();
     return release;
   }
 

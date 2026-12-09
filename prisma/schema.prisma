@@ -2680,6 +2680,15 @@ model TransferDetail {
   receivePrice     Decimal  @default(0)
   totalTransfer    Decimal
   totalReceive     Decimal  @default(0)
+  /// Phần hàng theo loại trong SL chuyển / SL nhận (thường = tổng − 3 loại)
+  damagedQuantity    Decimal   @default(0)
+  nearExpiryQuantity Decimal   @default(0)
+  promoQuantity      Decimal   @default(0)
+  damagedReceived    Decimal   @default(0)
+  nearExpiryReceived Decimal   @default(0)
+  promoReceived      Decimal   @default(0)
+  /// Lô NSX của phần cận date (null = chưa xác định NSX)
+  soldExpiryDate     DateTime?
   createdAt        DateTime @default(now())
   updatedAt        DateTime @updatedAt
   product          Product  @relation(fields: [productId], references: [id])
@@ -3294,6 +3303,11 @@ model DestructionDetail {
   price         Decimal
   totalValue    Decimal
   note          String?
+  /// Phần hàng bục rách / cận date trong `quantity` (thường = tổng − 2 loại)
+  damagedQuantity    Decimal     @default(0)
+  nearExpiryQuantity Decimal     @default(0)
+  /// Lô NSX của phần cận date (null = chưa xác định NSX)
+  soldExpiryDate     DateTime?
   createdAt     DateTime    @default(now())
   updatedAt     DateTime    @updatedAt
   destruction   Destruction @relation(fields: [destructionId], references: [id], onDelete: Cascade)
@@ -4479,6 +4493,9 @@ model Promotion {
   updatedAt         DateTime                 @updatedAt
   unitMode          String                   @default("unit") @map("unit_mode")
   deductPromoStock  Boolean                  @default(true) @map("deduct_promo_stock")
+  /// Nguồn trừ tồn: all = X + Y trừ tồn KM; gift_only = chỉ quà Y trừ tồn KM;
+  /// none = tất cả trừ tồn thường. deductPromoStock giữ đồng bộ (= mode 'all').
+  promoStockMode    String                   @default("all") @map("promo_stock_mode")
   invoiceDetails    InvoiceDetail[]
   logs              InvoicePromotionLog[]
   orderItems        OrderItem[]
@@ -4522,6 +4539,10 @@ model PromotionProduct {
   categoryName String?
   createdAt    DateTime  @default(now())
   rewardLimit  Decimal?
+  /// Tiêu chí lọc bổ sung (AND với categoryName) khi không chọn SP cụ thể.
+  tradeMarkId  Int?      @map("trade_mark_id")
+  /// Đơn vị cơ bản (Product.unit) — dùng làm "dạng đóng gói" (Túi, Chai…).
+  unitName     String?   @map("unit_name")
   product      Product?  @relation("PromotionProductRef", fields: [productId], references: [id])
   promotion    Promotion @relation(fields: [promotionId], references: [id], onDelete: Cascade)
 

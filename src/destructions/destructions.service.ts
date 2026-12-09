@@ -21,6 +21,12 @@ import {
 import { AuditLogsService } from '../audit-logs/audit-logs.service';
 import { recalcOnHandForPairs } from '../common/inventory-onhand.util';
 import {
+  assertConditionAvailable,
+  normalizeLotMonth,
+  recalcConditionBucketsForPairs,
+  writeConditionLogs,
+} from '../common/stock-condition-onhand.util';
+import {
   buildInventoryLogActor,
   buildInventoryLogBase,
   InventoryLogActor,
@@ -374,6 +380,7 @@ export class DestructionsService {
                 price: detail.price,
                 totalValue: Number(detail.quantity) * Number(detail.price),
                 note: product.note,
+                ...this.lineSplit(product),
               };
             }),
           },
@@ -499,6 +506,7 @@ export class DestructionsService {
               price: detail.price,
               totalValue: Number(detail.quantity) * Number(detail.price),
               note: product.note,
+              ...this.lineSplit(product),
             };
           }),
         });
@@ -653,13 +661,13 @@ export class DestructionsService {
         }
 
         // NGUỒN CHÂN LÝ: status=3 → log DESTRUCTION rớt khỏi Σ active. Recalc.
-        await recalcOnHandForPairs(
-          tx,
-          destruction.details.map((detail: any) => ({
-            productId: detail.productId,
-            branchId: destruction.branchId,
-          })),
-        );
+        const cancelPairs = destruction.details.map((detail) => ({
+          productId: detail.productId,
+          branchId: destruction.branchId,
+        }));
+        await recalcOnHandForPairs(tx, cancelPairs);
+        // Sổ tồn loại của phiếu cũng thành inactive → hoàn nhãn.
+        await recalcConditionBucketsForPairs(tx, cancelPairs);
       }
     });
 
@@ -693,6 +701,37 @@ export class DestructionsService {
     return { message: 'Destruction cancelled successfully' };
   }
 
+  /**
+   * Phần bục rách / cận date của 1 dòng gửi lên — nằm TRONG SL hủy, phần còn
+   * lại là hàng thường. Lô cận date quy về ngày 1 của tháng.
+   */
+  private lineSplit(line: {
+    productCode?: string;
+    quantity?: number | string;
+    damagedQuantity?: number | null;
+    nearExpiryQuantity?: number | null;
+    soldExpiryDate?: string | Date | null;
+  }): {
+    damagedQuantity: number;
+    nearExpiryQuantity: number;
+    soldExpiryDate: Date | null;
+  } {
+    const damagedQuantity = Number(line.damagedQuantity) || 0;
+    const nearExpiryQuantity = Number(line.nearExpiryQuantity) || 0;
+    const total = Number(line.quantity) || 0;
+    if (damagedQuantity + nearExpiryQuantity > total + 1e-9) {
+      throw new BadRequestException(
+        `${line.productCode || 'Sản phẩm'}: hàng bục rách + cận date (${damagedQuantity + nearExpiryQuantity}) vượt SL hủy (${total})`,
+      );
+    }
+    return {
+      damagedQuantity,
+      nearExpiryQuantity,
+      soldExpiryDate:
+        nearExpiryQuantity > 0 ? normalizeLotMonth(line.soldExpiryDate) : null,
+    };
+  }
+
   private async generateCode(): Promise<string> {
     const prefix = 'XH';
 
@@ -712,7 +751,7 @@ export class DestructionsService {
 
   private async decrementInventory(
     destructionId: number,
-    tx: any,
+    tx: Prisma.TransactionClient,
     actor?: InventoryLogActor,
   ): Promise<Set<number>> {
     const touched = new Set<number>();
@@ -720,6 +759,36 @@ export class DestructionsService {
       where: { id: destructionId },
       include: { details: true },
     });
+    if (!destruction) {
+      throw new NotFoundException(
+        `Destruction with ID ${destructionId} not found`,
+      );
+    }
+
+    // Hàng bục rách / cận date phải đủ đúng loại (và đúng lô) ở kho.
+    await assertConditionAvailable(
+      tx,
+      destruction.branchId,
+      destruction.details.flatMap((detail) =>
+        [
+          {
+            productId: detail.productId,
+            productName: detail.productName,
+            conditionType: 'damaged',
+            soldExpiryDate: null,
+            quantity: Number(detail.damagedQuantity) || 0,
+          },
+          {
+            productId: detail.productId,
+            productName: detail.productName,
+            conditionType: 'near_expiry',
+            soldExpiryDate: detail.soldExpiryDate,
+            quantity: Number(detail.nearExpiryQuantity) || 0,
+          },
+        ].filter((row) => row.quantity > 0),
+      ),
+      { errorFactory: (m) => new BadRequestException(m) },
+    );
 
     for (const detail of destruction.details) {
       const inventory = await tx.inventory.findUnique({
@@ -785,16 +854,38 @@ export class DestructionsService {
           ...buildInventoryLogBase(actor),
         },
       });
+
+      // Sổ tồn loại: hủy phần bục rách / cận date → gỡ đúng nhãn (đúng lô).
+      const damagedQty = Number(detail.damagedQuantity) || 0;
+      const nearExpiryQty = Number(detail.nearExpiryQuantity) || 0;
+      if (damagedQty > 0 || nearExpiryQty > 0) {
+        await writeConditionLogs(tx, {
+          productId: detail.productId,
+          productCode: detail.productCode,
+          productName: detail.productName,
+          branchId: destruction.branchId,
+          branchName: destruction.branchName,
+          refCode: destruction.code,
+          refType: 'destruction',
+          refId: destruction.id,
+          transactionType: 'DESTRUCTION',
+          transactionDate: destruction.destructionDate ?? new Date(),
+          costPrice: inventory ? Number(inventory.cost) : 0,
+          createdByName: actor?.userName ?? null,
+          damaged: -damagedQty,
+          nearExpiry: -nearExpiryQty,
+          nearExpiryDate: nearExpiryQty > 0 ? detail.soldExpiryDate : null,
+        });
+      }
     }
 
     // NGUỒN CHÂN LÝ: onHand = Σ log active. Recalc sau khi ghi log DESTRUCTION.
-    await recalcOnHandForPairs(
-      tx,
-      destruction.details.map((detail: any) => ({
-        productId: detail.productId,
-        branchId: destruction.branchId,
-      })),
-    );
+    const pairs = destruction.details.map((detail) => ({
+      productId: detail.productId,
+      branchId: destruction.branchId,
+    }));
+    await recalcOnHandForPairs(tx, pairs);
+    await recalcConditionBucketsForPairs(tx, pairs);
     return touched;
   }
 

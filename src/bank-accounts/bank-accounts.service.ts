@@ -2,6 +2,7 @@ import { Injectable, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { CreateBankAccountDto, UpdateBankAccountDto } from './dto';
 import { AuditLogsService } from '../audit-logs/audit-logs.service';
+import { vietQrUrl } from '../smax/smax-chat.service';
 import {
   renderAuditMessage,
   getCategoryFromActionCode,
@@ -19,6 +20,28 @@ export class BankAccountsService {
     return this.prisma.bankAccount.findMany({
       orderBy: { createdAt: 'desc' },
     });
+  }
+
+  /** TK của người dùng (chưa gắn / thiếu mã ngân hàng → bank null); QR không số tiền, không nội dung. */
+  async findMine(userId: number) {
+    const mapping = await this.prisma.userBankAccount.findUnique({
+      where: { userId },
+      select: {
+        bankAccount: {
+          select: { bankName: true, accountNumber: true, accountHolder: true, bankCode: true },
+        },
+      },
+    });
+    const bank = mapping?.bankAccount;
+    if (!bank?.bankCode || !bank.accountNumber) return { bank: null, qrUrl: null };
+    return {
+      bank: {
+        bankName: bank.bankName,
+        accountNumber: bank.accountNumber,
+        accountHolder: bank.accountHolder,
+      },
+      qrUrl: vietQrUrl(bank, 0, ''),
+    };
   }
 
   async findOne(id: number) {

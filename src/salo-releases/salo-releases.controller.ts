@@ -28,7 +28,12 @@ import {
   CommitSaloReleaseDto,
   UploadSaloChunkDto,
 } from './dto/upload-salo-chunk.dto';
-import { MAX_CHUNK_BYTES } from './salo-releases.util';
+import {
+  MAX_CHUNK_BYTES,
+  SALO_EVENTS_HEARTBEAT_MS,
+  SALO_EVENTS_LIFETIME_MS,
+  saloReleaseEvent,
+} from './salo-releases.util';
 
 /** Đã đăng nhập không có nghĩa là được lưu lại: Cloudflare / trình duyệt không được cache file của người có quyền. */
 const NO_STORE = 'private, no-store';
@@ -51,6 +56,40 @@ export class SaloReleasesController {
       ...rest,
       archive: { file: archive.file, length: archive.length },
     }));
+  }
+
+  /**
+   * Salo giữ kết nối này (server-sent events): vừa mở là nhận bản mới nhất, sau đó mỗi lần có bản mới được phát
+   * hành. Máy nào cũ hơn thì hiện cửa sổ cập nhật ngay, không chờ lần kiểm tra 6 giờ.
+   */
+  @Get('events')
+  @RequirePermissions('salo:update')
+  @ApiOperation({ summary: 'Báo bản Salo mới (server-sent events)' })
+  events(@Res() res: Response) {
+    res.status(200);
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    // no-transform: compression() và Cloudflare không nén / gom sự kiện lại.
+    res.setHeader('Cache-Control', 'private, no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders();
+
+    const write = (chunk: string) => {
+      if (!res.writableEnded) res.write(chunk);
+    };
+    const stop = this.releases.watchLatest((notice) =>
+      write(saloReleaseEvent(notice)),
+    );
+    const heartbeat = setInterval(
+      () => write(': heartbeat\n\n'),
+      SALO_EVENTS_HEARTBEAT_MS,
+    );
+    const lifetime = setTimeout(() => res.end(), SALO_EVENTS_LIFETIME_MS);
+    res.on('close', () => {
+      stop();
+      clearInterval(heartbeat);
+      clearTimeout(lifetime);
+    });
   }
 
   /** Salo (Sparkle) đọc địa chỉ này, gửi kèm token POS của máy. */
