@@ -418,3 +418,48 @@ describe('BUY_N_GET_M_SAME cheapest-per-set (LerMao 12+1)', () => {
     ).toEqual([201]);
   });
 });
+
+describe('CATEGORY_DISCOUNT loại trừ SP khỏi nhóm', () => {
+  it('bỏ SP loại trừ (theo mã và theo bộ lọc) khỏi giảm giá nhóm', () => {
+    const promo: EnginePromotion = {
+      ...promotion,
+      id: 21,
+      code: 'KM-NHOM',
+      name: 'Giảm 10% nhóm Mứt',
+      type: 'CATEGORY_DISCOUNT',
+      autoApply: true,
+      rewards: [
+        {
+          buyCategoryName: 'Mứt',
+          buyQuantity: 0,
+          rewardType: 'discount_percent',
+          rewardQuantity: 0,
+          rewardValue: 10,
+          excludeProductIds: [102],
+          excludeRefs: [{ tradeMarkId: 9 }],
+        },
+      ],
+    };
+    const res = evaluatePromotions(
+      [promo],
+      context([
+        { productId: 101, quantity: 2, price: 100, parentName: 'Mứt' },
+        // trong nhóm nhưng bị loại theo mã SP
+        { productId: 102, quantity: 1, price: 200, parentName: 'Mứt' },
+        // trong nhóm (cấp con) nhưng bị loại theo thương hiệu
+        {
+          productId: 103,
+          quantity: 1,
+          price: 300,
+          childName: 'Mứt',
+          tradeMarkId: 9,
+        },
+        // ngoài nhóm
+        { productId: 104, quantity: 1, price: 400, parentName: 'Bánh' },
+      ]),
+    );
+    const km = res.eligiblePromotions.find((p) => p.promotionId === 21);
+    expect(km?.discountLines.map((l) => l.productId)).toEqual([101]);
+    expect(km?.discountAmount).toBe(20);
+  });
+});
