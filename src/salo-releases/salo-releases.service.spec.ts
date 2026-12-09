@@ -16,6 +16,8 @@ import {
   RELEASE_FILE_RE,
   releaseLabel,
   SaloRelease,
+  SaloReleaseNotice,
+  saloReleaseEvent,
 } from './salo-releases.util';
 
 const SIG = 'A'.repeat(86) + '==';
@@ -476,5 +478,82 @@ describe('SaloReleasesService – tải lên từng phần', () => {
     });
     expect(published).toMatchObject({ version: '1.4.1', build: 1004001 });
     expect(await fs.readFile(join(dir, 'Salo-1.4.1.zip'))).toEqual(zip);
+  });
+});
+
+describe('SaloReleasesService – báo bản mới cho Salo', () => {
+  let dir: string;
+  let service: SaloReleasesService;
+  const user = { id: 7, name: 'Admin' };
+  const stops: (() => void)[] = [];
+  /** Chờ các promise đang chạy (đọc releases.json) xong. */
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 50));
+
+  function watch() {
+    const notices: SaloReleaseNotice[] = [];
+    stops.push(service.watchLatest((notice) => notices.push(notice)));
+    return notices;
+  }
+
+  beforeEach(async () => {
+    dir = await fs.mkdtemp(join(tmpdir(), 'salo-events-'));
+    service = new SaloReleasesService(dir);
+  });
+
+  afterEach(async () => {
+    stops.splice(0).forEach((stop) => stop());
+    await fs.rm(dir, { recursive: true, force: true });
+  });
+
+  it('mở kết nối là nhận ngay bản mới nhất (chưa có bản nào → build 0)', async () => {
+    const empty = watch();
+    await settle();
+    expect(empty).toEqual([{ version: null, build: 0 }]);
+
+    await service.publish({ files: files('1.4.1', 1004001), user });
+    const late = watch();
+    await settle();
+    expect(late).toEqual([{ version: '1.4.1', build: 1004001 }]);
+  });
+
+  it('phát hành xong thì mọi Salo đang nghe nhận ngay, mỗi bản một lần', async () => {
+    await service.publish({ files: files('1.4.1', 1004001), user });
+    const a = watch();
+    const b = watch();
+    await settle();
+
+    await service.publish({ files: files('1.4.2', 1004002), user });
+    await service.announceIfNew(); // lần đọc định kỳ sau đó không báo lại
+    const latest = { version: '1.4.2', build: 1004002 };
+    expect(a).toEqual([{ version: '1.4.1', build: 1004001 }, latest]);
+    expect(b).toEqual([{ version: '1.4.1', build: 1004001 }, latest]);
+  });
+
+  it('bản phát hành ở tiến trình khác (cùng thư mục) được thấy ở lần đọc lại', async () => {
+    const other = new SaloReleasesService(dir);
+    const notices = watch();
+    await settle();
+    await other.publish({ files: files('1.4.1', 1004001), user });
+    expect(notices).toEqual([{ version: null, build: 0 }]);
+    await service.announceIfNew();
+    expect(notices.at(-1)).toEqual({ version: '1.4.1', build: 1004001 });
+  });
+
+  it('huỷ nghe thì thôi nhận và dừng đọc file', async () => {
+    const notices: SaloReleaseNotice[] = [];
+    const stop = service.watchLatest((notice) => notices.push(notice));
+    await settle();
+    stop();
+    await service.publish({ files: files('1.4.1', 1004001), user });
+    expect(notices).toEqual([{ version: null, build: 0 }]);
+    expect(
+      (service as unknown as { watchTimer: unknown }).watchTimer,
+    ).toBeNull();
+  });
+
+  it('định dạng sự kiện SSE', () => {
+    expect(saloReleaseEvent({ version: '1.4.2', build: 1004002 })).toBe(
+      'data: {"type":"release","version":"1.4.2","build":1004002}\n\n',
+    );
   });
 });
