@@ -75,4 +75,15 @@ export class UpdateSettingsDto {
   @IsOptional()
   @IsBoolean()
   fuelAdvanceEnabled?: boolean;
+
+  /**
+   * Xe Kho HN trừ vào tiền ứng xăng; xe khác vào Approval tuần. Đang bật thì
+   * áp dụng cho phiếu có ngày giờ đổ từ lúc lưu; đang tắt thì dùng khi bật lại.
+   */
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(200)
+  @IsInt({ each: true })
+  @Min(1, { each: true })
+  fuelAdvanceVehicleIds?: number[];
 }

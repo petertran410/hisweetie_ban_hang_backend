@@ -2,10 +2,12 @@ import { BadRequestException, Injectable } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import {
+  FUEL_ADVANCE_BRANCH_ID,
+  changeFuelAdvanceConfig,
   fuelAdvanceEnabled,
-  resolveFuelAdvancePeriods,
-  serializeFuelAdvancePeriods,
-  toggleFuelAdvancePeriods,
+  resolveFuelAdvanceConfig,
+  serializeFuelAdvanceConfig,
+  type FuelAdvanceConfig,
 } from '../internal-finance/fuel-advance';
 import { UpdateSettingsDto } from './dto';
 import { AuditLogsService } from 'src/audit-logs/audit-logs.service';
@@ -43,15 +45,18 @@ export class SettingsService {
     return this.withFuelAdvancePeriods(settings);
   }
 
-  /** Trả các khoảng tiền ứng xăng đã resolve (null = mặc định từ 14/11/2026). */
+  /**
+   * Trả cấu hình tiền ứng xăng đã resolve (null = mặc định từ 14/11/2026, mọi
+   * xe Kho HN): các khoảng bật và danh sách xe đang chọn.
+   */
   private withFuelAdvancePeriods<
     T extends { fuelAdvancePeriods: Prisma.JsonValue | null },
   >(settings: T) {
+    const config = resolveFuelAdvanceConfig(settings.fuelAdvancePeriods);
     return {
       ...settings,
-      fuelAdvancePeriods: resolveFuelAdvancePeriods(
-        settings.fuelAdvancePeriods,
-      ),
+      fuelAdvancePeriods: config.periods,
+      fuelAdvanceVehicleIds: config.vehicleIds,
     };
   }
 
@@ -73,20 +78,28 @@ export class SettingsService {
       larkNewCustomerTaskUserIds: settings.larkNewCustomerTaskUserIds,
       larkNewCustomerTaskDueDays: settings.larkNewCustomerTaskDueDays,
       fuelAdvanceEnabled: fuelAdvanceEnabled(settings.fuelAdvancePeriods),
+      fuelAdvanceVehicleIds: settings.fuelAdvanceVehicleIds,
     };
 
-    // Bật/tắt trừ tiền ứng xăng: mở / đóng khoảng tại lúc bấm; không đổi thì giữ nguyên.
+    // Bật/tắt / đổi xe trừ tiền ứng xăng: đóng / mở khoảng tại lúc lưu; không đổi thì giữ nguyên.
+    const fuelAdvance: FuelAdvanceConfig = {
+      vehicleIds: settings.fuelAdvanceVehicleIds,
+      periods: settings.fuelAdvancePeriods,
+    };
+    const nextFuelAdvance = changeFuelAdvanceConfig(
+      fuelAdvance,
+      {
+        enabled: dto.fuelAdvanceEnabled,
+        vehicleIds: await this.normalizeFuelAdvanceVehicles(
+          dto.fuelAdvanceVehicleIds,
+        ),
+      },
+      new Date(),
+    );
     const fuelAdvancePeriods =
-      dto.fuelAdvanceEnabled === undefined ||
-      dto.fuelAdvanceEnabled === before.fuelAdvanceEnabled
+      nextFuelAdvance === fuelAdvance
         ? undefined
-        : serializeFuelAdvancePeriods(
-            toggleFuelAdvancePeriods(
-              settings.fuelAdvancePeriods,
-              dto.fuelAdvanceEnabled,
-              new Date(),
-            ),
-          );
+        : serializeFuelAdvanceConfig(nextFuelAdvance);
 
     const larkTaxCodeNotifyUserIds = await this.normalizeLarkRecipients(
       dto.larkTaxCodeNotifyUserIds,
@@ -137,6 +150,38 @@ export class SettingsService {
     }
 
     return this.withFuelAdvancePeriods(updated);
+  }
+
+  /** Xe Kho HN chọn được ở /cai-dat/tai-chinh-noi-bo (cả xe ngừng dùng, để xem lịch sử). */
+  getFuelAdvanceVehicles() {
+    return this.prisma.vehicle.findMany({
+      where: { branchId: FUEL_ADVANCE_BRANCH_ID },
+      select: { id: true, label: true, plate: true, isActive: true },
+      orderBy: [{ isActive: 'desc' }, { label: 'asc' }],
+    });
+  }
+
+  /** Xe trừ tiền ứng: ít nhất 1 xe, đều thuộc Kho HN; undefined = không đổi. */
+  private async normalizeFuelAdvanceVehicles(ids?: number[]) {
+    if (ids === undefined) return undefined;
+    const unique = [...new Set(ids)];
+    if (!unique.length) {
+      throw new BadRequestException(
+        'Chọn ít nhất 1 xe Kho HN; không xe nào trừ tiền ứng thì tắt công tắc',
+      );
+    }
+    const valid = await this.prisma.vehicle.findMany({
+      where: { id: { in: unique }, branchId: FUEL_ADVANCE_BRANCH_ID },
+      select: { id: true },
+    });
+    const validIds = new Set(valid.map((vehicle) => vehicle.id));
+    const invalid = unique.filter((id) => !validIds.has(id));
+    if (invalid.length) {
+      throw new BadRequestException(
+        `Xe #${invalid.join(', #')} không thuộc Kho Hà Nội`,
+      );
+    }
+    return unique;
   }
 
   /** Người dùng chọn được ở /cai-dat/thong-bao-lark: đang hoạt động và đã gắn Lark ID. */

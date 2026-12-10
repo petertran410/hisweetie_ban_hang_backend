@@ -1,6 +1,7 @@
 import {
   FUEL_ADVANCE_FROM,
   buildFuelAdvanceLedger,
+  changeFuelAdvanceConfig,
   fuelAdvanceEnabled,
   fuelAdvanceEntryWhere,
   fuelAdvanceFromManual,
@@ -10,13 +11,13 @@ import {
   isFuelAdvanceEntry,
   isKhoHnFuelVoucher,
   loadFuelAdvancePeriods,
-  resolveFuelAdvancePeriods,
-  serializeFuelAdvancePeriods,
-  toggleFuelAdvancePeriods,
+  resolveFuelAdvanceConfig,
+  serializeFuelAdvanceConfig,
 } from './fuel-advance';
 
-/** Chưa từng bấm công tắc: đang bật từ 14/11/2026. */
-const DEFAULT_PERIODS = resolveFuelAdvancePeriods(null);
+/** Chưa từng bấm công tắc: đang bật từ 14/11/2026 cho mọi xe Kho HN. */
+const DEFAULT_CONFIG = resolveFuelAdvanceConfig(null);
+const DEFAULT_PERIODS = DEFAULT_CONFIG.periods;
 
 const METHOD = 'widget17321753417610001';
 const CASH_SOURCE = 'widget17643292059530001';
@@ -137,6 +138,7 @@ describe('Kho HN fuel advance', () => {
           branchId: 6,
           category: 'FUEL',
           occurredAt: FUEL_ADVANCE_FROM,
+          vehicleId: 7,
         },
         DEFAULT_PERIODS,
       ),
@@ -147,6 +149,7 @@ describe('Kho HN fuel advance', () => {
           branchId: 6,
           category: 'FUEL',
           occurredAt: at('2026-11-13T16:59:59.000Z'),
+          vehicleId: 7,
         },
         DEFAULT_PERIODS,
       ),
@@ -157,6 +160,7 @@ describe('Kho HN fuel advance', () => {
           branchId: 1,
           category: 'FUEL',
           occurredAt: at('2026-11-20T00:00:00.000Z'),
+          vehicleId: 7,
         },
         DEFAULT_PERIODS,
       ),
@@ -167,29 +171,61 @@ describe('Kho HN fuel advance', () => {
           branchId: 6,
           category: 'VEHICLE_CARE',
           occurredAt: at('2026-11-20T00:00:00.000Z'),
+          vehicleId: 7,
         },
         DEFAULT_PERIODS,
       ),
     ).toBe(false);
   });
 
-  it('defaults to one open period from 14/11/2026 when never toggled', () => {
-    expect(DEFAULT_PERIODS).toEqual([{ from: FUEL_ADVANCE_FROM, to: null }]);
+  it('defaults to one open period from 14/11/2026 for every Kho HN vehicle when never toggled', () => {
+    expect(DEFAULT_CONFIG).toEqual({
+      vehicleIds: null,
+      periods: [{ from: FUEL_ADVANCE_FROM, to: null, vehicleIds: null }],
+    });
     expect(fuelAdvanceEnabled(DEFAULT_PERIODS)).toBe(true);
-    // Dòng sai dạng bị bỏ, còn lại sắp theo thời gian.
+    // Dòng sai dạng bị bỏ, còn lại sắp theo thời gian; xe bỏ trùng, sắp tăng.
     expect(
-      resolveFuelAdvancePeriods([
-        { from: '2026-12-20T03:00:00.000Z', to: null },
-        { from: 'không phải ngày', to: null },
+      resolveFuelAdvanceConfig({
+        vehicleIds: [9, 3, 3, 'x', -1],
+        periods: [
+          { from: '2026-12-20T03:00:00.000Z', to: null, vehicleIds: [9, 3] },
+          { from: 'không phải ngày', to: null },
+          { from: '2026-11-13T17:00:00.000Z', to: '2026-12-10T08:00:00.000Z' },
+        ],
+      }),
+    ).toEqual({
+      vehicleIds: [3, 9],
+      periods: [
+        {
+          from: new Date('2026-11-13T17:00:00.000Z'),
+          to: new Date('2026-12-10T08:00:00.000Z'),
+          vehicleIds: null,
+        },
+        {
+          from: new Date('2026-12-20T03:00:00.000Z'),
+          to: null,
+          vehicleIds: [3, 9],
+        },
+      ],
+    });
+  });
+
+  it('still reads the old array-only column (before vehicles could be chosen)', () => {
+    expect(
+      resolveFuelAdvanceConfig([
         { from: '2026-11-13T17:00:00.000Z', to: '2026-12-10T08:00:00.000Z' },
       ]),
-    ).toEqual([
-      {
-        from: new Date('2026-11-13T17:00:00.000Z'),
-        to: new Date('2026-12-10T08:00:00.000Z'),
-      },
-      { from: new Date('2026-12-20T03:00:00.000Z'), to: null },
-    ]);
+    ).toEqual({
+      vehicleIds: null,
+      periods: [
+        {
+          from: new Date('2026-11-13T17:00:00.000Z'),
+          to: new Date('2026-12-10T08:00:00.000Z'),
+          vehicleIds: null,
+        },
+      ],
+    });
   });
 
   it('reads the periods from settings, default when the row or column is empty', async () => {
@@ -197,9 +233,16 @@ describe('Kho HN fuel advance', () => {
       .fn()
       .mockResolvedValueOnce(null)
       .mockResolvedValueOnce({
-        fuelAdvancePeriods: [
-          { from: '2026-11-13T17:00:00.000Z', to: '2026-12-10T08:00:00.000Z' },
-        ],
+        fuelAdvancePeriods: {
+          vehicleIds: [3],
+          periods: [
+            {
+              from: '2026-11-13T17:00:00.000Z',
+              to: '2026-12-10T08:00:00.000Z',
+              vehicleIds: null,
+            },
+          ],
+        },
       });
     const db = { settings: { findFirst } } as any;
 
@@ -207,44 +250,115 @@ describe('Kho HN fuel advance', () => {
     expect(fuelAdvanceEnabled(await loadFuelAdvancePeriods(db))).toBe(false);
   });
 
-  it('closes the open period when turned off and opens a new one when turned on', () => {
+  it('closes the open period when turned off and opens a new one with the chosen vehicles when turned on', () => {
     const off = new Date('2026-12-10T08:00:00.000Z');
     const on = new Date('2026-12-20T03:00:00.000Z');
-    const afterOff = toggleFuelAdvancePeriods(DEFAULT_PERIODS, false, off);
-    expect(afterOff).toEqual([{ from: FUEL_ADVANCE_FROM, to: off }]);
-    expect(fuelAdvanceEnabled(afterOff)).toBe(false);
+    const afterOff = changeFuelAdvanceConfig(
+      DEFAULT_CONFIG,
+      { enabled: false },
+      off,
+    );
+    expect(afterOff).toEqual({
+      vehicleIds: null,
+      periods: [{ from: FUEL_ADVANCE_FROM, to: off, vehicleIds: null }],
+    });
+    expect(fuelAdvanceEnabled(afterOff.periods)).toBe(false);
     // Bấm tắt lần nữa: không đổi.
-    expect(toggleFuelAdvancePeriods(afterOff, false, on)).toBe(afterOff);
+    expect(changeFuelAdvanceConfig(afterOff, { enabled: false }, on)).toBe(
+      afterOff,
+    );
 
-    const afterOn = toggleFuelAdvancePeriods(afterOff, true, on);
-    expect(afterOn).toEqual([
-      { from: FUEL_ADVANCE_FROM, to: off },
-      { from: on, to: null },
-    ]);
-    // Lưu rồi đọc lại ra đúng các khoảng.
+    const afterOn = changeFuelAdvanceConfig(
+      afterOff,
+      { enabled: true, vehicleIds: [9, 3] },
+      on,
+    );
+    expect(afterOn).toEqual({
+      vehicleIds: [3, 9],
+      periods: [
+        { from: FUEL_ADVANCE_FROM, to: off, vehicleIds: null },
+        { from: on, to: null, vehicleIds: [3, 9] },
+      ],
+    });
+    // Lưu rồi đọc lại ra đúng cấu hình.
     expect(
-      resolveFuelAdvancePeriods(serializeFuelAdvancePeriods(afterOn)),
+      resolveFuelAdvanceConfig(
+        JSON.parse(JSON.stringify(serializeFuelAdvanceConfig(afterOn))),
+      ),
     ).toEqual(afterOn);
   });
 
-  it('deducts only fuel poured inside an open period', () => {
+  it('changing vehicles while on closes the period and opens a new one from now', () => {
+    const pick = new Date('2026-12-10T08:00:00.000Z');
+    const repick = new Date('2026-12-12T08:00:00.000Z');
+    const picked = changeFuelAdvanceConfig(
+      DEFAULT_CONFIG,
+      { vehicleIds: [3, 9] },
+      pick,
+    );
+    expect(picked).toEqual({
+      vehicleIds: [3, 9],
+      periods: [
+        { from: FUEL_ADVANCE_FROM, to: pick, vehicleIds: null },
+        { from: pick, to: null, vehicleIds: [3, 9] },
+      ],
+    });
+    // Cùng danh sách (thứ tự khác): không đổi.
+    expect(
+      changeFuelAdvanceConfig(picked, { vehicleIds: [9, 3] }, repick),
+    ).toBe(picked);
+    // Bỏ xe 9: đóng khoảng cũ, mở khoảng mới chỉ còn xe 3.
+    expect(
+      changeFuelAdvanceConfig(picked, { vehicleIds: [3] }, repick).periods,
+    ).toEqual([
+      { from: FUEL_ADVANCE_FROM, to: pick, vehicleIds: null },
+      { from: pick, to: repick, vehicleIds: [3, 9] },
+      { from: repick, to: null, vehicleIds: [3] },
+    ]);
+  });
+
+  it('changing vehicles while off only keeps the list for the next turn on', () => {
+    const off = new Date('2026-12-10T08:00:00.000Z');
+    const pick = new Date('2026-12-11T08:00:00.000Z');
+    const on = new Date('2026-12-12T08:00:00.000Z');
+    const afterOff = changeFuelAdvanceConfig(
+      DEFAULT_CONFIG,
+      { enabled: false },
+      off,
+    );
+    const picked = changeFuelAdvanceConfig(afterOff, { vehicleIds: [3] }, pick);
+    expect(picked).toEqual({ vehicleIds: [3], periods: afterOff.periods });
+
+    expect(
+      changeFuelAdvanceConfig(picked, { enabled: true }, on).periods,
+    ).toEqual([
+      { from: FUEL_ADVANCE_FROM, to: off, vehicleIds: null },
+      { from: on, to: null, vehicleIds: [3] },
+    ]);
+  });
+
+  it('deducts only fuel poured inside an open period, by a chosen vehicle', () => {
     const off = new Date('2026-12-10T08:00:00.000Z');
     const on = new Date('2026-12-20T03:00:00.000Z');
-    const periods = toggleFuelAdvancePeriods(
-      toggleFuelAdvancePeriods(DEFAULT_PERIODS, false, off),
-      true,
+    const { periods } = changeFuelAdvanceConfig(
+      changeFuelAdvanceConfig(DEFAULT_CONFIG, { enabled: false }, off),
+      { enabled: true, vehicleIds: [3] },
       on,
     );
-    const fuel = (iso: string) => ({
+    const fuel = (iso: string, vehicleId: number | null = 3) => ({
       branchId: 6,
       category: 'FUEL',
       occurredAt: new Date(iso),
+      vehicleId,
     });
 
-    // Đổ trước lúc tắt: vẫn trừ tiền ứng.
+    // Đổ trước lúc tắt: vẫn trừ tiền ứng, mọi xe (khoảng mặc định).
     expect(isFuelAdvanceEntry(fuel('2026-12-10T07:59:59.000Z'), periods)).toBe(
       true,
     );
+    expect(
+      isFuelAdvanceEntry(fuel('2026-12-10T07:59:59.000Z', 9), periods),
+    ).toBe(true);
     // Từ lúc tắt tới lúc bật lại: vào Approval tuần.
     expect(isFuelAdvanceEntry(fuel('2026-12-10T08:00:00.000Z'), periods)).toBe(
       false,
@@ -252,20 +366,34 @@ describe('Kho HN fuel advance', () => {
     expect(isFuelAdvanceEntry(fuel('2026-12-15T00:00:00.000Z'), periods)).toBe(
       false,
     );
-    // Từ lúc bật lại: trừ tiền ứng.
+    // Từ lúc bật lại: chỉ xe 3 trừ tiền ứng; xe khác / không gắn xe vào Approval tuần.
     expect(isFuelAdvanceEntry(fuel('2026-12-20T03:00:00.000Z'), periods)).toBe(
       true,
     );
+    expect(
+      isFuelAdvanceEntry(fuel('2026-12-20T03:00:00.000Z', 9), periods),
+    ).toBe(false);
+    expect(
+      isFuelAdvanceEntry(fuel('2026-12-20T03:00:00.000Z', null), periods),
+    ).toBe(false);
   });
 
-  it('builds the where for every period, and one that matches nothing without periods', () => {
+  it('builds the where for every period, with its vehicles, and one that matches nothing without periods', () => {
     const off = new Date('2026-12-10T08:00:00.000Z');
-    const periods = toggleFuelAdvancePeriods(DEFAULT_PERIODS, false, off);
+    const on = new Date('2026-12-20T03:00:00.000Z');
+    const { periods } = changeFuelAdvanceConfig(
+      changeFuelAdvanceConfig(DEFAULT_CONFIG, { enabled: false }, off),
+      { enabled: true, vehicleIds: [3, 9] },
+      on,
+    );
 
     expect(fuelAdvanceEntryWhere(periods)).toEqual({
       branchId: 6,
       category: 'FUEL',
-      OR: [{ occurredAt: { gte: FUEL_ADVANCE_FROM, lt: off } }],
+      OR: [
+        { occurredAt: { gte: FUEL_ADVANCE_FROM, lt: off } },
+        { occurredAt: { gte: on }, vehicleId: { in: [3, 9] } },
+      ],
     });
     expect(fuelAdvanceEntryWhere(DEFAULT_PERIODS)).toEqual({
       branchId: 6,

@@ -46,6 +46,15 @@ export class SettingsController {
     return this.settingsService.getLarkRecipients();
   }
 
+  @Get('fuel-advance-vehicles')
+  @RequirePermissions('settings:update')
+  @ApiOperation({
+    summary: 'Xe Kho HN (chọn xe trừ tiền ứng xăng)',
+  })
+  getFuelAdvanceVehicles() {
+    return this.settingsService.getFuelAdvanceVehicles();
+  }
+
   @Post('lark-notify/test')
   @RequirePermissions('settings:update')
   @ApiOperation({

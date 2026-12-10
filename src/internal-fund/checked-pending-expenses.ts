@@ -57,6 +57,8 @@ export async function loadCheckedPendingExpenses(
       code: true,
       branchId: true,
       category: true,
+      // Phiếu xăng chỉ trừ tiền ứng khi xe nằm trong danh sách áp dụng.
+      vehicleId: true,
       amount: true,
       occurredAt: true,
       description: true,

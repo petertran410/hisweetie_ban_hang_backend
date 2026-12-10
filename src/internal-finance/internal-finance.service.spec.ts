@@ -6,11 +6,11 @@ import {
   FUEL_ADVANCE_BATCH_BLOCK,
   fuelAdvanceEntryWhere,
   fuelAdvanceUsedWhere,
-  resolveFuelAdvancePeriods,
+  resolveFuelAdvanceConfig,
 } from './fuel-advance';
 
 /** Chưa từng bấm công tắc: phiếu xăng Kho HN trừ tiền ứng từ 14/11/2026. */
-const DEFAULT_FUEL_PERIODS = resolveFuelAdvancePeriods(null);
+const DEFAULT_FUEL_PERIODS = resolveFuelAdvanceConfig(null).periods;
 
 describe('InternalFinanceService', () => {
   const makeService = (overrides: any = {}) => {
