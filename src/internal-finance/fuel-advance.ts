@@ -17,8 +17,9 @@ import {
  * Tiền ứng xăng xe Kho HN: đơn PHIẾU CHI Lark (Kho Hà Nội / Chi phí kho / Xăng
  * xe) đã duyệt cộng vào tiền ứng; phiếu xăng Kho HN đủ 2 tick trừ vào tiền ứng,
  * không vào Approval tuần, không trừ quỹ (quỹ đã trừ lúc chi đơn PHIẾU CHI).
- * Chỉ phiếu có ngày giờ đổ nằm trong một khoảng đang bật (Cài đặt › Tài chính
- * nội bộ) mới theo luồng này; ngoài khoảng: vào Approval tuần như phiếu khác.
+ * Chỉ phiếu có ngày giờ đổ nằm trong một khoảng đang bật, của xe thuộc danh
+ * sách áp dụng của khoảng đó (Cài đặt › Tài chính nội bộ), mới theo luồng này;
+ * còn lại: vào Approval tuần như phiếu khác.
  */
 export const FUEL_ADVANCE_BRANCH_ID = 6;
 
@@ -34,27 +35,89 @@ export const FUEL_ADVANCE_ISSUE_BLOCK =
 export const FUEL_ADVANCE_BATCH_BLOCK =
   'Batch còn phiếu xăng Kho HN trừ vào tiền ứng xăng: bấm Tổng hợp lại tuần trước khi gửi';
 
-/** Khoảng [from, to) theo ngày giờ đổ mà phiếu xăng Kho HN trừ vào tiền ứng. */
+/**
+ * Khoảng [from, to) theo ngày giờ đổ mà phiếu xăng của các xe `vehicleIds`
+ * (Kho HN) trừ vào tiền ứng. Đã đóng thì không sửa: đổi xe = đóng khoảng cũ,
+ * mở khoảng mới từ lúc lưu.
+ */
 export interface FuelAdvancePeriod {
   from: Date;
   /** null: đang bật. */
   to: Date | null;
+  /** null: mọi xe Kho HN (khoảng mặc định trước khi chọn xe). */
+  vehicleIds: number[] | null;
 }
 
-/** Cột `settings.fuel_advance_periods`; null / sai dạng = mặc định đang bật từ mốc. */
-export function resolveFuelAdvancePeriods(raw: unknown): FuelAdvancePeriod[] {
-  if (!Array.isArray(raw)) return [{ from: FUEL_ADVANCE_FROM, to: null }];
+/** Cột `settings.fuel_advance_periods`. */
+export interface FuelAdvanceConfig {
+  /**
+   * Xe đang chọn, dùng cho khoảng bật hiện tại / lần bật tới; null: chưa chọn
+   * (mọi xe Kho HN). Xe không có trong danh sách: vào Approval tuần.
+   */
+  vehicleIds: number[] | null;
+  periods: FuelAdvancePeriod[];
+}
+
+/** Bỏ trùng, chỉ giữ số nguyên dương, sắp tăng dần; không phải mảng: null. */
+function normalizeVehicleIds(raw: unknown): number[] | null {
+  if (!Array.isArray(raw)) return null;
+  const ids = raw.filter(
+    (id): id is number => Number.isInteger(id) && (id as number) > 0,
+  );
+  return [...new Set(ids)].sort((a, b) => a - b);
+}
+
+function sameVehicleIds(a: number[] | null, b: number[] | null) {
+  if (a === null || b === null) return a === b;
+  return a.length === b.length && a.every((id, index) => id === b[index]);
+}
+
+function resolvePeriods(raw: unknown): FuelAdvancePeriod[] {
+  if (!Array.isArray(raw)) return [];
   const periods: FuelAdvancePeriod[] = [];
-  for (const item of raw as Array<{ from?: unknown; to?: unknown }>) {
+  for (const item of raw as Array<{
+    from?: unknown;
+    to?: unknown;
+    vehicleIds?: unknown;
+  }>) {
     if (typeof item?.from !== 'string') continue;
     if (item.to != null && typeof item.to !== 'string') continue;
     const from = new Date(item.from);
     const to = typeof item.to === 'string' ? new Date(item.to) : null;
     if (Number.isNaN(from.getTime()) || (to && Number.isNaN(to.getTime())))
       continue;
-    periods.push({ from, to });
+    periods.push({
+      from,
+      to,
+      vehicleIds: normalizeVehicleIds(item.vehicleIds),
+    });
   }
   return periods.sort((a, b) => a.from.getTime() - b.from.getTime());
+}
+
+/**
+ * Đọc cột cấu hình. null / sai dạng: mặc định đang bật từ mốc cho mọi xe Kho
+ * HN. Dạng mảng cũ (chỉ có các khoảng) vẫn đọc được.
+ */
+export function resolveFuelAdvanceConfig(raw: unknown): FuelAdvanceConfig {
+  if (Array.isArray(raw)) {
+    const periods = resolvePeriods(raw);
+    return {
+      vehicleIds: periods[periods.length - 1]?.vehicleIds ?? null,
+      periods,
+    };
+  }
+  if (raw && typeof raw === 'object') {
+    const value = raw as { vehicleIds?: unknown; periods?: unknown };
+    return {
+      vehicleIds: normalizeVehicleIds(value.vehicleIds),
+      periods: resolvePeriods(value.periods),
+    };
+  }
+  return {
+    vehicleIds: null,
+    periods: [{ from: FUEL_ADVANCE_FROM, to: null, vehicleIds: null }],
+  };
 }
 
 /** Đọc các khoảng bật từ cài đặt (một dòng, không cache). */
@@ -64,7 +127,7 @@ export async function loadFuelAdvancePeriods(
   const settings = await db.settings.findFirst({
     select: { fuelAdvancePeriods: true },
   });
-  return resolveFuelAdvancePeriods(settings?.fuelAdvancePeriods ?? null);
+  return resolveFuelAdvanceConfig(settings?.fuelAdvancePeriods ?? null).periods;
 }
 
 export function fuelAdvanceEnabled(periods: FuelAdvancePeriod[]) {
@@ -72,28 +135,48 @@ export function fuelAdvanceEnabled(periods: FuelAdvancePeriod[]) {
 }
 
 /**
- * Bật: mở khoảng mới từ `now`. Tắt: đóng khoảng đang mở tại `now`. Đã đúng
- * trạng thái thì trả nguyên danh sách (không tạo khoảng rỗng).
+ * Bật / tắt và đổi xe áp dụng, có hiệu lực từ `now`:
+ * - Tắt: đóng khoảng đang mở.
+ * - Bật: mở khoảng mới với danh sách xe đang chọn.
+ * - Đổi xe khi đang bật: đóng khoảng cũ, mở khoảng mới với danh sách mới.
+ * - Đổi xe khi đang tắt: chỉ lưu danh sách cho lần bật tới.
+ * Không đổi gì thì trả nguyên cấu hình (không tạo khoảng rỗng).
  */
-export function toggleFuelAdvancePeriods(
-  periods: FuelAdvancePeriod[],
-  enabled: boolean,
+export function changeFuelAdvanceConfig(
+  config: FuelAdvanceConfig,
+  change: { enabled?: boolean; vehicleIds?: number[] },
   now: Date,
-): FuelAdvancePeriod[] {
-  if (fuelAdvanceEnabled(periods) === enabled) return periods;
-  return enabled
-    ? [...periods, { from: now, to: null }]
-    : periods.map((period) =>
-        period.to === null ? { ...period, to: now } : period,
-      );
+): FuelAdvanceConfig {
+  const vehicleIds =
+    change.vehicleIds === undefined
+      ? config.vehicleIds
+      : normalizeVehicleIds(change.vehicleIds);
+  const open = config.periods.find((period) => period.to === null);
+  const enabled = change.enabled ?? Boolean(open);
+  const keepOpen =
+    open && enabled && sameVehicleIds(open.vehicleIds, vehicleIds);
+  if (keepOpen || (!open && !enabled)) {
+    return sameVehicleIds(config.vehicleIds, vehicleIds)
+      ? config
+      : { ...config, vehicleIds };
+  }
+  const periods = config.periods.map((period) =>
+    period === open ? { ...period, to: now } : period,
+  );
+  if (enabled) periods.push({ from: now, to: null, vehicleIds });
+  return { vehicleIds, periods };
 }
 
 /** Dạng lưu vào cột JSON. */
-export function serializeFuelAdvancePeriods(periods: FuelAdvancePeriod[]) {
-  return periods.map((period) => ({
-    from: period.from.toISOString(),
-    to: period.to ? period.to.toISOString() : null,
-  }));
+export function serializeFuelAdvanceConfig(config: FuelAdvanceConfig) {
+  return {
+    vehicleIds: config.vehicleIds,
+    periods: config.periods.map((period) => ({
+      from: period.from.toISOString(),
+      to: period.to ? period.to.toISOString() : null,
+      vehicleIds: period.vehicleIds,
+    })),
+  };
 }
 
 /** Phiếu xăng Kho HN trong khoảng bật: không gom Approval tuần, không chi riêng. */
@@ -111,6 +194,9 @@ export function fuelAdvanceEntryWhere(
               gte: period.from,
               ...(period.to ? { lt: period.to } : {}),
             },
+            ...(period.vehicleIds
+              ? { vehicleId: { in: period.vehicleIds } }
+              : {}),
           })),
         }
       : { id: { in: [] } }),
@@ -122,6 +208,8 @@ export function isFuelAdvanceEntry(
     branchId?: number | null;
     category?: string | null;
     occurredAt?: Date | string | null;
+    /** Bắt buộc có trong select: khoảng bật chỉ áp dụng cho xe đã chọn. */
+    vehicleId: number | null;
   },
   periods: FuelAdvancePeriod[],
 ) {
@@ -134,7 +222,11 @@ export function isFuelAdvanceEntry(
   const at = new Date(entry.occurredAt).getTime();
   return periods.some(
     (period) =>
-      at >= period.from.getTime() && (!period.to || at < period.to.getTime()),
+      at >= period.from.getTime() &&
+      (!period.to || at < period.to.getTime()) &&
+      (!period.vehicleIds ||
+        (entry.vehicleId != null &&
+          period.vehicleIds.includes(entry.vehicleId))),
   );
 }
 

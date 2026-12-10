@@ -8,10 +8,10 @@ import {
   vehicleStatusText,
   type VehicleEntryExportEntry,
 } from './vehicle-entry-export';
-import { resolveFuelAdvancePeriods } from './fuel-advance';
+import { resolveFuelAdvanceConfig } from './fuel-advance';
 
 /** Chưa từng bấm công tắc: đang bật từ 14/11/2026. */
-const FUEL_ADVANCE_PERIODS = resolveFuelAdvancePeriods(null);
+const FUEL_ADVANCE_PERIODS = resolveFuelAdvanceConfig(null).periods;
 
 const metrics = (patch: Partial<FuelMetrics> = {}): FuelMetrics => ({
   prevOdo: 60191,
@@ -151,9 +151,17 @@ describe('vehicleEntryExportRow', () => {
       {
         from: FUEL_ADVANCE_PERIODS[0].from,
         to: new Date('2026-11-16T00:00:00Z'),
+        vehicleIds: null,
       },
     ];
     expect(vehicleStatusText(reviewed, turnedOff)).not.toBe(
+      'Trừ tiền ứng xăng',
+    );
+    // Bật nhưng chỉ cho xe khác: hiện trạng thái thường.
+    const otherVehicle = [
+      { from: FUEL_ADVANCE_PERIODS[0].from, to: null, vehicleIds: [999] },
+    ];
+    expect(vehicleStatusText(reviewed, otherVehicle)).not.toBe(
       'Trừ tiền ứng xăng',
     );
   });
