@@ -1,6 +1,6 @@
 import { Prisma } from '@prisma/client';
 import { activeAttachments } from './entry-files';
-import { isFuelAdvanceEntry } from './fuel-advance';
+import { isFuelAdvanceEntry, type FuelAdvancePeriod } from './fuel-advance';
 import { INTERNAL_FINANCE_CATEGORY } from './internal-finance.constants';
 import type { FuelMetrics } from '../vehicles/vehicle-metrics';
 import { FUEL_NORM_TOLERANCE } from '../vehicles/vehicles.constants';
@@ -177,10 +177,16 @@ export function vehicleCheckText(metrics?: FuelMetrics | null) {
   return metrics?.nextOdo == null ? 'Chờ lần đổ sau' : 'Chưa đủ dữ liệu';
 }
 
-/** Chữ cột "Trạng thái": phiếu xăng Kho HN đủ 2 tick là "Trừ tiền ứng xăng". */
-export function vehicleStatusText(entry: VehicleEntryExportEntry) {
+/**
+ * Chữ cột "Trạng thái": phiếu xăng Kho HN trong khoảng bật tiền ứng, đủ 2 tick
+ * là "Trừ tiền ứng xăng".
+ */
+export function vehicleStatusText(
+  entry: VehicleEntryExportEntry,
+  fuelAdvancePeriods: FuelAdvancePeriod[],
+) {
   const fuelAdvanceUsed =
-    isFuelAdvanceEntry(entry) &&
+    isFuelAdvanceEntry(entry, fuelAdvancePeriods) &&
     Boolean(entry.managerReviewedAt && entry.accountantReviewedAt) &&
     !['CANCELLED', 'REJECTED'].includes(entry.status);
   return fuelAdvanceUsed
@@ -191,7 +197,8 @@ export function vehicleStatusText(entry: VehicleEntryExportEntry) {
 export function vehicleEntryExportRow(
   entry: VehicleEntryExportEntry,
   stt: number,
-  metrics?: FuelMetrics | null,
+  metrics: FuelMetrics | null | undefined,
+  fuelAdvancePeriods: FuelAdvancePeriod[],
 ) {
   const isFuel = entry.category === INTERNAL_FINANCE_CATEGORY.FUEL;
   const services = entry.vehicleServiceTypes?.length
@@ -212,7 +219,7 @@ export function vehicleEntryExportRow(
     odo: numberOrBlank(entry.vehicleOdo),
     payer: entry.payer?.name || '',
     note: entry.note || '',
-    status: vehicleStatusText(entry),
+    status: vehicleStatusText(entry, fuelAdvancePeriods),
     cancelReason:
       entry.status === 'CANCELLED' ? entry.cancelReason || 'Đã hủy' : '',
     batch: entry.weeklyBatch?.code || '',

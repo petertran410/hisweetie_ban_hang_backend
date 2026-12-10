@@ -8,6 +8,10 @@ import {
   vehicleStatusText,
   type VehicleEntryExportEntry,
 } from './vehicle-entry-export';
+import { resolveFuelAdvancePeriods } from './fuel-advance';
+
+/** Chưa từng bấm công tắc: đang bật từ 14/11/2026. */
+const FUEL_ADVANCE_PERIODS = resolveFuelAdvancePeriods(null);
 
 const metrics = (patch: Partial<FuelMetrics> = {}): FuelMetrics => ({
   prevOdo: 60191,
@@ -82,7 +86,12 @@ describe('vehicleCheckText', () => {
 
 describe('vehicleEntryExportRow', () => {
   it('phiếu xăng: số đo, kỳ sau và l/100km làm tròn 2 số lẻ', () => {
-    const row = vehicleEntryExportRow(entry(), 1, metrics());
+    const row = vehicleEntryExportRow(
+      entry(),
+      1,
+      metrics(),
+      FUEL_ADVANCE_PERIODS,
+    );
 
     expect(row).toMatchObject({
       stt: 1,
@@ -110,6 +119,8 @@ describe('vehicleEntryExportRow', () => {
         cancelReason: 'Nhập trùng',
       }),
       2,
+      undefined,
+      FUEL_ADVANCE_PERIODS,
     );
 
     expect(row.services).toBe('Rửa xe, Thay nhớt');
@@ -126,9 +137,24 @@ describe('vehicleEntryExportRow', () => {
       accountantReviewedAt: new Date(),
     });
 
-    expect(vehicleStatusText(reviewed)).toBe('Trừ tiền ứng xăng');
-    expect(vehicleStatusText({ ...reviewed, status: 'CANCELLED' })).toBe(
-      'Đã hủy',
+    expect(vehicleStatusText(reviewed, FUEL_ADVANCE_PERIODS)).toBe(
+      'Trừ tiền ứng xăng',
+    );
+    expect(
+      vehicleStatusText(
+        { ...reviewed, status: 'CANCELLED' },
+        FUEL_ADVANCE_PERIODS,
+      ),
+    ).toBe('Đã hủy');
+    // Đổ sau lúc tắt trừ tiền ứng: hiện trạng thái thường.
+    const turnedOff = [
+      {
+        from: FUEL_ADVANCE_PERIODS[0].from,
+        to: new Date('2026-11-16T00:00:00Z'),
+      },
+    ];
+    expect(vehicleStatusText(reviewed, turnedOff)).not.toBe(
+      'Trừ tiền ứng xăng',
     );
   });
 });

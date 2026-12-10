@@ -38,6 +38,8 @@ function fixture(options: { auditLedger?: boolean } = {}) {
     },
   };
   const prisma: any = {
+    // Chưa từng bấm công tắc tiền ứng xăng: phiếu xăng Kho HN trừ tiền ứng từ 14/11/2026.
+    settings: { findFirst: jest.fn().mockResolvedValue(null) },
     user: {
       findUnique: jest.fn().mockResolvedValue({
         larkUserId: 'ou_user',

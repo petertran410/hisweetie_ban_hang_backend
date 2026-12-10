@@ -17,10 +17,15 @@ import {
  * Tiền ứng xăng xe Kho HN: đơn PHIẾU CHI Lark (Kho Hà Nội / Chi phí kho / Xăng
  * xe) đã duyệt cộng vào tiền ứng; phiếu xăng Kho HN đủ 2 tick trừ vào tiền ứng,
  * không vào Approval tuần, không trừ quỹ (quỹ đã trừ lúc chi đơn PHIẾU CHI).
+ * Chỉ phiếu có ngày giờ đổ nằm trong một khoảng đang bật (Cài đặt › Tài chính
+ * nội bộ) mới theo luồng này; ngoài khoảng: vào Approval tuần như phiếu khác.
  */
 export const FUEL_ADVANCE_BRANCH_ID = 6;
 
-/** Đơn duyệt / phiếu xăng có ngày đổ từ mốc này mới theo luồng tiền ứng. */
+/**
+ * Ngày bắt đầu sổ tiền ứng (đơn PHIẾU CHI, khoản nhập tay) và đầu khoảng bật
+ * mặc định khi chưa từng bấm công tắc.
+ */
 export const FUEL_ADVANCE_FROM = new Date('2026-11-14T00:00:00+07:00');
 
 export const FUEL_ADVANCE_ISSUE_BLOCK =
@@ -29,23 +34,107 @@ export const FUEL_ADVANCE_ISSUE_BLOCK =
 export const FUEL_ADVANCE_BATCH_BLOCK =
   'Batch còn phiếu xăng Kho HN trừ vào tiền ứng xăng: bấm Tổng hợp lại tuần trước khi gửi';
 
-/** Phiếu xăng Kho HN từ mốc: không gom Approval tuần, không chi riêng. */
-export const fuelAdvanceEntryWhere: Prisma.InternalFinanceEntryWhereInput = {
-  branchId: FUEL_ADVANCE_BRANCH_ID,
-  category: INTERNAL_FINANCE_CATEGORY.FUEL,
-  occurredAt: { gte: FUEL_ADVANCE_FROM },
-};
+/** Khoảng [from, to) theo ngày giờ đổ mà phiếu xăng Kho HN trừ vào tiền ứng. */
+export interface FuelAdvancePeriod {
+  from: Date;
+  /** null: đang bật. */
+  to: Date | null;
+}
 
-export function isFuelAdvanceEntry(entry: {
-  branchId?: number | null;
-  category?: string | null;
-  occurredAt?: Date | string | null;
-}) {
-  return (
-    entry.branchId === FUEL_ADVANCE_BRANCH_ID &&
-    entry.category === INTERNAL_FINANCE_CATEGORY.FUEL &&
-    Boolean(entry.occurredAt) &&
-    new Date(entry.occurredAt as Date).getTime() >= FUEL_ADVANCE_FROM.getTime()
+/** Cột `settings.fuel_advance_periods`; null / sai dạng = mặc định đang bật từ mốc. */
+export function resolveFuelAdvancePeriods(raw: unknown): FuelAdvancePeriod[] {
+  if (!Array.isArray(raw)) return [{ from: FUEL_ADVANCE_FROM, to: null }];
+  const periods: FuelAdvancePeriod[] = [];
+  for (const item of raw as Array<{ from?: unknown; to?: unknown }>) {
+    if (typeof item?.from !== 'string') continue;
+    if (item.to != null && typeof item.to !== 'string') continue;
+    const from = new Date(item.from);
+    const to = typeof item.to === 'string' ? new Date(item.to) : null;
+    if (Number.isNaN(from.getTime()) || (to && Number.isNaN(to.getTime())))
+      continue;
+    periods.push({ from, to });
+  }
+  return periods.sort((a, b) => a.from.getTime() - b.from.getTime());
+}
+
+/** Đọc các khoảng bật từ cài đặt (một dòng, không cache). */
+export async function loadFuelAdvancePeriods(
+  db: Pick<Prisma.TransactionClient, 'settings'>,
+) {
+  const settings = await db.settings.findFirst({
+    select: { fuelAdvancePeriods: true },
+  });
+  return resolveFuelAdvancePeriods(settings?.fuelAdvancePeriods ?? null);
+}
+
+export function fuelAdvanceEnabled(periods: FuelAdvancePeriod[]) {
+  return periods.some((period) => period.to === null);
+}
+
+/**
+ * Bật: mở khoảng mới từ `now`. Tắt: đóng khoảng đang mở tại `now`. Đã đúng
+ * trạng thái thì trả nguyên danh sách (không tạo khoảng rỗng).
+ */
+export function toggleFuelAdvancePeriods(
+  periods: FuelAdvancePeriod[],
+  enabled: boolean,
+  now: Date,
+): FuelAdvancePeriod[] {
+  if (fuelAdvanceEnabled(periods) === enabled) return periods;
+  return enabled
+    ? [...periods, { from: now, to: null }]
+    : periods.map((period) =>
+        period.to === null ? { ...period, to: now } : period,
+      );
+}
+
+/** Dạng lưu vào cột JSON. */
+export function serializeFuelAdvancePeriods(periods: FuelAdvancePeriod[]) {
+  return periods.map((period) => ({
+    from: period.from.toISOString(),
+    to: period.to ? period.to.toISOString() : null,
+  }));
+}
+
+/** Phiếu xăng Kho HN trong khoảng bật: không gom Approval tuần, không chi riêng. */
+export function fuelAdvanceEntryWhere(
+  periods: FuelAdvancePeriod[],
+): Prisma.InternalFinanceEntryWhereInput {
+  return {
+    branchId: FUEL_ADVANCE_BRANCH_ID,
+    category: INTERNAL_FINANCE_CATEGORY.FUEL,
+    // Không có khoảng nào: điều kiện không khớp phiếu nào.
+    ...(periods.length
+      ? {
+          OR: periods.map((period) => ({
+            occurredAt: {
+              gte: period.from,
+              ...(period.to ? { lt: period.to } : {}),
+            },
+          })),
+        }
+      : { id: { in: [] } }),
+  };
+}
+
+export function isFuelAdvanceEntry(
+  entry: {
+    branchId?: number | null;
+    category?: string | null;
+    occurredAt?: Date | string | null;
+  },
+  periods: FuelAdvancePeriod[],
+) {
+  if (
+    entry.branchId !== FUEL_ADVANCE_BRANCH_ID ||
+    entry.category !== INTERNAL_FINANCE_CATEGORY.FUEL ||
+    !entry.occurredAt
+  )
+    return false;
+  const at = new Date(entry.occurredAt).getTime();
+  return periods.some(
+    (period) =>
+      at >= period.from.getTime() && (!period.to || at < period.to.getTime()),
   );
 }
 
@@ -53,33 +142,40 @@ export function isFuelAdvanceEntry(entry: {
  * Phiếu xăng đã trừ vào tiền ứng: đủ 2 tick, còn hiệu lực, chưa chi riêng và
  * không nằm trong Approval tuần đã gửi.
  */
-export const fuelAdvanceUsedWhere: Prisma.InternalFinanceEntryWhereInput = {
-  ...fuelAdvanceEntryWhere,
-  direction: 'EXPENSE',
-  managerReviewedAt: { not: null },
-  accountantReviewedAt: { not: null },
-  status: {
-    notIn: [
-      INTERNAL_FINANCE_STATUS.CANCELLED,
-      INTERNAL_FINANCE_STATUS.REJECTED,
-    ],
-  },
-  cashIssued: false,
-  cashFlowId: null,
-  OR: [
-    { weeklyBatchId: null },
+export const fuelAdvanceUsedWhere = (
+  periods: FuelAdvancePeriod[],
+): Prisma.InternalFinanceEntryWhereInput => ({
+  // AND: cả hai vế đều có OR (khoảng bật / batch tuần), gộp phẳng sẽ ghi đè.
+  AND: [
+    fuelAdvanceEntryWhere(periods),
     {
-      weeklyBatch: {
-        status: {
-          in: [
-            INTERNAL_FINANCE_WEEKLY_STATUS.DRAFT,
-            INTERNAL_FINANCE_WEEKLY_STATUS.READY,
-          ],
-        },
+      direction: 'EXPENSE',
+      managerReviewedAt: { not: null },
+      accountantReviewedAt: { not: null },
+      status: {
+        notIn: [
+          INTERNAL_FINANCE_STATUS.CANCELLED,
+          INTERNAL_FINANCE_STATUS.REJECTED,
+        ],
       },
+      cashIssued: false,
+      cashFlowId: null,
+      OR: [
+        { weeklyBatchId: null },
+        {
+          weeklyBatch: {
+            status: {
+              in: [
+                INTERNAL_FINANCE_WEEKLY_STATUS.DRAFT,
+                INTERNAL_FINANCE_WEEKLY_STATUS.READY,
+              ],
+            },
+          },
+        },
+      ],
     },
   ],
-};
+});
 
 const FUEL_VOUCHER = {
   departments: ['kho ha noi', 'kho hn'],

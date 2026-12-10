@@ -6,7 +6,11 @@ import {
   FUEL_ADVANCE_BATCH_BLOCK,
   fuelAdvanceEntryWhere,
   fuelAdvanceUsedWhere,
+  resolveFuelAdvancePeriods,
 } from './fuel-advance';
+
+/** Chưa từng bấm công tắc: phiếu xăng Kho HN trừ tiền ứng từ 14/11/2026. */
+const DEFAULT_FUEL_PERIODS = resolveFuelAdvancePeriods(null);
 
 describe('InternalFinanceService', () => {
   const makeService = (overrides: any = {}) => {
@@ -41,6 +45,11 @@ describe('InternalFinanceService', () => {
     prisma.internalFundTransaction = {
       findUnique: jest.fn().mockResolvedValue(null),
       ...prisma.internalFundTransaction,
+    };
+    // Chưa từng bấm công tắc tiền ứng xăng: phiếu xăng Kho HN trừ tiền ứng từ 14/11/2026.
+    prisma.settings = {
+      findFirst: jest.fn().mockResolvedValue(null),
+      ...prisma.settings,
     };
     // Chứng từ / hóa đơn: gỡ là đặt removedAt (entry-files), không xóa.
     prisma.internalFinanceAttachment = {
@@ -263,7 +272,9 @@ describe('InternalFinanceService', () => {
       6,
       'view',
     );
-    expect(findMany.mock.calls[0][0].where.AND[0]).toBe(fuelAdvanceUsedWhere);
+    expect(findMany.mock.calls[0][0].where.AND[0]).toEqual(
+      fuelAdvanceUsedWhere(DEFAULT_FUEL_PERIODS),
+    );
     expect(manualFindMany.mock.calls[0][0].where).toMatchObject({
       branchId: 6,
       status: 'ACTIVE',
@@ -390,7 +401,7 @@ describe('InternalFinanceService', () => {
         weeklyBatchId: null,
         occurredAt: { gte: batch.weekStart, lte: batch.weekEnd },
       });
-      expect(where.NOT).toEqual(fuelAdvanceEntryWhere);
+      expect(where.NOT).toEqual(fuelAdvanceEntryWhere(DEFAULT_FUEL_PERIODS));
     });
 
     it('needs the submit or prepare permission to look', async () => {
@@ -1174,12 +1185,12 @@ describe('InternalFinanceService', () => {
       const prepared = setup();
       await prepared.service.prepareWarehouseExpenseBatch(week, user);
       expect(prepared.findMany.mock.calls[0][0].where.NOT).toEqual(
-        fuelAdvanceEntryWhere,
+        fuelAdvanceEntryWhere(DEFAULT_FUEL_PERIODS),
       );
       const carry = setup();
       await carry.service.warehouseCarryOver(user, 6, '2026-11-23');
       expect(carry.findMany.mock.calls[0][0].where.NOT).toEqual(
-        fuelAdvanceEntryWhere,
+        fuelAdvanceEntryWhere(DEFAULT_FUEL_PERIODS),
       );
     });
 
