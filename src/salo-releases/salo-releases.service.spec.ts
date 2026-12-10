@@ -412,6 +412,59 @@ describe('SaloReleasesService – tải lên từng phần', () => {
     );
   });
 
+  it('gửi lại đoạn đã ghi (mất phản hồi) → không lỗi, không nối trùng, đi tiếp được', async () => {
+    const zip = zipBuffer(9_000);
+    const incoming = join(dir, '.incoming', 'Salo-1.0-1.zip');
+    await service.writeChunk('Salo-1.0-1.zip', 0, zip.subarray(0, 3_000));
+    await service.writeChunk(
+      'Salo-1.0-1.zip',
+      3_000,
+      zip.subarray(3_000, 6_000),
+    );
+    // Trình duyệt không nhận được phản hồi của đoạn 3000 nên gửi lại đúng đoạn đó.
+    await expect(
+      service.writeChunk('Salo-1.0-1.zip', 3_000, zip.subarray(3_000, 6_000)),
+    ).resolves.toEqual({ received: 6_000 });
+    await service.writeChunk('Salo-1.0-1.zip', 6_000, zip.subarray(6_000));
+    expect(await fs.readFile(incoming)).toEqual(zip);
+    // Đoạn đầu gửi lại cũng vậy (offset 0 ghi lại đúng dữ liệu đó).
+    await expect(
+      service.writeChunk('Salo-1.0-1.zip', 0, zip.subarray(0, 3_000)),
+    ).resolves.toEqual({ received: 3_000 });
+  });
+
+  it('đoạn chồng một phần lên phần đã có → chỉ ghi phần còn thiếu', async () => {
+    const zip = zipBuffer(6_000);
+    await service.writeChunk('Salo-1.0-1.zip', 0, zip.subarray(0, 4_000));
+    await expect(
+      service.writeChunk('Salo-1.0-1.zip', 3_000, zip.subarray(3_000)),
+    ).resolves.toEqual({ received: 6_000 });
+    expect(await fs.readFile(join(dir, '.incoming', 'Salo-1.0-1.zip'))).toEqual(
+      zip,
+    );
+  });
+
+  it('đã có nhiều hơn cả đoạn → 409', async () => {
+    const zip = zipBuffer(6_000);
+    await service.writeChunk('Salo-1.0-1.zip', 0, zip);
+    await expect(
+      service.writeChunk('Salo-1.0-1.zip', 1_000, zip.subarray(1_000, 2_000)),
+    ).rejects.toThrow(ConflictException);
+  });
+
+  it('lần gửi lại tới cùng lúc với lần trước vẫn chỉ ghi một lần', async () => {
+    const zip = zipBuffer(6_000);
+    await service.writeChunk('Salo-1.0-1.zip', 0, zip.subarray(0, 3_000));
+    const results = await Promise.all([
+      service.writeChunk('Salo-1.0-1.zip', 3_000, zip.subarray(3_000)),
+      service.writeChunk('Salo-1.0-1.zip', 3_000, zip.subarray(3_000)),
+    ]);
+    expect(results).toEqual([{ received: 6_000 }, { received: 6_000 }]);
+    expect(await fs.readFile(join(dir, '.incoming', 'Salo-1.0-1.zip'))).toEqual(
+      zip,
+    );
+  });
+
   it('từ chối tên lạ, đoạn rỗng hoặc quá lớn', async () => {
     await expect(
       service.writeChunk('../x.zip', 0, zipBuffer()),

@@ -49,6 +49,8 @@ export class SaloReleasesService {
   readonly dir: string;
   /** Mỗi lần chỉ một bản được ghi (đọc → kiểm build → ghi file → ghi releases.json). */
   private publishing: Promise<unknown> = Promise.resolve();
+  /** Đoạn đang ghi theo tên file trong .incoming (xem lockIncoming). */
+  private readonly incomingLocks = new Map<string, Promise<unknown>>();
   /** Salo đang nghe /salo-releases/events trên tiến trình này. */
   private readonly watchers = new Set<(notice: SaloReleaseNotice) => void>();
   private watchTimer: NodeJS.Timeout | null = null;
@@ -228,8 +230,12 @@ export class SaloReleasesService {
   // MARK: Tải lên từng phần
 
   /**
-   * Nhận một đoạn của file app (`Salo-<phiên bản>.zip` / `.dmg`), ghi nối vào `.incoming/<tên>`.
-   * offset 0 = bắt đầu lại từ đầu; offset khác phải đúng bằng số byte đã nhận (nếu lệch → 409, trình duyệt tải lại file đó).
+   * Nhận một đoạn của file app (`Salo-<phiên bản>.zip` / `.dmg`), ghi nối vào `.incoming/<tên>`. Trả `received` = số
+   * byte đang có, trình duyệt gửi đoạn sau từ đó.
+   * - offset 0 = bắt đầu lại từ đầu.
+   * - Đoạn gửi lại mà server đã có một phần hay cả đoạn (lần trước ghi xong nhưng phản hồi mất trên đường qua
+   *   Cloudflare) thì chỉ ghi phần còn thiếu, không báo lỗi — không bắt trình duyệt gửi lại cả file.
+   * - Lệch hẳn (thiếu phần trước đoạn, hoặc đã có nhiều hơn cả đoạn) → 409, trình duyệt tải lại file đó từ đầu.
    */
   async writeChunk(
     name: string,
@@ -253,18 +259,24 @@ export class SaloReleasesService {
     const incoming = join(this.dir, SALO_INCOMING_DIR);
     await fs.mkdir(incoming, { recursive: true });
     const path = join(incoming, name);
-    if (offset === 0) {
-      await fs.writeFile(path, data);
-    } else {
+    const end = offset + data.length;
+    return this.lockIncoming(name, async () => {
+      if (offset === 0) {
+        await fs.writeFile(path, data);
+        return { received: end };
+      }
       const received = await this.sizeOf(path);
-      if (received !== offset) {
+      if (received < offset || received > end) {
         throw new ConflictException(
           `Đã nhận ${received} byte của ${name}, không khớp vị trí ${offset}: tải lại file này từ đầu`,
         );
       }
-      await fs.appendFile(path, data);
-    }
-    return { received: offset + data.length };
+      // received === end: cả đoạn đã ghi ở lần gửi trước.
+      if (received < end) {
+        await fs.appendFile(path, data.subarray(received - offset));
+      }
+      return { received: end };
+    });
   }
 
   /**
@@ -367,6 +379,23 @@ export class SaloReleasesService {
   private enqueue<T>(task: () => Promise<T>): Promise<T> {
     const run = this.publishing.then(task);
     this.publishing = run.catch(() => undefined);
+    return run;
+  }
+
+  /**
+   * Các đoạn của cùng một file ghi lần lượt (đọc dung lượng → nối): lần gửi lại tới khi lần trước còn đang ghi thì
+   * thấy đúng số byte đã có, không nối trùng dữ liệu.
+   */
+  private lockIncoming<T>(name: string, task: () => Promise<T>): Promise<T> {
+    const previous = this.incomingLocks.get(name) ?? Promise.resolve();
+    const run = previous.then(task);
+    const settled = run.catch(() => undefined);
+    this.incomingLocks.set(name, settled);
+    void settled.then(() => {
+      if (this.incomingLocks.get(name) === settled) {
+        this.incomingLocks.delete(name);
+      }
+    });
     return run;
   }
 
