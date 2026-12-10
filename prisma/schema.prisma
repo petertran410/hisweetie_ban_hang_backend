@@ -2622,6 +2622,9 @@ model Settings {
   larkNewCustomerTaskUserIds       Int[]     @default([]) @map("lark_new_customer_task_user_ids")
   /// Hạn task KH mới = lúc tạo KH + N ngày.
   larkNewCustomerTaskDueDays       Int       @default(1) @map("lark_new_customer_task_due_days")
+  /// Các khoảng phiếu xăng Kho HN trừ vào tiền ứng xăng thay vì vào Approval tuần: [{from, to}] (ISO, to = null: đang bật).
+  /// Null = mặc định từ 14/11/2026, đang bật. Bật/tắt ở /cai-dat/tai-chinh-noi-bo.
+  fuelAdvancePeriods               Json?     @map("fuel_advance_periods")
 
   @@map("settings")
 }

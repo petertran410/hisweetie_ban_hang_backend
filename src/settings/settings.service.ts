@@ -1,5 +1,12 @@
 import { BadRequestException, Injectable } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import {
+  fuelAdvanceEnabled,
+  resolveFuelAdvancePeriods,
+  serializeFuelAdvancePeriods,
+  toggleFuelAdvancePeriods,
+} from '../internal-finance/fuel-advance';
 import { UpdateSettingsDto } from './dto';
 import { AuditLogsService } from 'src/audit-logs/audit-logs.service';
 import {
@@ -33,7 +40,19 @@ export class SettingsService {
       });
     }
 
-    return settings;
+    return this.withFuelAdvancePeriods(settings);
+  }
+
+  /** Trả các khoảng tiền ứng xăng đã resolve (null = mặc định từ 14/11/2026). */
+  private withFuelAdvancePeriods<
+    T extends { fuelAdvancePeriods: Prisma.JsonValue | null },
+  >(settings: T) {
+    return {
+      ...settings,
+      fuelAdvancePeriods: resolveFuelAdvancePeriods(
+        settings.fuelAdvancePeriods,
+      ),
+    };
   }
 
   async updateSettings(dto: UpdateSettingsDto, userId?: number) {
@@ -53,7 +72,21 @@ export class SettingsService {
       larkTaxCodeNotifyUserIds: settings.larkTaxCodeNotifyUserIds,
       larkNewCustomerTaskUserIds: settings.larkNewCustomerTaskUserIds,
       larkNewCustomerTaskDueDays: settings.larkNewCustomerTaskDueDays,
+      fuelAdvanceEnabled: fuelAdvanceEnabled(settings.fuelAdvancePeriods),
     };
+
+    // Bật/tắt trừ tiền ứng xăng: mở / đóng khoảng tại lúc bấm; không đổi thì giữ nguyên.
+    const fuelAdvancePeriods =
+      dto.fuelAdvanceEnabled === undefined ||
+      dto.fuelAdvanceEnabled === before.fuelAdvanceEnabled
+        ? undefined
+        : serializeFuelAdvancePeriods(
+            toggleFuelAdvancePeriods(
+              settings.fuelAdvancePeriods,
+              dto.fuelAdvanceEnabled,
+              new Date(),
+            ),
+          );
 
     const larkTaxCodeNotifyUserIds = await this.normalizeLarkRecipients(
       dto.larkTaxCodeNotifyUserIds,
@@ -77,6 +110,7 @@ export class SettingsService {
         larkTaxCodeNotifyUserIds,
         larkNewCustomerTaskUserIds,
         larkNewCustomerTaskDueDays: dto.larkNewCustomerTaskDueDays,
+        fuelAdvancePeriods,
       },
     });
 
@@ -102,7 +136,7 @@ export class SettingsService {
       });
     }
 
-    return updated;
+    return this.withFuelAdvancePeriods(updated);
   }
 
   /** Người dùng chọn được ở /cai-dat/thong-bao-lark: đang hoạt động và đã gắn Lark ID. */

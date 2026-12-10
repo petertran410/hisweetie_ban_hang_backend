@@ -67,4 +67,12 @@ export class UpdateSettingsDto {
   @Min(1)
   @Max(30)
   larkNewCustomerTaskDueDays?: number;
+
+  /**
+   * Phiếu xăng Kho HN trừ vào tiền ứng xăng (bật) hay vào Approval tuần (tắt),
+   * áp dụng cho phiếu có ngày giờ đổ từ lúc đổi.
+   */
+  @IsOptional()
+  @IsBoolean()
+  fuelAdvanceEnabled?: boolean;
 }

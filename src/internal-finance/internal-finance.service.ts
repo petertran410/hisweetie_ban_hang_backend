@@ -85,7 +85,10 @@ import {
   fuelAdvanceFromManual,
   fuelAdvanceFromVoucher,
   fuelAdvanceUsedWhere,
+  fuelAdvanceEnabled,
   fuelApprovedAt,
+  loadFuelAdvancePeriods,
+  type FuelAdvancePeriod,
   isFuelAdvanceEntry,
   type FuelAdvanceIn,
 } from './fuel-advance';
@@ -1083,11 +1086,12 @@ export class InternalFinanceService {
       amount: Number(sums._sum.amount || 0),
       issuedAmount: Number(issued._sum.amount || 0),
     };
+    const periods = await loadFuelAdvancePeriods(this.prisma);
     return {
-      // Phiếu xăng Kho HN từ mốc: trừ vào tiền ứng xăng, không có "Đã chi".
+      // Phiếu xăng Kho HN trong khoảng bật: trừ vào tiền ứng xăng, không có "Đã chi".
       data: data.map((row) => ({
         ...row,
-        fuelAdvance: isFuelAdvanceEntry(row),
+        fuelAdvance: isFuelAdvanceEntry(row, periods),
       })),
       total,
       page,
@@ -2218,15 +2222,18 @@ export class InternalFinanceService {
     ]);
     if (!isFuel) return { data: rows, total, page, limit };
 
-    const metrics = await this.vehicles.fuelMetrics(
-      rows.map((row: any) => row.vehicleId).filter(Boolean),
-    );
+    const [metrics, periods] = await Promise.all([
+      this.vehicles.fuelMetrics(
+        rows.map((row: any) => row.vehicleId).filter(Boolean),
+      ),
+      loadFuelAdvancePeriods(this.prisma),
+    ]);
     return {
       data: rows.map((row: any) => ({
         ...row,
         metrics: metrics.get(row.id) || null,
-        // Phiếu xăng Kho HN từ mốc: trừ vào tiền ứng xăng, không vào Approval tuần.
-        fuelAdvance: isFuelAdvanceEntry(row),
+        // Phiếu xăng Kho HN trong khoảng bật: trừ vào tiền ứng xăng, không vào Approval tuần.
+        fuelAdvance: isFuelAdvanceEntry(row, periods),
       })),
       total,
       page,
@@ -2326,6 +2333,7 @@ export class InternalFinanceService {
     if (!isFuel) sheet.getColumn('dueAt').numFmt = 'dd/mm/yyyy';
 
     const summary = createVehicleSummary();
+    const fuelAdvancePeriods = await loadFuelAdvancePeriods(this.prisma);
     const BATCH_SIZE = 500;
     let stt = 0;
     let totalAmount = 0;
@@ -2345,7 +2353,7 @@ export class InternalFinanceService {
         const entryMetrics = metrics.get(entry.id) || null;
         summary.add(entry, entryMetrics);
         const excelRow = sheet.addRow(
-          vehicleEntryExportRow(entry, stt, entryMetrics),
+          vehicleEntryExportRow(entry, stt, entryMetrics, fuelAdvancePeriods),
         );
         for (let index = 1; index <= entry.attachments.length; index++)
           excelRow.getCell(`file${index}`).font = {
@@ -2536,6 +2544,7 @@ export class InternalFinanceService {
    */
   async fuelAdvanceLedger(query: FuelAdvanceQueryDto, user: any) {
     await this.vehicles.assertPermission(user, FUEL_ADVANCE_BRANCH_ID, 'view');
+    const periods = await loadFuelAdvancePeriods(this.prisma);
     const from = query.fromDate ? fundDayStart(query.fromDate) : undefined;
     const to = query.toDate ? this.nextFundDayStart(query.toDate) : undefined;
     // Lọc thô theo chữ khoản mục trong form; khớp đủ 3 ô ở fuelAdvanceFromVoucher.
@@ -2582,7 +2591,7 @@ export class InternalFinanceService {
     const entries = await this.prisma.internalFinanceEntry.findMany({
       where: {
         AND: [
-          fuelAdvanceUsedWhere,
+          fuelAdvanceUsedWhere(periods),
           ...(to ? [{ occurredAt: { lt: to } }] : []),
         ],
       },
@@ -2607,7 +2616,12 @@ export class InternalFinanceService {
       creatorId: entry.creator?.id ?? null,
       creatorName: entry.creator?.name ?? null,
     }));
-    return buildFuelAdvanceLedger(advances, usages, { from, to });
+    return {
+      ...buildFuelAdvanceLedger(advances, usages, { from, to }),
+      // Đang tắt: phiếu xăng có giờ đổ từ lúc tắt vào Approval tuần.
+      enabled: fuelAdvanceEnabled(periods),
+      periods,
+    };
   }
 
   /**
@@ -3384,9 +3398,14 @@ export class InternalFinanceService {
         );
       }
 
+      const fuelAdvancePeriods = await loadFuelAdvancePeriods(tx);
       const entries = await tx.internalFinanceEntry.findMany({
         where: {
-          ...this.weeklyEligibleWhere(dto.branchId, options),
+          ...this.weeklyEligibleWhere(
+            dto.branchId,
+            options,
+            fuelAdvancePeriods,
+          ),
           OR: [
             // Phiếu trong tuần (chưa vào tuần nào, hoặc đang ở batch này).
             {
@@ -3423,6 +3442,7 @@ export class InternalFinanceService {
               categories: options.allowedCategories,
               excludeBatchId: existing?.id,
               carryOverIgnored: true,
+              fuelAdvancePeriods,
             })
           : '';
         throw new BadRequestException(
@@ -3626,6 +3646,7 @@ export class InternalFinanceService {
   private weeklyEligibleWhere(
     branchId: number,
     options: WeeklyGatherOptions,
+    fuelAdvancePeriods: FuelAdvancePeriod[],
   ): Prisma.InternalFinanceEntryWhereInput {
     return {
       branchId,
@@ -3636,8 +3657,8 @@ export class InternalFinanceService {
         : {}),
       cashFlowId: null,
       cashIssued: false,
-      // Phiếu xăng Kho HN từ mốc trừ vào tiền ứng xăng, không gom tuần.
-      NOT: fuelAdvanceEntryWhere,
+      // Phiếu xăng Kho HN trong khoảng bật trừ vào tiền ứng xăng, không gom tuần.
+      NOT: fuelAdvanceEntryWhere(fuelAdvancePeriods),
       // Kho: dòng đồng bộ về cũng gom được khi đã đủ hai tick. Chi nhánh
       // khác giữ nguyên: khoản nhập lịch sử chỉ để hiển thị.
       ...(options.requireBothChecks
@@ -3659,9 +3680,14 @@ export class InternalFinanceService {
     batch: { branchId: number; weekStart: Date; weekEnd: Date },
   ): Promise<LateWeeklyEntry[]> {
     if (!this.isWarehouseBranch(batch.branchId)) return [];
+    const fuelAdvancePeriods = await loadFuelAdvancePeriods(db);
     return db.internalFinanceEntry.findMany({
       where: {
-        ...this.weeklyEligibleWhere(batch.branchId, WAREHOUSE_WEEKLY_OPTIONS),
+        ...this.weeklyEligibleWhere(
+          batch.branchId,
+          WAREHOUSE_WEEKLY_OPTIONS,
+          fuelAdvancePeriods,
+        ),
         occurredAt: { gte: batch.weekStart, lte: batch.weekEnd },
         weeklyBatchId: null,
       },
@@ -3719,8 +3745,10 @@ export class InternalFinanceService {
       excludeBatchId?: number;
       /** Đang bỏ tích "Gộp phiếu sót": báo số phiếu sót bị bỏ qua. */
       carryOverIgnored?: boolean;
+      fuelAdvancePeriods: FuelAdvancePeriod[];
     },
   ) {
+    const fuelAdvanceWhere = fuelAdvanceEntryWhere(scope.fuelAdvancePeriods);
     const inWeek: Prisma.InternalFinanceEntryWhereInput = {
       branchId: scope.branchId,
       direction: INTERNAL_FINANCE_DIRECTION.EXPENSE,
@@ -3730,9 +3758,9 @@ export class InternalFinanceService {
         ? { category: { in: scope.categories } }
         : {}),
     };
-    // Phiếu xăng Kho HN từ mốc không gom tuần: đếm riêng để báo lý do.
+    // Phiếu xăng Kho HN trong khoảng bật không gom tuần: đếm riêng để báo lý do.
     const base: Prisma.InternalFinanceEntryWhereInput = {
-      AND: [inWeek, { NOT: fuelAdvanceEntryWhere }],
+      AND: [inWeek, { NOT: fuelAdvanceWhere }],
     };
     const free: Prisma.InternalFinanceEntryWhereInput = scope.excludeBatchId
       ? {
@@ -3776,7 +3804,7 @@ export class InternalFinanceService {
         },
       }),
       tx.internalFinanceEntry.count({
-        where: { AND: [inWeek, fuelAdvanceEntryWhere] },
+        where: { AND: [inWeek, fuelAdvanceWhere] },
       }),
     ]);
     const range = [scope.weekStart, scope.weekEnd]
@@ -3804,7 +3832,7 @@ export class InternalFinanceService {
             ...(scope.categories?.length
               ? { category: { in: scope.categories } }
               : {}),
-            NOT: fuelAdvanceEntryWhere,
+            NOT: fuelAdvanceWhere,
           },
         })
       : 0;
@@ -3925,9 +3953,15 @@ export class InternalFinanceService {
     };
     await this.prisma.$transaction(async (tx) => {
       await this.internalFund.lockBranch(tx, [batch.branchId]);
-      // Batch gom trước khi đổi luồng xăng: phải gom lại để phiếu xăng rơi ra.
+      // Batch gom trước khi bật lại luồng tiền ứng: phải gom lại để phiếu xăng rơi ra.
+      const fuelAdvancePeriods = await loadFuelAdvancePeriods(tx);
       const fuelAdvance = await tx.internalFinanceEntry.count({
-        where: { AND: [{ weeklyBatchId: batch.id }, fuelAdvanceEntryWhere] },
+        where: {
+          AND: [
+            { weeklyBatchId: batch.id },
+            fuelAdvanceEntryWhere(fuelAdvancePeriods),
+          ],
+        },
       });
       if (fuelAdvance) throw new BadRequestException(FUEL_ADVANCE_BATCH_BLOCK);
       // Phiếu đủ tick sau lần Tổng hợp: chỉ gửi khi người gửi đã chọn bỏ qua.
@@ -4099,6 +4133,7 @@ export class InternalFinanceService {
     await this.assertWeeklyApprovalPermission(user, branchId, 'prepare');
     if (!this.isWarehouseBranch(branchId)) return { data: [], total: 0 };
     const start = fundDayStart(weekStart);
+    const fuelAdvancePeriods = await loadFuelAdvancePeriods(this.prisma);
     const data = await this.prisma.internalFinanceEntry.findMany({
       where: {
         branchId,
@@ -4108,7 +4143,7 @@ export class InternalFinanceService {
         weeklyBatchId: null,
         cashIssued: false,
         cashFlowId: null,
-        NOT: fuelAdvanceEntryWhere,
+        NOT: fuelAdvanceEntryWhere(fuelAdvancePeriods),
         managerReviewedAt: { not: null },
         accountantReviewedAt: { not: null },
         status: {
@@ -4160,6 +4195,7 @@ export class InternalFinanceService {
           'Chỉ thêm được vào batch chưa gửi Approval Lark',
         );
       }
+      const fuelAdvancePeriods = await loadFuelAdvancePeriods(tx);
       const eligible = await tx.internalFinanceEntry.findMany({
         where: {
           id: { in: ids },
@@ -4170,7 +4206,7 @@ export class InternalFinanceService {
           weeklyBatchId: null,
           cashIssued: false,
           cashFlowId: null,
-          NOT: fuelAdvanceEntryWhere,
+          NOT: fuelAdvanceEntryWhere(fuelAdvancePeriods),
           managerReviewedAt: { not: null },
           accountantReviewedAt: { not: null },
           status: {

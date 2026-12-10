@@ -1,13 +1,16 @@
 import { Prisma } from '@prisma/client';
 import { INTERNAL_FINANCE_STATUS } from '../internal-finance/internal-finance.constants';
-import { isFuelAdvanceEntry } from '../internal-finance/fuel-advance';
+import {
+  isFuelAdvanceEntry,
+  loadFuelAdvancePeriods,
+} from '../internal-finance/fuel-advance';
 import {
   approvedExpenseDate,
   fundDateKey,
   isLarkLedgerRecorded,
 } from './internal-fund-ledger.service';
 
-type Db = Pick<Prisma.TransactionClient, 'internalFinanceEntry'>;
+type Db = Pick<Prisma.TransactionClient, 'internalFinanceEntry' | 'settings'>;
 
 /** Phiếu chi đã đồng kiểm nhưng chưa ghi quỹ, kèm ngày quỹ sẽ ghi. */
 export interface CheckedPendingExpense {
@@ -32,6 +35,7 @@ export async function loadCheckedPendingExpenses(
   branchIds: number[],
 ): Promise<CheckedPendingExpense[]> {
   if (!branchIds.length) return [];
+  const fuelAdvancePeriods = await loadFuelAdvancePeriods(db);
   const rows = await db.internalFinanceEntry.findMany({
     where: {
       branchId: { in: branchIds },
@@ -64,7 +68,11 @@ export async function loadCheckedPendingExpenses(
     (rows ?? [])
       // Phiếu xăng trừ tiền ứng và phiếu đã trừ trên sổ quỹ Lark: duyệt xong
       // cũng không trừ quỹ POS.
-      .filter((row) => !isFuelAdvanceEntry(row) && !isLarkLedgerRecorded(row))
+      .filter(
+        (row) =>
+          !isFuelAdvanceEntry(row, fuelAdvancePeriods) &&
+          !isLarkLedgerRecorded(row),
+      )
       .map((row) => ({
         id: row.id,
         code: row.code,
