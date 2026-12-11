@@ -1,3 +1,5 @@
+import { roundMoney } from './money.util';
+
 interface RecalcDebtOptions {
   excludeReturnOrderId?: number; // bỏ 1 RO đang chuyển trạng thái khỏi cấn trừ
   extraDebtOffset?: number; // cộng thêm cấn trừ thủ công (RO hiện tại sắp sang status 4)
@@ -81,11 +83,12 @@ export async function recalcCustomerDebt(
   const totalDebtOffsets =
     Number(offsetSum._sum.refundAmount || 0) + (opts.extraDebtOffset || 0);
 
-  const totalDebt =
+  const totalDebt = roundMoney(
     totalGrandTotal -
-    totalCashFlowReceived +
-    totalCashFlowPaidOut -
-    totalDebtOffsets;
+      totalCashFlowReceived +
+      totalCashFlowPaidOut -
+      totalDebtOffsets,
+  );
 
   await tx.customer.update({
     where: { id: customerId },

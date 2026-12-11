@@ -1576,8 +1576,8 @@ export class PrintTemplatesService {
         const rest = n % 1000000;
         return convert(million) + ' triệu' + (rest ? ' ' + convert(rest) : '');
       }
-      const billion = Math.floor(num / 1000000000);
-      const rest = num % 1000000000;
+      const billion = Math.floor(n / 1000000000);
+      const rest = n % 1000000000;
       return convert(billion) + ' tỷ' + (rest ? ' ' + convert(rest) : '');
     };
 

@@ -1,6 +1,7 @@
 import { BadRequestException, Injectable } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import { roundMoney } from '../common/money.util';
 import { searchCustomersAndSavedNames } from '../common/customer-search.util';
 import {
   CreateCashFlowDto,
@@ -257,7 +258,9 @@ export class CashFlowsService {
           const debtHolder = customer;
 
           const debtChange = dto.isReceipt ? -dto.amount : dto.amount;
-          const newTotalDebt = Number(debtHolder?.totalDebt || 0) + debtChange;
+          const newTotalDebt = roundMoney(
+            Number(debtHolder?.totalDebt || 0) + debtChange,
+          );
 
           await tx.customer.update({
             where: { id: debtHolderId },
@@ -341,9 +344,11 @@ export class CashFlowsService {
               0,
             );
 
-            const paidAmount = sumPayments + sumCtns;
+            const paidAmount = roundMoney(sumPayments + sumCtns);
 
-            const debtAmount = Number(invoice.grandTotal) - paidAmount;
+            const debtAmount = roundMoney(
+              Number(invoice.grandTotal) - paidAmount,
+            );
             const currentStatus = invoice.status;
             let newStatus = currentStatus;
 
@@ -400,7 +405,10 @@ export class CashFlowsService {
               throw new Error(`Hóa đơn không thuộc về khách hàng này`);
             }
 
-            if (debtOffset.amount > Number(invoiceData.debtAmount)) {
+            if (
+              roundMoney(debtOffset.amount) >
+              roundMoney(Number(invoiceData.debtAmount))
+            ) {
               throw new Error(
                 `Số tiền cấn trừ ${debtOffset.amount} vượt quá công nợ ${invoiceData.debtAmount} của hóa đơn ${invoiceData.code}`,
               );
@@ -417,11 +425,12 @@ export class CashFlowsService {
             }
             const ctnCode = `CTN${nextCtnNum.toString().padStart(6, '0')}`;
 
-            const newPaidAmount =
-              Number(invoiceData.paidAmount) + debtOffset.amount;
+            const newPaidAmount = roundMoney(
+              Number(invoiceData.paidAmount) + debtOffset.amount,
+            );
             const newDebtAmount = Math.max(
               0,
-              Number(invoiceData.debtAmount) - debtOffset.amount,
+              roundMoney(Number(invoiceData.debtAmount) - debtOffset.amount),
             );
             const currentStatus = invoiceData.status;
             let invoiceStatus = currentStatus;
@@ -497,12 +506,12 @@ export class CashFlowsService {
               await tx.invoice.update({
                 where: { id: inv.id },
                 data: {
-                  debtAmount: Number(inv.debtAmount) + consume,
+                  debtAmount: roundMoney(Number(inv.debtAmount) + consume),
                   status: 1,
                   statusValue: 'Hoàn thành',
                 },
               });
-              creditToConsume -= consume;
+              creditToConsume = roundMoney(creditToConsume - consume);
             }
           }
         }
@@ -1887,7 +1896,7 @@ export class CashFlowsService {
             depositAmount: sumOrderPayments,
             debtAmount: Math.max(
               0,
-              Number(order.grandTotal) - sumOrderPayments,
+              roundMoney(Number(order.grandTotal) - sumOrderPayments),
             ),
           },
         });
@@ -2159,9 +2168,11 @@ export class CashFlowsService {
         0,
       );
 
-      const paidAmount = sumPayments + sumCtns;
+      const paidAmount = roundMoney(sumPayments + sumCtns);
 
-      const debtAmount = Number(invoice.grandTotal) - paidAmount;
+      const debtAmount = roundMoney(
+        Number(invoice.grandTotal) - paidAmount,
+      );
       const currentStatus = invoice.status;
       let invoiceStatus = currentStatus;
 
@@ -2611,7 +2622,7 @@ export class CashFlowsService {
           }
 
           const currentDebt = Number(invoiceData.debtAmount);
-          if (invoice.amount > currentDebt) {
+          if (roundMoney(invoice.amount) > roundMoney(currentDebt)) {
             throw new Error(
               `Số tiền thanh toán ${invoice.amount} vượt quá công nợ ${currentDebt} của hóa đơn ${invoiceData.code}`,
             );
@@ -2645,17 +2656,21 @@ export class CashFlowsService {
           const invCustId = invoiceData.customerId!;
           amountPerCustomer.set(
             invCustId,
-            (amountPerCustomer.get(invCustId) || 0) + invoice.amount,
+            roundMoney(
+              (amountPerCustomer.get(invCustId) || 0) + invoice.amount,
+            ),
           );
           const ids = paymentIdsByCustomer.get(invCustId) || [];
           ids.push(payment.id);
           paymentIdsByCustomer.set(invCustId, ids);
 
           // Update invoice (GIỮ NGUYÊN)
-          const newPaidAmount = Number(invoiceData.paidAmount) + invoice.amount;
+          const newPaidAmount = roundMoney(
+            Number(invoiceData.paidAmount) + invoice.amount,
+          );
           const newDebtAmount = Math.max(
             0,
-            Number(invoiceData.debtAmount) - invoice.amount,
+            roundMoney(Number(invoiceData.debtAmount) - invoice.amount),
           );
 
           const currentInvStatus = invoiceData.status;
@@ -2706,7 +2721,10 @@ export class CashFlowsService {
             throw new Error(`Hóa đơn không thuộc về khách hàng này`);
           }
 
-          if (debtOffset.amount > Number(invoiceData.debtAmount)) {
+          if (
+            roundMoney(debtOffset.amount) >
+            roundMoney(Number(invoiceData.debtAmount))
+          ) {
             throw new Error(
               `Số tiền cấn trừ ${debtOffset.amount} vượt quá công nợ ${invoiceData.debtAmount} của hóa đơn ${invoiceData.code}`,
             );
@@ -2723,11 +2741,12 @@ export class CashFlowsService {
           }
           const ctnCode = `CTN${nextCtnNum.toString().padStart(6, '0')}`;
 
-          const newPaidAmount =
-            Number(invoiceData.paidAmount) + debtOffset.amount;
+          const newPaidAmount = roundMoney(
+            Number(invoiceData.paidAmount) + debtOffset.amount,
+          );
           const newDebtAmount = Math.max(
             0,
-            Number(invoiceData.debtAmount) - debtOffset.amount,
+            roundMoney(Number(invoiceData.debtAmount) - debtOffset.amount),
           );
           const currentInvStatus2 = invoiceData.status;
           let invoiceStatus = currentInvStatus2;
@@ -2807,12 +2826,12 @@ export class CashFlowsService {
             await tx.invoice.update({
               where: { id: inv.id },
               data: {
-                debtAmount: Number(inv.debtAmount) + consume,
+                debtAmount: roundMoney(Number(inv.debtAmount) + consume),
                 status: 1,
                 statusValue: 'Hoàn thành',
               },
             });
-            creditToConsume -= consume;
+            creditToConsume = roundMoney(creditToConsume - consume);
           }
         }
       }
@@ -2883,11 +2902,15 @@ export class CashFlowsService {
             (sum, amount) => sum + amount,
             0,
           );
-          const unallocated = Number(dto.totalAmount) - allocated;
+          const unallocated = roundMoney(
+            Number(dto.totalAmount) - allocated,
+          );
           if (Math.round(unallocated * 100) > 0) {
             amountPerCustomer.set(
               dto.customerId,
-              (amountPerCustomer.get(dto.customerId) || 0) + unallocated,
+              roundMoney(
+                (amountPerCustomer.get(dto.customerId) || 0) + unallocated,
+              ),
             );
           }
           for (const [custId, custAmount] of amountPerCustomer) {
@@ -3374,7 +3397,7 @@ export class CashFlowsService {
               where: { id: po.id },
               data: { debtAmount: Number(po.debtAmount) + consume },
             });
-            creditToConsume -= consume;
+            creditToConsume = roundMoney(creditToConsume - consume);
           }
         }
       }
