@@ -43,6 +43,7 @@ import { RealtimeService } from 'src/realtime/realtime.service';
 import { searchCustomerIds } from '../common/customer-search.util';
 import { roundMoney } from '../common/money.util';
 import { PromotionsService } from '../promotions/promotions.service';
+import { resolveGiftSwapLines } from '../promotions/promotion-engine';
 import {
   findOrderPriceWarningIds,
   findOrderPriceWarnings,
@@ -292,6 +293,21 @@ export class OrdersService {
       return { effectiveItems: baseItems, extraDiscount: 0, logs: [] };
     }
 
+    // SL quà (gói) client gửi theo CT — để giữ quà đã đổi (giftSwap).
+    const feGiftQtyByPromoProduct = new Map<number, Map<number, number>>();
+    for (const it of dto.items) {
+      if ((it.lineType || 'normal') !== 'gift' || it.promotionId == null)
+        continue;
+      const pid = Number(it.promotionId);
+      const inner =
+        feGiftQtyByPromoProduct.get(pid) || new Map<number, number>();
+      inner.set(
+        Number(it.productId),
+        (inner.get(Number(it.productId)) || 0) + Number(it.quantity || 0),
+      );
+      feGiftQtyByPromoProduct.set(pid, inner);
+    }
+
     const choiceKey = (promotionId: number, triggerProductId?: number | null) =>
       `${promotionId}:${triggerProductId ?? ''}`;
     const choiceMap: Record<string, any> = {};
@@ -338,7 +354,22 @@ export class OrdersService {
     for (const r of applied) {
       const resultKey = choiceKey(r.promotionId, r.triggerProductId);
       let giftLines = r.giftLines as any[];
-      if (
+      if (r.giftSwap) {
+        // Mua N tặng M: thu ngân đổi suất ghép giữa các SP đồng giá.
+        const choice =
+          choiceMap[resultKey] || choiceMap[choiceKey(r.promotionId)];
+        const swapped = resolveGiftSwapLines(
+          r,
+          choice?.rewardSelections,
+          feGiftQtyByPromoProduct.get(Number(r.promotionId)),
+        );
+        if (!swapped) {
+          throw new BadRequestException(
+            `PROMOTION_CHANGED: quà đã đổi không còn khớp giỏ hàng của chương trình "${r.name}"`,
+          );
+        }
+        giftLines = swapped;
+      } else if (
         (r.type === 'BUY_X_GET_Y' || r.type === 'BUY_N_GET_M_SAME') &&
         r.requiresChoice
       ) {

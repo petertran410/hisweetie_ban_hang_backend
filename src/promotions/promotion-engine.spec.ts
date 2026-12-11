@@ -2,6 +2,7 @@ import {
   EngineContext,
   EnginePromotion,
   evaluatePromotions,
+  resolveGiftSwapLines,
 } from './promotion-engine';
 import { PromotionsService } from './promotions.service';
 
@@ -344,6 +345,105 @@ describe('BUY_N_GET_M_SAME cheapest-per-set (LerMao 12+1)', () => {
     expect(res.eligiblePromotions[0].giftLines.map((g) => g.productId)).toEqual(
       [201],
     );
+  });
+
+  describe('đổi thùng quà ghép giữa SP đồng giá', () => {
+    // 201: 18 thùng, 202: 18 thùng → mỗi SP 1 suất khóa, 1 suất ghép (6 + 6).
+    const items = () => [line(201, 18, 10000), line(202, 18, 10000)];
+    const result = () => giftsOf(items()).r!;
+    const qty = (lines: { productId: number; quantity: number }[] | null) =>
+      lines && Object.fromEntries(lines.map((g) => [g.productId, g.quantity]));
+
+    it('khóa suất đủ theo SP, còn suất ghép đổi được; quà mặc định không đổi', () => {
+      const r = result();
+      expect(r.giftSwap).toEqual({
+        totalTimes: 3,
+        perTime: 1,
+        defaultTimes: { 201: 1, 202: 2 },
+        lockedTimes: { 201: 1, 202: 1 },
+        groups: [{ times: 1, productIds: [201, 202] }],
+      });
+      expect(qty(r.giftLines)).toEqual({ 201: 12, 202: 24 });
+      expect(r.autoGift).toBe(true);
+      expect(r.requiresChoice).toBe(false);
+    });
+
+    it('đổi suất ghép sang SP kia', () => {
+      const lines = resolveGiftSwapLines(result(), [
+        { productId: 201, rewardTimes: 2 },
+        { productId: 202, rewardTimes: 1 },
+      ]);
+      expect(qty(lines)).toEqual({ 201: 24, 202: 12 });
+    });
+
+    it('đổi được sang SP đã mua nhưng engine không tự tặng', () => {
+      // 201: 13, 202: 6, 203: 5 → suất khóa của 201, suất ghép chọn 1 trong 3.
+      const r = giftsOf([
+        line(201, 13, 10000),
+        line(202, 6, 10000),
+        line(203, 5, 10000),
+      ]).r!;
+      const lines = resolveGiftSwapLines(r, [
+        { productId: 201, rewardTimes: 1 },
+        { productId: 202, rewardTimes: 1 },
+      ]);
+      expect(qty(lines)).toEqual({ 201: 12, 202: 12 });
+    });
+
+    it('từ chối lựa chọn phá suất khóa, sai tổng hoặc SP lạ', () => {
+      const r = result();
+      const pick = (a: number, b: number) =>
+        resolveGiftSwapLines(r, [
+          { productId: 201, rewardTimes: a },
+          { productId: 202, rewardTimes: b },
+        ]);
+      expect(pick(3, 0)).toBeNull();
+      expect(pick(1, 1)).toBeNull();
+      expect(pick(2, 2)).toBeNull();
+      expect(
+        resolveGiftSwapLines(r, [{ productId: 999, rewardTimes: 3 }]),
+      ).toBeNull();
+    });
+
+    it('không gửi lựa chọn: giữ quà đã đổi theo dòng quà client, lệch thì mặc định', () => {
+      const r = result();
+      const kept = resolveGiftSwapLines(
+        r,
+        [],
+        new Map([
+          [201, 24],
+          [202, 12],
+        ]),
+      );
+      expect(qty(kept)).toEqual({ 201: 24, 202: 12 });
+      const stale = resolveGiftSwapLines(r, [], new Map([[201, 12]]));
+      expect(qty(stale)).toEqual({ 201: 12, 202: 24 });
+    });
+
+    it('khác giá/thùng thì không đổi được', () => {
+      const r = giftsOf([line(201, 18, 15000), line(202, 18, 10000)]).r!;
+      expect(r.giftSwap).toBeUndefined();
+    });
+
+    it('SP có 2 mức giá trong giỏ giữ nguyên mặc định', () => {
+      const r = giftsOf([
+        line(201, 9, 10000),
+        line(201, 9, 10000, 500),
+        line(202, 18, 10000),
+      ]).r!;
+      expect(r.giftSwap).toBeUndefined();
+    });
+
+    it('đủ suất theo từng SP thì không có gì để đổi', () => {
+      const r = giftsOf([line(201, 12, 10000), line(202, 24, 10000)]).r!;
+      expect(r.giftSwap).toBeUndefined();
+    });
+
+    it('trần tổng chương trình giới hạn số suất đổi', () => {
+      const r = giftsOf(items(), lermaoPromo({ maxRewardQuantity: 2 })).r!;
+      const total = Object.values(r.giftSwap?.defaultTimes ?? {});
+      expect(total.reduce((s, n) => s + n, 0)).toBeLessThanOrEqual(2);
+    });
   });
 
   it('BUY_X_GET_Y nhóm quà Y theo bộ lọc dùng refProductMap và bỏ SP loại trừ', () => {

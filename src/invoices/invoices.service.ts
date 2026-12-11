@@ -76,6 +76,7 @@ import {
 import { PackingSlipsService } from '../packing-slips/packing-slips.service';
 import { mapColdCargoInvoice } from '../common/cold-cargo.util';
 import { PromotionsService } from '../promotions/promotions.service';
+import { resolveGiftSwapLines } from '../promotions/promotion-engine';
 import { LarkProductSyncService } from '../lark-sync/services/lark-product-sync.service';
 import {
   LarkInvoiceQuantityNotificationService,
@@ -1850,23 +1851,21 @@ export class InvoicesService {
     logs: any[];
   }> {
     // Gom SL quà (theo GÓI) mà FE gửi lên theo promotionId, TRƯỚC khi lọc bỏ dòng
-    // gift engine. Dùng để tái dựng rewardSelections cho KM cộng dồn cần chọn quà
-    // khi FE gửi thiếu choice (race: tab HĐ-từ-đơn chưa hydrate opt-in cấp tab).
-    // Chỉ dùng khi opts.reconstructCumulativeChoices=true (luồng createFromOrder).
+    // gift engine. Dùng để giữ quà đã đổi (giftSwap) và tái dựng rewardSelections
+    // cho KM cộng dồn cần chọn quà khi FE gửi thiếu choice (race: tab HĐ-từ-đơn
+    // chưa hydrate opt-in cấp tab — chỉ khi opts.reconstructCumulativeChoices).
     const feGiftQtyByPromoProduct = new Map<number, Map<number, number>>();
-    if (opts?.reconstructCumulativeChoices) {
-      for (const it of dto.items) {
-        const isGift = !!(it.isGift || (it.lineType || 'normal') === 'gift');
-        if (!isGift || it.promotionId == null) continue;
-        const pid = Number(it.promotionId);
-        const inner =
-          feGiftQtyByPromoProduct.get(pid) || new Map<number, number>();
-        inner.set(
-          Number(it.productId),
-          (inner.get(Number(it.productId)) || 0) + Number(it.quantity || 0),
-        );
-        feGiftQtyByPromoProduct.set(pid, inner);
-      }
+    for (const it of dto.items) {
+      const isGift = !!(it.isGift || (it.lineType || 'normal') === 'gift');
+      if (!isGift || it.promotionId == null) continue;
+      const pid = Number(it.promotionId);
+      const inner =
+        feGiftQtyByPromoProduct.get(pid) || new Map<number, number>();
+      inner.set(
+        Number(it.productId),
+        (inner.get(Number(it.productId)) || 0) + Number(it.quantity || 0),
+      );
+      feGiftQtyByPromoProduct.set(pid, inner);
     }
 
     // Bỏ dòng gift do KM engine sinh (có promotionId) — BE tự sinh lại.
@@ -1963,8 +1962,23 @@ export class InvoicesService {
     for (const r of applied) {
       const resultKey = choiceKey(r.promotionId, r.triggerProductId);
       let giftLines = r.giftLines as any[];
-      // KM cần thu ngân chọn quà (nhóm Y nhiều SP)
-      if (
+      if (r.giftSwap) {
+        // Mua N tặng M: thu ngân đổi suất ghép giữa các SP đồng giá.
+        const choice =
+          choiceMap[resultKey] || choiceMap[choiceKey(r.promotionId)];
+        const swapped = resolveGiftSwapLines(
+          r,
+          choice?.rewardSelections,
+          feGiftQtyByPromoProduct.get(Number(r.promotionId)),
+        );
+        if (!swapped) {
+          throw new BadRequestException(
+            `PROMOTION_CHANGED: quà đã đổi không còn khớp giỏ hàng của chương trình "${r.name}"`,
+          );
+        }
+        giftLines = swapped;
+      } else if (
+        // KM cần thu ngân chọn quà (nhóm Y nhiều SP)
         (r.type === 'BUY_X_GET_Y' || r.type === 'BUY_N_GET_M_SAME') &&
         r.requiresChoice
       ) {
