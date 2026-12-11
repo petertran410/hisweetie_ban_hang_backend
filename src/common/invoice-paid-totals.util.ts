@@ -2,6 +2,7 @@ import {
   INVOICE_STATUS,
   getStatusLabel,
 } from '../invoices/dto/invoice-status.constants';
+import { roundMoney } from './money.util';
 
 export type InvoicePaidTotals = {
   paidAmount: number;
@@ -20,8 +21,11 @@ export function nextInvoicePaidTotals(
   sumPayments: number,
   sumCtns: number,
 ): InvoicePaidTotals {
-  const paidAmount = sumPayments + sumCtns;
-  const debtAmount = Math.max(0, Number(invoice.grandTotal) - paidAmount);
+  const paidAmount = roundMoney(sumPayments + sumCtns);
+  const debtAmount = Math.max(
+    0,
+    roundMoney(Number(invoice.grandTotal) - paidAmount),
+  );
   if (invoice.status === INVOICE_STATUS.CANCELLED) {
     return { paidAmount, debtAmount };
   }
