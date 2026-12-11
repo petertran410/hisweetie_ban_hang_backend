@@ -401,8 +401,8 @@ export class SmaxChatService {
     const ownOnly = actor.canViewOtherStaffData === false;
     const zaloContacts = customer.zaloContacts.filter(isZaloContact);
     const otherContacts = customer.zaloContacts.filter((c) => !isZaloContact(c));
-    const groupZaloIds = zaloContacts.filter((c) => c.kind === 'group').map((c) => c.zaloId);
-    const sharedIds = [...groupZaloIds, ...otherContacts.map((c) => c.zaloId)];
+    // 1 hội thoại (Zalo cá nhân, nhóm, kênh khác) gắn được nhiều khách → lấy khách khác cùng gắn
+    const sharedIds = [...zaloContacts.map((c) => c.zaloId), ...otherContacts.map((c) => c.zaloId)];
     const [salePic, channels, orders, invoices, packingSlips, shared, lead] = await Promise.all([
       salePicId
         ? this.prisma.user.findUnique({
@@ -471,14 +471,16 @@ export class SmaxChatService {
             },
           })
         : null,
-      // Khách khác cùng gắn nhóm Zalo / hội thoại kênh khác này (vd nhóm chung các chi nhánh)
+      // Khách khác cùng gắn số Zalo cá nhân / nhóm Zalo / hội thoại kênh khác này (vd chủ nhiều chi nhánh)
       sharedIds.length
         ? this.prisma.customerZaloContact.findMany({
             where: { zaloId: { in: sharedIds }, customerId: { not: customerId } },
-            select: { id: true, zaloId: true, customer: { select: { id: true, code: true, name: true } } },
+            select: { id: true, kind: true, zaloId: true, customer: { select: { id: true, code: true, name: true } } },
             orderBy: { createdAt: 'asc' },
           })
-        : Promise.resolve<{ id: number; zaloId: string; customer: { id: number; code: string | null; name: string } }[]>(
+        : Promise.resolve<
+            { id: number; kind: string; zaloId: string; customer: { id: number; code: string | null; name: string } }[]
+          >(
             [],
           ),
       // Lead nguồn của khách (cần leads:view; Sale chỉ thấy lead giao cho mình)
@@ -489,9 +491,11 @@ export class SmaxChatService {
       }) ?? null,
     ]);
 
-    const withShared = <T extends { zaloId: string }>(c: T) => ({
+    const withShared = <T extends { zaloId: string; kind: string }>(c: T) => ({
       ...c,
-      sharedWith: shared.filter((s) => s.zaloId === c.zaloId).map((s) => ({ ...s.customer, contactId: s.id })),
+      sharedWith: shared
+        .filter((s) => s.zaloId === c.zaloId && s.kind === c.kind)
+        .map((s) => ({ ...s.customer, contactId: s.id })),
     });
     // Tên tài khoản Zalo thấy từng số Zalo (cùng 1 người / 1 nhóm, mỗi tài khoản 1 số)
     const groupContacts = zaloContacts.filter((c) => c.kind === 'group');
@@ -515,7 +519,7 @@ export class SmaxChatService {
         user: zaloContacts.find((c) => c.kind === 'user') ?? null,
         users: zaloContacts
           .filter((c) => c.kind === 'user')
-          .map((c) => ({ ...c, pageName: c.pagePid ? (pageNames.get(c.pagePid) ?? null) : null })),
+          .map((c) => ({ ...withShared(c), pageName: c.pagePid ? (pageNames.get(c.pagePid) ?? null) : null })),
         groups: groupContacts.map((c) => ({
           ...withShared(c),
           pageName: c.pagePid ? (pageNames.get(c.pagePid) ?? null) : null,
@@ -1496,7 +1500,7 @@ export class SmaxChatService {
   async createContact(
     customerId: number,
     actor: { id: number; name: string },
-    dto: { kind: 'user' | 'group'; zaloId: string; name?: string; pagePid?: string },
+    dto: { kind: 'user' | 'group'; zaloId: string; name?: string; pagePid?: string; keepExisting?: boolean },
   ) {
     const contact = await this.saveContact(customerId, actor.id, dto);
     // Lead chưa gắn có cùng ID Zalo (tra khi chuyển giao) / cùng hội thoại → tự gắn vào khách
@@ -1512,7 +1516,7 @@ export class SmaxChatService {
   private async saveContact(
     customerId: number,
     actorId: number,
-    dto: { kind: 'user' | 'group'; zaloId: string; name?: string; pagePid?: string },
+    dto: { kind: 'user' | 'group'; zaloId: string; name?: string; pagePid?: string; keepExisting?: boolean },
   ) {
     // tid Zalo cá nhân ("zlw" + số) → lưu số như ID nhập tay
     const zaloId = (dto.zaloId || '').trim().replace(/^zlw(?=\d+$)/, '');
@@ -1545,6 +1549,10 @@ export class SmaxChatService {
           ? !isZaloContact(c) && c.pagePid === pagePid
           : isZaloContact(c) && (c.zaloId === zaloId || c.pagePid === pagePid),
       );
+      if (existing && dto.keepExisting && existing.zaloId !== zaloId) {
+        // "Gắn thêm khách" từ hội thoại: không âm thầm thay số Zalo khách đang dùng trên kênh này
+        throw new ConflictException('Khách đã gắn số Zalo khác trên tài khoản Zalo này — đổi ở "ID Zalo của khách"');
+      }
       if (existing) {
         return this.prisma.customerZaloContact.update({
           where: { id: existing.id },
