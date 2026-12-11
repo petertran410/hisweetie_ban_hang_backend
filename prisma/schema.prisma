@@ -1788,6 +1788,27 @@ model UserBankAccount {
 
 /// Liên kết kênh Zalo (page) trên Smax.AI với người dùng POS (sale).
 /// 1 kênh → tối đa 1 người dùng; 1 người dùng có thể có nhiều kênh.
+/// Salo (app Zalo cho Mac) đã kết nối POS báo tài khoản Zalo đang đăng nhập: 1 dòng / (người dùng POS, máy, tài khoản
+/// Zalo); báo lại thì cập nhật lần thấy gần nhất. Trang Cài đặt → Ứng dụng Salo → Lịch sử liên kết.
+model SaloLink {
+  id          Int      @id @default(autoincrement())
+  userId      Int      @map("user_id")
+  /// X-Device-Id của Salo (cùng mã với dòng auth_sessions của máy đó)
+  deviceId    String   @map("device_id") @db.VarChar(64)
+  zaloUserId  String   @map("zalo_user_id") @db.VarChar(32)
+  zaloName    String?  @map("zalo_name") @db.VarChar(200)
+  /// salo-rs | salo
+  app         String   @db.VarChar(20)
+  appVersion  String?  @map("app_version") @db.VarChar(40)
+  os          String?  @db.VarChar(80)
+  firstSeenAt DateTime @default(now()) @map("first_seen_at")
+  lastSeenAt  DateTime @default(now()) @map("last_seen_at")
+
+  @@unique([userId, deviceId, zaloUserId])
+  @@index([lastSeenAt])
+  @@map("salo_links")
+}
+
 model SmaxChannelUser {
   id        Int      @id @default(autoincrement())
   pagePid   String // page_pid kênh Smax — 1 kênh gắn được nhiều người dùng POS
