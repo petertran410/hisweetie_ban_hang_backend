@@ -1955,7 +1955,13 @@ export class SmaxChatService {
    * gợi ý theo mã KH… trong tên. Không gọi Smax.
    */
   async threadMatch(actorId: number, pagePid: string, tid: string, name?: string, isGroup = false) {
-    await this.assertOwnChannel(actorId, pagePid);
+    // Zalo cá nhân (Salo / Salo2): tài khoản Zalo đăng nhập Salo ("zlw" + uid) đã liên kết tài khoản POS này (Salo báo
+    // qua `salo/links`) được coi là 1 kênh của người dùng, mang quyền của tài khoản POS đó — không cần là kênh Smax.
+    // Còn lại (chưa liên kết Salo, kênh Facebook, OA…) vẫn phải là kênh Smax của bạn.
+    const personalZalo = /^zlw\d+$/.test(pagePid) && /^zlw\d+$/.test(tid);
+    if (!personalZalo || !(await this.isSaloZaloAccount(actorId, pagePid))) {
+      await this.assertOwnChannel(actorId, pagePid);
+    }
     if (!THREAD_TID.test(tid)) throw new BadRequestException('Hội thoại không hợp lệ');
     const zaloweb = /^zlw\d+$/.test(tid);
     const zaloId = zaloweb ? tid.slice(ZALOWEB_PREFIX.length) : tid;
@@ -2317,6 +2323,20 @@ export class SmaxChatService {
   }
 
   // ───────────────────────────── helpers ─────────────────────────────
+
+  /**
+   * Tài khoản Zalo cá nhân `pagePid` ("zlw" + uid) đã đăng nhập Salo / Salo2 và liên kết với người dùng POS `userId`
+   * (dòng `salo_links` do Salo báo lúc kết nối POS).
+   */
+  async isSaloZaloAccount(userId: number, pagePid: string): Promise<boolean> {
+    const uid = /^zlw(\d+)$/.exec(pagePid)?.[1];
+    if (!uid) return false;
+    const link = await this.prisma.saloLink.findFirst({
+      where: { userId, zaloUserId: uid },
+      select: { id: true },
+    });
+    return !!link;
+  }
 
   /**
    * Kênh phải liên kết với chính người gọi và còn trên Smax. zalowebOnly: thao tác chỉ Zalo cá
