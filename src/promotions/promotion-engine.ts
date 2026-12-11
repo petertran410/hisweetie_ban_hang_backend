@@ -134,6 +134,19 @@ export interface RewardOption {
   conversionValue?: number;
 }
 
+/**
+ * BUY_N_GET_M_SAME cộng dồn: quà của suất GHÉP (gom từ phần lẻ nhiều SP) được
+ * đổi giữa các SP đã mua có cùng giá/thùng. Suất đủ N của riêng 1 SP bị khóa.
+ */
+export interface GiftSwap {
+  totalTimes: number;
+  perTime: number; // SL quà mỗi suất, đơn vị CT (gói/thùng)
+  defaultTimes: Record<number, number>; // productId → số suất engine tự chọn
+  lockedTimes: Record<number, number>; // productId → số suất không được đổi đi
+  // Mỗi nhóm = 1 mức giá: `times` suất ghép chia tùy ý cho các SP trong nhóm.
+  groups: { times: number; productIds: number[] }[];
+}
+
 export interface PromotionResult {
   promotionId: number;
   code: string;
@@ -151,6 +164,8 @@ export interface PromotionResult {
   // true: hệ thống tự chọn SP quà (BUY_N_GET_M_SAME: SP đơn giá thấp nhất mỗi
   // suất) — FE không cho thu ngân đổi quà.
   autoGift?: boolean;
+  // Chỉ có khi có suất ghép đổi được. Không đổi gì thì dùng giftLines như cũ.
+  giftSwap?: GiftSwap;
   discountAmount: number;
   giftLines: GiftLine[];
   discountedBuyLines: DiscountedBuyLine[];
@@ -464,23 +479,50 @@ function stockFor(
 /**
  * BUY_N_GET_M_SAME: chọn SP quà theo suất, mỗi suất tặng SP có ĐƠN GIÁ BÁN TRÊN
  * ĐƠN thấp nhất trong suất đó.
- * - Mỗi dòng X (opt-in, khớp nhóm) → (SL, giá) theo đơn vị CT. carton: SL = gói/conv,
- *   giá/thùng = (price − discount) × conv — vì SP có thể khác số gói/thùng.
- * - Xếp dòng từ đắt → rẻ; suất k gồm các đơn vị ở vị trí ((k−1)N, kN]; quà của
- *   suất k là SP chứa vị trí kN (đơn vị cuối = rẻ nhất trong suất).
- * - maxTimes: số suất tối đa sau khi cắt theo trần tổng (null = không cắt).
+ * - lines: từ promoLines (đã xếp đắt → rẻ). carton: SL = gói/conv, giá/thùng =
+ *   (price − discount) × conv — vì SP có thể khác số gói/thùng.
+ * - Suất k gồm các đơn vị ở vị trí ((k−1)N, kN]; quà của suất k là SP chứa vị
+ *   trí kN (đơn vị cuối = rẻ nhất trong suất).
+ * - times: số suất sau khi cắt theo trần tổng.
  * Trả về map productId → số suất được tặng.
  */
 function allocateCheapestPerSet(
+  lines: PromoLine[],
+  N: number,
+  times: number,
+): Map<number, number> {
+  const result = new Map<number, number>();
+  const EPS = 1e-9;
+  let cursor = 0; // index dòng
+  let cumBefore = 0; // tổng SL các dòng trước cursor
+  for (let k = 1; k <= times; k++) {
+    const pos = k * N;
+    while (cursor < lines.length && cumBefore + lines[cursor].qty < pos - EPS) {
+      cumBefore += lines[cursor].qty;
+      cursor++;
+    }
+    const line = lines[Math.min(cursor, lines.length - 1)];
+    if (!line) break;
+    result.set(line.productId, (result.get(line.productId) ?? 0) + 1);
+  }
+  return result;
+}
+
+interface PromoLine {
+  productId: number;
+  qty: number; // đơn vị CT (gói/thùng)
+  price: number; // giá bán trên đơn của 1 đơn vị CT
+}
+
+/** Dòng X hợp lệ quy về đơn vị CT, xếp đắt → rẻ (đồng giá theo productId). */
+function promoLines(
   ctx: EngineContext,
   buyItems: EngineProductRef[],
   p: EnginePromotion,
-  times: number,
-): Map<number, number> {
+): PromoLine[] {
   const rw = p.rewards[0];
   const carton = isCartonMode(p);
-  const N = Number(rw.buyQuantity);
-  const lines = ctx.items
+  return ctx.items
     .filter(
       (it) => itemEnabledForPromo(it, p.id) && itemMatchesBuy(it, buyItems, rw),
     )
@@ -499,22 +541,147 @@ function allocateCheapestPerSet(
     .sort((a, b) =>
       b.price !== a.price ? b.price - a.price : a.productId - b.productId,
     );
+}
 
-  const result = new Map<number, number>();
-  const EPS = 1e-9;
-  let cursor = 0; // index dòng
-  let cumBefore = 0; // tổng SL các dòng trước cursor
-  for (let k = 1; k <= times; k++) {
-    const pos = k * N;
-    while (cursor < lines.length && cumBefore + lines[cursor].qty < pos - EPS) {
-      cumBefore += lines[cursor].qty;
-      cursor++;
-    }
-    const line = lines[Math.min(cursor, lines.length - 1)];
-    if (!line) break;
-    result.set(line.productId, (result.get(line.productId) ?? 0) + 1);
+/**
+ * Phần quà đổi được. Mỗi SP luôn được engine chia ≥ floor(SL / N) suất (các
+ * dòng cùng SP cùng giá nằm liền nhau), phần đó bị khóa; phần dư là suất ghép.
+ * SP có 2 mức giá trong giỏ giữ nguyên mặc định.
+ */
+function buildGiftSwap(
+  lines: PromoLine[],
+  alloc: Map<number, number>,
+  N: number,
+  perTime: number,
+): GiftSwap | undefined {
+  const byProduct = new Map<number, { qty: number; prices: Set<number> }>();
+  for (const l of lines) {
+    const cur = byProduct.get(l.productId) ?? {
+      qty: 0,
+      prices: new Set<number>(),
+    };
+    cur.qty += l.qty;
+    cur.prices.add(Math.round(l.price * 100) / 100);
+    byProduct.set(l.productId, cur);
   }
-  return result;
+
+  const defaultTimes: Record<number, number> = {};
+  const lockedTimes: Record<number, number> = {};
+  const groups = new Map<number, { times: number; productIds: number[] }>();
+  let totalTimes = 0;
+  for (const [productId, info] of byProduct) {
+    const def = alloc.get(productId) ?? 0;
+    totalTimes += def;
+    if (def > 0) defaultTimes[productId] = def;
+    if (info.prices.size !== 1) {
+      lockedTimes[productId] = def;
+      continue;
+    }
+    const locked = Math.min(Math.floor(info.qty / N + 1e-9), def);
+    lockedTimes[productId] = locked;
+    const [price] = [...info.prices];
+    const group = groups.get(price) ?? { times: 0, productIds: [] };
+    group.times += def - locked;
+    group.productIds.push(productId);
+    groups.set(price, group);
+  }
+
+  const swappable = [...groups.values()].filter(
+    (g) => g.times > 0 && g.productIds.length > 1,
+  );
+  if (swappable.length === 0) return undefined;
+  return {
+    totalTimes,
+    perTime,
+    defaultTimes,
+    lockedTimes,
+    groups: swappable,
+  };
+}
+
+/** Số suất mỗi SP có hợp lệ với phần khóa + nhóm đổi không. */
+function isValidSwap(swap: GiftSwap, times: Map<number, number>): boolean {
+  const swappable = new Set(swap.groups.flatMap((g) => g.productIds));
+  const ids = new Set([
+    ...Object.keys(swap.defaultTimes).map(Number),
+    ...times.keys(),
+  ]);
+  for (const id of ids) {
+    if (swappable.has(id)) continue;
+    if ((times.get(id) ?? 0) !== (swap.defaultTimes[id] ?? 0)) return false;
+  }
+  return swap.groups.every((g) => {
+    let extra = 0;
+    for (const id of g.productIds) {
+      const n = (times.get(id) ?? 0) - (swap.lockedTimes[id] ?? 0);
+      if (n < 0) return false;
+      extra += n;
+    }
+    return extra === g.times;
+  });
+}
+
+/**
+ * Dòng quà hiệu dụng của KM có giftSwap, dùng khi lưu đơn / hóa đơn.
+ * - Thu ngân gửi rewardSelections: phải hợp lệ, sai → null (báo PROMOTION_CHANGED).
+ * - Không gửi: suy lại từ dòng quà client gửi (SL gói) để giữ quà đã đổi;
+ *   không khớp giỏ hiện tại → quà mặc định.
+ */
+export function resolveGiftSwapLines(
+  r: PromotionResult,
+  selections?: { productId: number; rewardTimes: number }[],
+  clientGiftQty?: Map<number, number>,
+): GiftLine[] | null {
+  const swap = r.giftSwap;
+  if (!swap) return r.giftLines;
+  const options = r.rewardOptions ?? [];
+  const carton = r.unitMode === 'carton';
+  const convFor = (o: RewardOption) =>
+    carton ? Number(o.conversionValue || 1) : 1;
+
+  const build = (times: Map<number, number>): GiftLine[] | null => {
+    if (!isValidSwap(swap, times)) return null;
+    const lines: GiftLine[] = [];
+    for (const o of options) {
+      const n = times.get(o.productId) ?? 0;
+      if (n <= 0) continue;
+      const quantity = round(n * swap.perTime * convFor(o));
+      lines.push({
+        productId: o.productId,
+        productName: o.productName,
+        productCode: o.productCode,
+        quantity,
+        price: 0,
+        lineType: 'gift',
+        isGift: true,
+        promotionId: r.promotionId,
+        availableStock: o.availableStock,
+        stockEnough: o.availableStock >= quantity,
+      });
+    }
+    return lines;
+  };
+
+  const explicit = new Map<number, number>();
+  for (const s of selections ?? []) {
+    const n = Number(s.rewardTimes || 0);
+    if (n <= 0) continue;
+    explicit.set(s.productId, (explicit.get(s.productId) ?? 0) + n);
+  }
+  if (explicit.size > 0) {
+    const known = [...explicit.keys()].every((id) =>
+      options.some((o) => o.productId === id),
+    );
+    return known ? build(explicit) : null;
+  }
+
+  const fromLines = new Map<number, number>();
+  for (const o of options) {
+    const qty = clientGiftQty?.get(o.productId) ?? 0;
+    const n = Math.round(qty / swap.perTime / convFor(o));
+    if (n > 0) fromLines.set(o.productId, n);
+  }
+  return (fromLines.size ? build(fromLines) : null) ?? r.giftLines;
 }
 
 /** Cap số muốn tặng theo suất còn lại (null = không giới hạn). */
@@ -727,7 +894,8 @@ export function computeReward(
 
       // BUY_N_GET_M_SAME: hệ thống tự chọn quà — mỗi suất tặng SP có đơn giá
       // bán trên đơn thấp nhất trong suất (xem allocateCheapestPerSet). Thu ngân
-      // không chọn/đổi quà. Chỉ chịu trần tổng chương trình (maxRewardQuantity).
+      // chỉ đổi được suất ghép giữa các SP đồng giá (giftSwap). Chỉ chịu trần
+      // tổng chương trình (maxRewardQuantity).
       if (p.type === 'BUY_N_GET_M_SAME') {
         const perTime = Number(rw.rewardQuantity);
         const overallRemaining = overallRemainingOf(p, ctx);
@@ -736,7 +904,9 @@ export function computeReward(
             ? times
             : Math.min(times, Math.floor(overallRemaining / perTime + 1e-9));
         if (allowedTimes <= 0) return null;
-        const alloc = allocateCheapestPerSet(ctx, buyItems, p, allowedTimes);
+        const lines = promoLines(ctx, buyItems, p);
+        const N = Number(rw.buyQuantity);
+        const alloc = allocateCheapestPerSet(lines, N, allowedTimes);
         const boughtIds = matchedProductIds(ctx, buyItems, p.id, rw);
         const options: RewardOption[] = boughtIds.map((productId) => ({
           productId,
@@ -779,6 +949,9 @@ export function computeReward(
           rewardOptions: options,
           requiresChoice: false,
           autoGift: true,
+          giftSwap: p.stackable
+            ? buildGiftSwap(lines, alloc, N, perTime)
+            : undefined,
           rewardTimes: allowedTimes,
           matchedProductIds: boughtIds,
           unitMode: p.unitMode,
