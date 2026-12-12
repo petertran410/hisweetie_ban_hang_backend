@@ -118,6 +118,8 @@ export interface SmaxRecentThread {
   messageCount: number;
   avatar: string | null;
   memberPreview: { name: string | null; avatar: string | null }[];
+  // Zalo cá nhân: mã chung (globalId) của người / nhóm — giống nhau trên mọi tài khoản Zalo
+  globalId?: string | null;
 }
 
 export interface SmaxFriendStatus {
@@ -664,6 +666,7 @@ export class SmaxApiService {
         messageCount: Number(t.reply_count ?? 0),
         avatar: t.customer?.picture ?? t.customer?.zaloweb?.picture ?? null,
         memberPreview: memberPreview(t),
+        globalId: typeof t.customer?.zaloweb?.global_id === 'string' ? t.customer.zaloweb.global_id : null,
       }));
   }
 
