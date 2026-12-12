@@ -1471,6 +1471,42 @@ describe('SmaxChatService', () => {
       });
     });
 
+    it('nhóm gắn trên tài khoản Zalo A hiện cả trên Zalo B (khác số Zalo, cùng mã chung); ghi mã chung cho liên kết cũ', async () => {
+      const { service } = makeService();
+      const prisma = (service as any).prisma;
+      const G = 'ILTFFOJAMBG50Q5J6T563FQA56C6C400';
+      const onA = { ...contact(21, '4450', 7, 'zlwA', 'group'), globalId: G };
+      const onBOld = { ...contact(22, '9999', 8, PAGE, 'group'), globalId: null };
+      const otherKind = { ...contact(23, '1234', 9, 'zlwC', 'user'), globalId: G };
+      prisma.customerZaloContact.findMany = jest.fn().mockResolvedValue([onA, onBOld, otherKind]);
+      prisma.customerZaloContact.updateMany = jest.fn().mockResolvedValue({ count: 1 });
+      prisma.leadConversation.findFirst = jest.fn().mockResolvedValue(null);
+      const r = await service.threadMatch(1, PAGE, 'zlw9999', 'Nhóm A', true, G);
+      expect(prisma.customerZaloContact.findMany.mock.calls[0][0].where).toEqual({
+        OR: [{ zaloId: '9999' }, { globalId: G }],
+      });
+      // Liên kết của chính kênh trước, rồi liên kết từ Zalo A; khác loại (người) không tính
+      expect(r.match).toMatchObject({
+        type: 'linked',
+        customer: { id: 8 },
+        customers: [{ id: 8, contactId: 22 }, { id: 7, contactId: 21 }],
+      });
+      await new Promise((res) => setImmediate(res));
+      expect(prisma.customerZaloContact.updateMany).toHaveBeenCalledWith({
+        where: { id: { in: [22] }, globalId: null },
+        data: { globalId: G },
+      });
+    });
+
+    it('mã chung sai dạng / kênh khác Zalo cá nhân: chỉ khớp số Zalo như cũ', async () => {
+      const { service } = makeService();
+      const prisma = (service as any).prisma;
+      prisma.customerZaloContact.findMany = jest.fn().mockResolvedValue([]);
+      prisma.leadConversation.findFirst = jest.fn().mockResolvedValue(null);
+      await service.threadMatch(1, PAGE, 'zlw555', undefined, false, 'bad id!');
+      expect(prisma.customerZaloContact.findMany.mock.calls[0][0].where).toEqual({ zaloId: '555' });
+    });
+
     it('chưa gắn: gợi ý theo mã KH trong tên nhóm, kèm lead của hội thoại', async () => {
       const { service } = makeService();
       const prisma = (service as any).prisma;

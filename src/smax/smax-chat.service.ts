@@ -254,6 +254,37 @@ const isZaloContact = (c: { zaloId: string }) => /^\d+$/.test(c.zaloId);
 /** Số Zalo đã lưu dùng được trên kênh Zalo cá nhân này: đúng kênh, hoặc ID cũ chưa rõ kênh. */
 const onZaloPage = (c: { pagePid?: string | null }, pagePid: string) => !c.pagePid || c.pagePid === pagePid;
 const contactTid = (c: { zaloId: string }) => (isZaloContact(c) ? `${ZALOWEB_PREFIX}${c.zaloId}` : c.zaloId);
+/** Mã chung Zalo (globalId) của người / nhóm: giống nhau trên mọi tài khoản Zalo (khác zaloId). */
+const GLOBAL_ID = /^[A-Za-z0-9]{16,64}$/;
+const cleanGlobalId = (g?: string | null) => (g && GLOBAL_ID.test(g) ? g : null);
+
+/**
+ * Liên kết khách của 1 hội thoại: ID đã lưu trên đúng kênh (Zalo cá nhân: cả ID cũ chưa rõ kênh), rồi liên kết gắn
+ * từ tài khoản Zalo khác có cùng mã chung (globalId, cùng loại người / nhóm) — vd nhóm gắn trên Zalo A hiện cả trên
+ * Zalo B cũng trong nhóm. Khách đã có liên kết của chính kênh thì không lặp.
+ */
+export const contactsForThread = <
+  C extends { kind: string; zaloId: string; pagePid: string | null; globalId?: string | null; customer: { id: number } },
+>(
+  contacts: C[],
+  t: { zaloId: string; pagePid: string; zaloweb: boolean; isGroup: boolean; globalId?: string | null },
+): C[] => {
+  const own = contacts.filter(
+    (c) => c.zaloId === t.zaloId && (t.zaloweb ? onZaloPage(c, t.pagePid) : c.pagePid === t.pagePid),
+  );
+  const gid = t.zaloweb ? cleanGlobalId(t.globalId) : null;
+  if (!gid) return own;
+  const kind = t.isGroup ? 'group' : 'user';
+  const seen = new Set(own.map((c) => c.customer.id));
+  const shared = contacts.filter((c) => {
+    if (c.globalId !== gid || c.kind !== kind || !isZaloContact(c) || own.includes(c) || seen.has(c.customer.id)) {
+      return false;
+    }
+    seen.add(c.customer.id);
+    return true;
+  });
+  return [...own, ...shared];
+};
 
 /** 1 bước gửi (dạng zaloweb-messages) → các phần tin gửi vào thread của kênh khác. */
 const threadParts = (c: ZalowebContent): ThreadMessagePart[] => [
@@ -1500,7 +1531,7 @@ export class SmaxChatService {
   async createContact(
     customerId: number,
     actor: { id: number; name: string },
-    dto: { kind: 'user' | 'group'; zaloId: string; name?: string; pagePid?: string; keepExisting?: boolean },
+    dto: { kind: 'user' | 'group'; zaloId: string; name?: string; pagePid?: string; keepExisting?: boolean; globalId?: string },
   ) {
     const contact = await this.saveContact(customerId, actor.id, dto);
     // Lead chưa gắn có cùng ID Zalo (tra khi chuyển giao) / cùng hội thoại → tự gắn vào khách
@@ -1516,7 +1547,7 @@ export class SmaxChatService {
   private async saveContact(
     customerId: number,
     actorId: number,
-    dto: { kind: 'user' | 'group'; zaloId: string; name?: string; pagePid?: string; keepExisting?: boolean },
+    dto: { kind: 'user' | 'group'; zaloId: string; name?: string; pagePid?: string; keepExisting?: boolean; globalId?: string },
   ) {
     // tid Zalo cá nhân ("zlw" + số) → lưu số như ID nhập tay
     const zaloId = (dto.zaloId || '').trim().replace(/^zlw(?=\d+$)/, '');
@@ -1535,6 +1566,8 @@ export class SmaxChatService {
       // Cùng 1 người / 1 nhóm, mỗi tài khoản Zalo thấy 1 số khác → ghi tài khoản (kênh) thấy số này
       pagePid = await this.zaloPagePid(zaloId, dto.pagePid);
     }
+    // Mã chung Zalo (chỉ số Zalo cá nhân / nhóm): tài khoản Zalo khác cũng thấy liên kết này
+    const globalId = isTid ? null : cleanGlobalId(dto.globalId);
     const customer = await this.prisma.customer.findUnique({
       where: { id: customerId },
       select: { id: true },
@@ -1556,7 +1589,7 @@ export class SmaxChatService {
       if (existing) {
         return this.prisma.customerZaloContact.update({
           where: { id: existing.id },
-          data: { zaloId, pagePid, name: dto.name?.trim() || null },
+          data: { zaloId, pagePid, name: dto.name?.trim() || null, ...(globalId ? { globalId } : {}) },
         });
       }
     }
@@ -1567,6 +1600,7 @@ export class SmaxChatService {
           kind: dto.kind,
           zaloId,
           pagePid,
+          globalId,
           name: dto.name?.trim() || null,
           createdById: actorId,
         },
@@ -1813,6 +1847,17 @@ export class SmaxChatService {
     const zalowebTid = (t: SmaxRecentThread) => /^zlw\d+$/.test(t.tid);
     const idOf = (t: SmaxRecentThread) => (zalowebTid(t) ? t.tid.slice(ZALOWEB_PREFIX.length) : t.tid);
     const zaloIds = threads.map(idOf);
+    // Zalo cá nhân: mã chung của người / nhóm → khớp cả liên kết gắn từ tài khoản Zalo khác
+    const globalIds = [
+      ...new Set(threads.filter(zalowebTid).flatMap((t) => cleanGlobalId(t.globalId) ?? [])),
+    ];
+    const threadKey = (t: SmaxRecentThread) => ({
+      zaloId: idOf(t),
+      pagePid: t.pagePid,
+      zaloweb: zalowebTid(t),
+      isGroup: t.isGroup,
+      globalId: t.globalId,
+    });
     const codes = [
       ...new Set(threads.flatMap((t) => t.name.match(CUSTOMER_CODE_IN_NAME) ?? []).map((c) => c.toUpperCase())),
     ];
@@ -1840,12 +1885,15 @@ export class SmaxChatService {
     const phones = [...new Set(threads.flatMap(phonesOf))];
     const [contacts, byCode, byPhone] = await Promise.all([
       this.prisma.customerZaloContact.findMany({
-        where: { zaloId: { in: zaloIds } },
+        where: globalIds.length
+          ? { OR: [{ zaloId: { in: zaloIds } }, { globalId: { in: globalIds } }] }
+          : { zaloId: { in: zaloIds } },
         select: {
           id: true,
           kind: true,
           zaloId: true,
           pagePid: true,
+          globalId: true,
           customer: { select: { id: true, code: true, name: true } },
         },
         orderBy: { createdAt: 'asc' },
@@ -1873,23 +1921,23 @@ export class SmaxChatService {
         (t) =>
           !t.isComment &&
           !leadOf(t) &&
-          !contacts.some((c) => c.zaloId === idOf(t) && (zalowebTid(t) ? onZaloPage(c, t.pagePid) : c.pagePid === t.pagePid)),
+          !contactsForThread(contacts, threadKey(t)).length,
       );
       contacts.push(...(await this.autoLink(actorId, open, byCode)));
     }
     // 1 nhóm có thể gắn nhiều khách (vd nhóm chung các chi nhánh) → giữ tất cả, khách gắn trước đứng đầu
-    const contactsByZalo = new Map<string, (typeof contacts)[number][]>();
-    for (const c of contacts) contactsByZalo.set(c.zaloId, [...(contactsByZalo.get(c.zaloId) ?? []), c]);
+    this.backfillGlobalIds(
+      threads.map((t) => ({ contacts: contactsForThread(contacts, threadKey(t)), zaloId: idOf(t), globalId: zalowebTid(t) ? t.globalId : null })),
+    );
     const customerByCode = new Map(byCode.map((c) => [c.code!.toUpperCase(), c]));
     const channelName = new Map(channels.map((c) => [c.pagePid, c.name]));
 
     return {
       items: threads.map((t) => {
         const zaloId = idOf(t);
-        // ID chỉ khớp hội thoại trên đúng kênh của nó (số Zalo cũ chưa rõ kênh: mọi kênh Zalo cá nhân)
-        const linked = (contactsByZalo.get(zaloId) ?? []).filter((c) =>
-          zalowebTid(t) ? onZaloPage(c, t.pagePid) : c.pagePid === t.pagePid,
-        );
+        // ID chỉ khớp hội thoại trên đúng kênh của nó (số Zalo cũ chưa rõ kênh: mọi kênh Zalo cá nhân); tài khoản
+        // Zalo khác đã gắn cùng người / nhóm → khớp theo mã chung
+        const linked = contactsForThread(contacts, threadKey(t));
         const contact = linked[0];
         const codeMatch = contact
           ? undefined
@@ -1954,7 +2002,7 @@ export class SmaxChatService {
    * chưa gắn (và chưa có lead) thì tự gắn khi chắc chắn (`autoLink`), không thì
    * gợi ý theo mã KH… trong tên. Không gọi Smax.
    */
-  async threadMatch(actorId: number, pagePid: string, tid: string, name?: string, isGroup = false) {
+  async threadMatch(actorId: number, pagePid: string, tid: string, name?: string, isGroup = false, globalId?: string) {
     // Zalo cá nhân (Salo / Salo2): tài khoản Zalo đăng nhập Salo ("zlw" + uid) đã liên kết tài khoản POS này (Salo báo
     // qua `salo/links`) được coi là 1 kênh của người dùng, mang quyền của tài khoản POS đó — không cần là kênh Smax.
     // Còn lại (chưa liên kết Salo, kênh Facebook, OA…) vẫn phải là kênh Smax của bạn.
@@ -1965,14 +2013,16 @@ export class SmaxChatService {
     if (!THREAD_TID.test(tid)) throw new BadRequestException('Hội thoại không hợp lệ');
     const zaloweb = /^zlw\d+$/.test(tid);
     const zaloId = zaloweb ? tid.slice(ZALOWEB_PREFIX.length) : tid;
+    const gid = zaloweb ? cleanGlobalId(globalId) : null;
     const [contacts, leadConv] = await Promise.all([
       this.prisma.customerZaloContact.findMany({
-        where: { zaloId },
+        where: gid ? { OR: [{ zaloId }, { globalId: gid }] } : { zaloId },
         select: {
           id: true,
           kind: true,
           zaloId: true,
           pagePid: true,
+          globalId: true,
           customer: { select: { id: true, code: true, name: true } },
         },
         orderBy: { createdAt: 'asc' },
@@ -1982,8 +2032,10 @@ export class SmaxChatService {
         select: { lead: { select: { id: true, name: true, status: true } } },
       }),
     ]);
-    // ID chỉ khớp hội thoại trên đúng kênh của nó (số Zalo cũ chưa rõ kênh: mọi kênh Zalo cá nhân)
-    let linked = contacts.filter((c) => (zaloweb ? onZaloPage(c, pagePid) : c.pagePid === pagePid));
+    // ID chỉ khớp hội thoại trên đúng kênh của nó (số Zalo cũ chưa rõ kênh: mọi kênh Zalo cá nhân); tài khoản Zalo
+    // khác đã gắn cùng người / nhóm → khớp theo mã chung
+    let linked = contactsForThread(contacts, { zaloId, pagePid, zaloweb, isGroup, globalId: gid });
+    this.backfillGlobalIds([{ contacts: linked, zaloId, globalId: gid }]);
     const codes = linked.length
       ? []
       : [...new Set((name ?? '').match(CUSTOMER_CODE_IN_NAME) ?? [])].map((c) => c.toUpperCase());
@@ -1996,7 +2048,7 @@ export class SmaxChatService {
     // Như danh sách chat POS: hội thoại chưa gắn, chưa có lead → tự gắn khi chắc chắn
     let autoLinked = false;
     if (!linked.length && !leadConv && name?.trim()) {
-      const thread = { tid, pagePid, name: name.trim(), isGroup, isComment: false } as SmaxRecentThread;
+      const thread = { tid, pagePid, name: name.trim(), isGroup, isComment: false, globalId: gid } as SmaxRecentThread;
       const done = await this.autoLink(actorId, [thread], byCode);
       if (done.length) {
         linked = done;
@@ -2098,6 +2150,29 @@ export class SmaxChatService {
   }
 
   /**
+   * Ghi mã chung Zalo cho liên kết của chính kênh chưa có (liên kết cũ / gắn trên POS web): từ đó tài khoản Zalo khác
+   * cùng thấy người / nhóm này cũng khớp. Chạy nền, lỗi bỏ qua.
+   */
+  private backfillGlobalIds(
+    items: { contacts: { id: number; zaloId: string; globalId?: string | null }[]; zaloId: string; globalId?: string | null }[],
+  ) {
+    const byGid = new Map<string, number[]>();
+    for (const it of items) {
+      const gid = cleanGlobalId(it.globalId);
+      if (!gid) continue;
+      for (const c of it.contacts) {
+        if (c.zaloId === it.zaloId && !c.globalId && isZaloContact(c)) byGid.set(gid, [...(byGid.get(gid) ?? []), c.id]);
+      }
+    }
+    if (!byGid.size) return;
+    void (async () => {
+      for (const [globalId, ids] of byGid) {
+        await this.prisma.customerZaloContact.updateMany({ where: { id: { in: ids }, globalId: null }, data: { globalId } });
+      }
+    })().catch((e) => this.logger.warn(`Ghi mã chung Zalo lỗi: ${(e as Error).message}`));
+  }
+
+  /**
    * Tự gắn hội thoại chưa gắn với khách POS khi chắc chắn: tên chứa đúng 1 mã khách có thật, hoặc tên
    * (nhóm / cá nhân, bỏ "Diệp Trà - " đầu / " - Diệp Trà" cuối) trùng khít tên đúng 1 khách (hoặc 1 cặp mã A1/A2 cùng gốc) đang hoạt
    * động (tên khách được bỏ nhãn "(Sale N)" cuối), hoặc tin báo đơn (cả cặp mã A1/A2). Nhóm "nội bộ" không
@@ -2117,6 +2192,7 @@ export class SmaxChatService {
       kind: string;
       zaloId: string;
       pagePid: string | null;
+      globalId: string | null;
       customer: { id: number; code: string | null; name: string };
     }[] = [];
     if (!threads.length) return done;
@@ -2223,8 +2299,16 @@ export class SmaxChatService {
             zaloId: t.tid,
             name: t.name,
             pagePid: t.pagePid,
+            ...(cleanGlobalId(t.globalId) ? { globalId: t.globalId! } : {}),
           });
-          done.push({ id: contact.id, kind, zaloId: contact.zaloId, pagePid: contact.pagePid, customer });
+          done.push({
+            id: contact.id,
+            kind,
+            zaloId: contact.zaloId,
+            pagePid: contact.pagePid,
+            globalId: contact.globalId ?? null,
+            customer,
+          });
           await this.auditLogs.create({
             actionType: 'POST',
             actionCode: AUTO_LINK_AUDIT,
