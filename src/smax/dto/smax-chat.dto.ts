@@ -166,6 +166,14 @@ export class CreateZaloContactDto {
   @IsString()
   @MaxLength(255)
   name?: string;
+
+  /**
+   * "Gắn thêm khách" từ 1 hội thoại Zalo cá nhân (nhiều khách dùng chung 1 số Zalo): khách đã có số Zalo KHÁC trên
+   * cùng kênh thì báo lỗi thay vì thay số đó (mặc định — ⚙ ID Zalo của khách — vẫn thay).
+   */
+  @IsOptional()
+  @IsBoolean()
+  keepExisting?: boolean;
 }
 
 export class UpdateZaloContactDto {
