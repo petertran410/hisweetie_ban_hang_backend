@@ -335,3 +335,76 @@ describe('CustomersService.findAll → sắp theo ngày giao dịch gần nhất
     });
   });
 });
+
+describe('CustomersService.create → nhân bản khách', () => {
+  const buildService = (existing: { name?: any; code?: any }) => {
+    const prisma = {
+      customer: {
+        findFirst: jest.fn((args: any) => {
+          if (args.where.name) return Promise.resolve(existing.name ?? null);
+          if (args.where.code) return Promise.resolve(existing.code ?? null);
+          return Promise.resolve(null); // kiểm tra trùng SĐT
+        }),
+        count: jest.fn().mockResolvedValue(10),
+      },
+      $transaction: jest.fn(() =>
+        Promise.reject(new Error('STOP_AFTER_CHECKS')),
+      ),
+    };
+    const service = new CustomersService(
+      prisma as any,
+      {} as any,
+      {} as any,
+      {} as any,
+      {} as any,
+    );
+    return { service, prisma };
+  };
+  const dto = (over: any = {}) =>
+    ({
+      name: ' Khách B ',
+      addresses: [{ isDefault: true, newCityCode: '79' }],
+      ...over,
+    }) as any;
+
+  it('tên trùng (không phân biệt hoa thường) → 409', async () => {
+    const { service, prisma } = buildService({
+      name: { code: 'KH1', name: 'khách b' },
+    });
+    await expect(service.create(dto({ duplicateFromId: 1 }))).rejects.toThrow(
+      'Tên khách hàng "Khách B" đã có (KH1)',
+    );
+    expect(prisma.customer.findFirst).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { name: { equals: 'Khách B', mode: 'insensitive' } },
+      }),
+    );
+  });
+
+  it('mã trùng → 409', async () => {
+    const { service } = buildService({ code: { name: 'Khách A' } });
+    await expect(
+      service.create(dto({ duplicateFromId: 1, code: 'KH1' })),
+    ).rejects.toThrow('Mã khách hàng "KH1" đã dùng cho "Khách A"');
+  });
+
+  it('tên, mã chưa có → qua kiểm tra, đi tiếp tới bước tạo', async () => {
+    const { service, prisma } = buildService({});
+    await expect(
+      service.create(dto({ duplicateFromId: 1, code: 'KH2' })),
+    ).rejects.toThrow('STOP_AFTER_CHECKS');
+    expect(prisma.$transaction).toHaveBeenCalled();
+  });
+
+  it('tạo khách thường (không nhân bản) không kiểm tra trùng tên', async () => {
+    const { service, prisma } = buildService({
+      name: { code: 'KH1', name: 'Khách B' },
+    });
+    await expect(service.create(dto())).rejects.toThrow('STOP_AFTER_CHECKS');
+    expect(prisma.customer.findFirst).not.toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({ name: expect.anything() }),
+      }),
+    );
+  });
+});

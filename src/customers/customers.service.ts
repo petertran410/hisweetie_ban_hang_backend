@@ -1061,6 +1061,9 @@ export class CustomersService {
       throw new BadRequestException('Sale PIC không hợp lệ');
     }
     await this.checkPhoneDuplicate(dto.contactNumber, dto.phone);
+    if (dto.duplicateFromId) {
+      await this.checkDuplicateNameAndCode(dto.name, dto.code);
+    }
 
     let code: string;
     if (dto.code) {
@@ -1090,6 +1093,7 @@ export class CustomersService {
       addresses,
       salePicId,
       carriers,
+      duplicateFromId: _duplicateFromId,
       ...customerData
     } = dto;
 
@@ -2563,6 +2567,37 @@ export class CustomersService {
       message: `Import ${results.created} phiếu cân bằng nợ, bỏ qua ${results.skipped} trùng`,
       ...results,
     };
+  }
+
+  /** Nhân bản khách: tên (không phân biệt hoa thường, bỏ khoảng trắng 2 đầu) và mã không được trùng khách nào. */
+  private async checkDuplicateNameAndCode(
+    name: string,
+    code?: string,
+  ): Promise<void> {
+    const trimmedName = name?.trim();
+    if (!trimmedName)
+      throw new BadRequestException('Vui lòng nhập tên khách hàng');
+    const sameName = await this.prisma.customer.findFirst({
+      where: { name: { equals: trimmedName, mode: 'insensitive' } },
+      select: { code: true, name: true },
+    });
+    if (sameName) {
+      throw new ConflictException(
+        `Tên khách hàng "${trimmedName}" đã có (${sameName.code ?? 'chưa có mã'}) — vui lòng đổi tên`,
+      );
+    }
+    const trimmedCode = code?.trim();
+    if (trimmedCode) {
+      const sameCode = await this.prisma.customer.findFirst({
+        where: { code: { equals: trimmedCode, mode: 'insensitive' } },
+        select: { name: true },
+      });
+      if (sameCode) {
+        throw new ConflictException(
+          `Mã khách hàng "${trimmedCode}" đã dùng cho "${sameCode.name}" — vui lòng đổi mã`,
+        );
+      }
+    }
   }
 
   private async checkPhoneDuplicate(
