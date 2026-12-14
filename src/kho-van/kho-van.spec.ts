@@ -1,6 +1,7 @@
 import { BadRequestException, ForbiddenException } from '@nestjs/common';
 import { dayList, rootInvoiceCode, vnDayRange } from './kho-van-calc';
 import { KHO_VAN_PERMISSION, KhoVanService } from './kho-van.service';
+import { AnalyticsCacheService } from '../reports/analytics/analytics-cache';
 
 describe('kho-van-calc', () => {
   it('hoá đơn sửa HDxxx.01 / .02 → mã hoá đơn gốc; hoá đơn thường → null', () => {
@@ -44,7 +45,17 @@ describe('KhoVanService — chi nhánh được xem', () => {
         async (_u: number, b: number) => perms[b] ?? [],
       ),
     };
-    return { svc: new KhoVanService(prisma, auth, permissionCache), auth };
+    const db: any = { $transaction: jest.fn() };
+    return {
+      svc: new KhoVanService(
+        prisma,
+        auth,
+        permissionCache,
+        db,
+        new AnalyticsCacheService(),
+      ),
+      auth,
+    };
   };
 
   it('chỉ chi nhánh có quyền reports:kho_van (vd Điều phối kho HN chỉ thấy Kho HN)', async () => {
