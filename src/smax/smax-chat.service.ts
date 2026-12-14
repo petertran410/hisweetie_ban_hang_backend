@@ -716,7 +716,8 @@ export class SmaxChatService {
    */
   async skipWait(actor: ChatActor, dto: { pagePid: string; tid: string; since: string }) {
     const tid = this.assertTid(dto.tid);
-    const channel = await this.assertOwnChannel(actor.id, dto.pagePid);
+    // Kênh Smax của bạn, hoặc tài khoản Zalo đăng nhập Salo2 đã liên kết POS này
+    const channel = await this.assertOwnChannelOrSalo(actor.id, dto.pagePid);
     await this.auditLogs.create({
       actionType: 'POST',
       actionCode: AUDIT_WAIT_SKIP,
@@ -735,7 +736,7 @@ export class SmaxChatService {
    * hội thoại) — cho client chat ngoài POS (app Olaz) tự tính cảnh báo, dùng chung "Bỏ qua" với POS.
    */
   async waitSkips(actorId: number, pagePid: string) {
-    const channel = await this.assertOwnChannel(actorId, pagePid);
+    const channel = await this.assertOwnChannelOrSalo(actorId, pagePid);
     const rows = await this.prisma.auditLog.findMany({
       where: {
         actionCode: AUDIT_WAIT_SKIP,
@@ -2421,6 +2422,25 @@ export class SmaxChatService {
     });
     return !!link;
   }
+  /**
+   * Kênh của người dùng cho thao tác trên 1 hội thoại: kênh Smax đã liên kết (như `assertOwnChannel`), hoặc tài khoản
+   * Zalo cá nhân ("zlw" + uid) đăng nhập Salo / Salo2 đã liên kết tài khoản POS này (`salo/links`) — không cần là kênh
+   * Smax. Trả `{ pid, name }` (tên kênh / tên Zalo).
+   */
+  async assertOwnChannelOrSalo(userId: number, pagePid: string): Promise<{ pid: string; name: string }> {
+    const uid = /^zlw(\d+)$/.exec(pagePid ?? '')?.[1];
+    if (uid) {
+      const link = await this.prisma.saloLink.findFirst({
+        where: { userId, zaloUserId: uid },
+        select: { zaloName: true },
+        orderBy: { lastSeenAt: 'desc' },
+      });
+      if (link) return { pid: pagePid, name: link.zaloName?.trim() || `Zalo ${uid}` };
+    }
+    const page = await this.assertOwnChannel(userId, pagePid);
+    return { pid: page.pid, name: page.name };
+  }
+
 
   /**
    * Kênh phải liên kết với chính người gọi và còn trên Smax. zalowebOnly: thao tác chỉ Zalo cá

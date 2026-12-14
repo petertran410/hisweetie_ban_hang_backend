@@ -2,7 +2,7 @@ import { Injectable, Logger, Optional } from '@nestjs/common';
 import { ModuleRef } from '@nestjs/core';
 import { PrismaService } from '../../prisma/prisma.service';
 import { SmaxChatService } from '../../smax/smax-chat.service';
-import type { ClientInfo } from '../agent-client';
+import type { ClientInfo, ClientThread } from '../agent-client';
 import type { AiScope } from './common';
 
 /** Ngữ cảnh một công cụ cần duyệt: người hỏi, client (hội thoại đang mở). */
@@ -83,6 +83,18 @@ export class AiApprovalTools {
     this.tools = [this.linkCustomer(), this.proposeOrder()];
   }
 
+  /**
+   * Hội thoại đang mở thuộc tài khoản Zalo cá nhân ("zlw" + uid) đăng nhập Salo / Salo2 đã liên kết tài khoản POS của
+   * người hỏi (`salo/links`): là kênh của người hỏi dù không phải kênh Smax.
+   */
+  private async isSaloThread(scope: AiScope, thread: ClientThread) {
+    return (
+      /^zlw\d+$/.test(thread.pagePid) &&
+      /^zlw\d+$/.test(thread.tid) &&
+      this.smax.isSaloZaloAccount(scope.userId, thread.pagePid)
+    );
+  }
+
   /** `AiComposeService` phụ thuộc `AiChatService` → lấy lúc chạy, không tiêm vào constructor. */
   private composer(): OrderComposer | null {
     if (!this.moduleRef) return null;
@@ -157,7 +169,9 @@ export class AiApprovalTools {
             customer: { id: number; code: string | null; name: string };
           }
         ).customer;
-        await this.smax.assertOwnChannel(scope.userId, thread.pagePid);
+        // Kênh Smax của người hỏi, hoặc tài khoản Zalo đăng nhập Salo2 đã liên kết tài khoản POS này
+        if (!(await this.isSaloThread(scope, thread)))
+          await this.smax.assertOwnChannel(scope.userId, thread.pagePid);
         const contact = await this.smax.createContact(
           customer.id,
           { id: scope.userId, name: scope.userName },
@@ -166,6 +180,8 @@ export class AiApprovalTools {
             zaloId: zaloIdOfTid(thread.tid),
             name: thread.name.slice(0, 255) || undefined,
             pagePid: thread.pagePid,
+            // Mã chung Zalo: tài khoản Zalo khác cùng thấy người / nhóm này cũng khớp
+            ...(thread.globalId ? { globalId: thread.globalId } : {}),
           },
         );
         return {
@@ -200,6 +216,8 @@ export class AiApprovalTools {
           pagePid: thread.pagePid,
           tid: thread.tid,
           customerId: match?.customerId ?? null,
+          // Tin Salo2 gửi kèm: AI soạn tin dùng thay cho Smax khi tài khoản Zalo liên kết POS qua Salo
+          ...(thread.messages?.length ? { messages: thread.messages } : {}),
         })) as { lines?: unknown[]; customer?: { name?: string } | null };
         const lines = Array.isArray(order?.lines) ? order.lines.length : 0;
         if (!lines)
@@ -237,3 +255,4 @@ export class AiApprovalTools {
     };
   }
 }
+

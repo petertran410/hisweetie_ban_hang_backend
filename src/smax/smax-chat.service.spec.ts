@@ -1798,4 +1798,22 @@ describe('SmaxChatService', () => {
     ]);
     await expect(service.waitSkips(1, 'zlwOTHER')).rejects.toThrow('Kênh này không liên kết');
   });
+
+  it('"Bỏ qua" cảnh báo khách chờ: tài khoản Zalo đăng nhập Salo2 liên kết POS (không phải kênh Smax của bạn) vẫn dùng được', async () => {
+    const { service } = makeService();
+    const prisma = (service as any).prisma;
+    prisma.auditLog.findMany = jest.fn().mockResolvedValue([
+      { entityId: `${PAGE}:zlw1`, metadata: { since: '2026-12-05T01:00:00.000Z' }, createdAt: new Date('2026-12-05T02:00:00Z') },
+    ]);
+    const create = jest.spyOn((service as any).auditLogs, 'create').mockResolvedValue(null);
+    // user 2: không phải kênh Smax của PAGE, nhưng tài khoản Zalo của PAGE đã liên kết qua Salo
+    const r = await service.waitSkips(2, PAGE);
+    expect(r.skips.map((x: any) => x.tid)).toEqual(['zlw1']);
+    await service.skipWait({ id: 2, name: 'Sale' } as any, { pagePid: PAGE, tid: 'zlw999', since: '2026-12-05T03:00:00.000Z' });
+    expect(create).toHaveBeenCalledWith(
+      expect.objectContaining({ actionCode: 'SMAX_WAIT_SKIP', entityId: `${PAGE}:zlw999`, userId: 2 }),
+    );
+    // Chưa liên kết Salo, không phải kênh Smax → từ chối như cũ
+    await expect(service.waitSkips(3, PAGE)).rejects.toThrow('Kênh này không liên kết');
+  });
 });
