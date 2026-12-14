@@ -166,6 +166,19 @@ export class CreateZaloContactDto {
   @IsString()
   @MaxLength(255)
   name?: string;
+
+  /**
+   * "Gắn thêm khách" từ 1 hội thoại Zalo cá nhân (nhiều khách dùng chung 1 số Zalo): khách đã có số Zalo KHÁC trên
+   * cùng kênh thì báo lỗi thay vì thay số đó (mặc định — ⚙ ID Zalo của khách — vẫn thay).
+   */
+  @IsOptional()
+  @IsBoolean()
+  keepExisting?: boolean;
+
+  // Mã chung Zalo (globalId) của người / nhóm — để tài khoản Zalo khác cũng thấy liên kết này (Salo2 gửi)
+  @IsOptional()
+  @Matches(/^[A-Za-z0-9]{16,64}$/)
+  globalId?: string;
 }
 
 export class UpdateZaloContactDto {
@@ -432,6 +445,11 @@ export class ThreadMatchQueryDto {
   @IsOptional()
   @IsIn(['true', 'false'])
   isGroup?: string;
+
+  // Mã chung Zalo (globalId) của người / nhóm: khớp liên kết đã gắn từ tài khoản Zalo khác (Salo2 gửi)
+  @IsOptional()
+  @Matches(/^[A-Za-z0-9]{16,64}$/)
+  globalId?: string;
 }
 
 export class MediaQueryDto {

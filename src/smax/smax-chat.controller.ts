@@ -114,7 +114,7 @@ export class SmaxChatController {
   @Get('threads/match')
   @RequirePermissions('smax_chat:view')
   threadMatch(@Query() q: ThreadMatchQueryDto, @Req() req: any) {
-    return this.service.threadMatch(req.user.id, q.pagePid, q.tid, q.name, q.isGroup === 'true');
+    return this.service.threadMatch(req.user.id, q.pagePid, q.tid, q.name, q.isGroup === 'true', q.globalId);
   }
 
   @Post('threads/messages')
