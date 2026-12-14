@@ -448,6 +448,39 @@ describe('PrintTemplatesService', () => {
 
       expect(data.Ma_QR_Code).toBe('');
     });
+
+    it('chứng từ sự kiện: QR dùng TK cố định của sự kiện, không theo người bán', async () => {
+      const eventBank = {
+        bankCode: 'ACB',
+        bankName: 'Ngân hàng TMCP Á Châu',
+        accountNumber: '64508888',
+        accountHolder: 'EVENT ACCOUNT',
+      };
+      const data = await (createService() as any)[mapper]({
+        code: 'HDSK001',
+        soldBy: { bankAccountMapping: { bankAccount: bank } },
+        salesEvent: { bankAccount: eventBank },
+        debtAmount: 50,
+      });
+      const src = String(data.Ma_QR_Code)
+        .match(/src="([^"]+)"/)?.[1]
+        ?.replace(/&amp;/g, '&');
+      const url = new URL(src!);
+      expect(url.pathname).toBe('/image/ACB-64508888-qr_only.png');
+      expect(url.searchParams.get('accountName')).toBe('EVENT ACCOUNT');
+      expect(data.So_Tai_Khoan_QR).toBe('64508888');
+      expect(data.Chu_Tai_Khoan_QR).toBe('EVENT ACCOUNT');
+    });
+
+    it('sự kiện không chọn TK → vẫn dùng TK của người bán', async () => {
+      const data = await (createService() as any)[mapper]({
+        code: 'HDSK002',
+        soldBy: { bankAccountMapping: { bankAccount: bank } },
+        salesEvent: { bankAccount: null },
+        debtAmount: 50,
+      });
+      expect(data.So_Tai_Khoan_QR).toBe(bank.accountNumber);
+    });
   });
 
   describe('shipping fee print variables', () => {
