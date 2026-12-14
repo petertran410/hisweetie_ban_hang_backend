@@ -1833,6 +1833,9 @@ model CustomerZaloContact {
   zaloId      String // uid khách hoặc grid nhóm
   name        String? // tên gợi nhớ (nhóm)
   pagePid     String? // null = dùng cho mọi kênh; set nếu ID cá nhân khác theo kênh
+  /// Mã chung Zalo (globalId, 32 ký tự) của người / nhóm: giống nhau trên mọi tài khoản Zalo (zaloId thì mỗi tài khoản
+  /// thấy 1 số khác) → khớp hội thoại trên tài khoản Zalo khác. Chỉ Zalo cá nhân; null = chưa biết.
+  globalId    String?  @map("global_id")
   createdById Int?
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
@@ -1840,6 +1843,7 @@ model CustomerZaloContact {
 
   @@unique([customerId, kind, zaloId])
   @@index([customerId])
+  @@index([globalId])
   @@map("customer_zalo_contacts")
 }
 
