@@ -552,6 +552,8 @@ export class PrintTemplatesService {
             },
           },
         },
+        // Bán hàng sự kiện: QR dùng TK cố định của sự kiện
+        salesEvent: { select: { bankAccount: true } },
         creator: { select: USER_PUBLIC_SELECT },
         branch: true,
         delivery: true,
@@ -627,6 +629,8 @@ export class PrintTemplatesService {
             },
           },
         },
+        // Bán hàng sự kiện: QR dùng TK cố định của sự kiện
+        salesEvent: { select: { bankAccount: true } },
         creator: { select: USER_PUBLIC_SELECT },
         branch: true,
         delivery: true,
@@ -964,8 +968,10 @@ export class PrintTemplatesService {
     amount: any,
     addInfo: string,
     includeZeroAmount = false,
+    /** TK cố định (vd sự kiện bán hàng) — ưu tiên hơn TK của người bán */
+    overrideBank?: any,
   ) {
-    const bank = soldBy?.bankAccountMapping?.bankAccount;
+    const bank = overrideBank || soldBy?.bankAccountMapping?.bankAccount;
     if (!bank) {
       return {
         Ma_QR_Code: '',
@@ -1045,6 +1051,7 @@ export class PrintTemplatesService {
         Math.max(0, Number(inv.debtAmount || 0)),
         inv.code,
         true,
+        inv.salesEvent?.bankAccount,
       ),
       ...(await this.documentQrVars('invoice', inv.code)),
       Ma_Hoa_Don: inv.code || '',
@@ -1130,6 +1137,7 @@ export class PrintTemplatesService {
         Math.max(0, Number(o.debtAmount || 0)),
         o.code,
         true,
+        o.salesEvent?.bankAccount,
       ),
       Ma_Don_Hang: o.code || '',
       Ghi_Chu: o.description || '',

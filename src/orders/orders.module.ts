@@ -8,6 +8,7 @@ import { PrismaModule } from '../prisma/prisma.module';
 import { AuditLogsModule } from '../audit-logs/audit-logs.module';
 import { LarkSyncModule } from 'src/lark-sync/lark-sync.module';
 import { PromotionsModule } from '../promotions/promotions.module';
+import { SalesEventsModule } from '../sales-events/sales-events.module';
 
 @Module({
   imports: [
@@ -16,6 +17,7 @@ import { PromotionsModule } from '../promotions/promotions.module';
     AuditLogsModule,
     LarkSyncModule,
     PromotionsModule,
+    SalesEventsModule,
   ],
   controllers: [OrdersController, OrderPaymentsController],
   providers: [OrdersService, OrderPaymentsService],
