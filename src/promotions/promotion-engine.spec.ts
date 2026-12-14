@@ -420,9 +420,34 @@ describe('BUY_N_GET_M_SAME cheapest-per-set (LerMao 12+1)', () => {
       expect(qty(stale)).toEqual({ 201: 12, 202: 24 });
     });
 
-    it('khác giá/thùng thì không đổi được', () => {
-      const r = giftsOf([line(201, 18, 15000), line(202, 18, 10000)]).r!;
-      expect(r.giftSwap).toBeUndefined();
+    it('khác giá: suất ghép đổi xuống SP rẻ hơn được, đổi lên SP đắt hơn thì không', () => {
+      // Theo DH133630: 3 mức giá, 2 suất ghép.
+      const r = giftsOf([
+        line(201, 8, 120000),
+        line(202, 5, 104000),
+        line(203, 5, 98000),
+        line(207, 12, 98000), // 6 túi/thùng → giá/thùng thấp nhất
+      ]).r!;
+      expect(r.giftSwap?.groups.map((g) => g.productIds)).toEqual([
+        [202],
+        [203],
+        [207],
+      ]);
+      const pick = (sel: [number, number][]) =>
+        resolveGiftSwapLines(
+          r,
+          sel.map(([productId, rewardTimes]) => ({ productId, rewardTimes })),
+        );
+      // Cả 2 suất xuống SP rẻ hơn mặc định: được.
+      expect(pick([[207, 2]])).not.toBeNull();
+      // Dồn lên SP đắt hơn mức của suất, hoặc đắt nhất: từ chối.
+      expect(pick([[202, 2]])).toBeNull();
+      expect(
+        pick([
+          [201, 1],
+          [207, 1],
+        ]),
+      ).toBeNull();
     });
 
     it('SP có 2 mức giá trong giỏ giữ nguyên mặc định', () => {

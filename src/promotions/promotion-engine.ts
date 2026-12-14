@@ -136,14 +136,16 @@ export interface RewardOption {
 
 /**
  * BUY_N_GET_M_SAME cộng dồn: quà của suất GHÉP (gom từ phần lẻ nhiều SP) được
- * đổi giữa các SP đã mua có cùng giá/thùng. Suất đủ N của riêng 1 SP bị khóa.
+ * đổi sang SP đã mua có giá/thùng BẰNG HOẶC THẤP HƠN suất đó (không đổi lên SP
+ * đắt hơn). Suất đủ N của riêng 1 SP bị khóa.
  */
 export interface GiftSwap {
   totalTimes: number;
   perTime: number; // SL quà mỗi suất, đơn vị CT (gói/thùng)
   defaultTimes: Record<number, number>; // productId → số suất engine tự chọn
   lockedTimes: Record<number, number>; // productId → số suất không được đổi đi
-  // Mỗi nhóm = 1 mức giá: `times` suất ghép chia tùy ý cho các SP trong nhóm.
+  // Mỗi nhóm = 1 mức giá, xếp ĐẮT → RẺ. `times` = số suất ghép mặc định ở mức
+  // đó; suất được chuyển xuống nhóm rẻ hơn, không chuyển lên nhóm đắt hơn.
   groups: { times: number; productIds: number[] }[];
 }
 
@@ -586,10 +588,15 @@ function buildGiftSwap(
     groups.set(price, group);
   }
 
-  const swappable = [...groups.values()].filter(
-    (g) => g.times > 0 && g.productIds.length > 1,
-  );
-  if (swappable.length === 0) return undefined;
+  const tiers = [...groups.entries()]
+    .sort((a, b) => b[0] - a[0])
+    .map(([, g]) => g);
+  // Mức giá đắt hơn mọi suất ghép thì không nhận được gì → bỏ.
+  const first = tiers.findIndex((g) => g.times > 0);
+  if (first < 0) return undefined;
+  const swappable = tiers.slice(first);
+  if (swappable.reduce((n, g) => n + g.productIds.length, 0) < 2)
+    return undefined;
   return {
     totalTimes,
     perTime,
@@ -610,15 +617,20 @@ function isValidSwap(swap: GiftSwap, times: Map<number, number>): boolean {
     if (swappable.has(id)) continue;
     if ((times.get(id) ?? 0) !== (swap.defaultTimes[id] ?? 0)) return false;
   }
-  return swap.groups.every((g) => {
-    let extra = 0;
+  // Cộng dồn từ mức đắt nhất: số suất đặt ở các mức ≥ X không được vượt số
+  // suất ghép mặc định của các mức ≥ X; tổng phải dùng đủ.
+  let used = 0;
+  let allowed = 0;
+  for (const g of swap.groups) {
     for (const id of g.productIds) {
       const n = (times.get(id) ?? 0) - (swap.lockedTimes[id] ?? 0);
       if (n < 0) return false;
-      extra += n;
+      used += n;
     }
-    return extra === g.times;
-  });
+    allowed += g.times;
+    if (used > allowed) return false;
+  }
+  return used === allowed;
 }
 
 /**
