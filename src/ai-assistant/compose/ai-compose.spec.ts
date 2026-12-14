@@ -373,6 +373,33 @@ describe('AiComposeService', () => {
     ).rejects.toMatchObject({ status: 429 });
   });
 
+  it('Salo2: tài khoản Zalo liên kết POS qua Salo (không phải kênh Smax) dùng tin gửi kèm, không đọc Smax', async () => {
+    const { service, smax } = make(
+      '{"overview":"Khách hỏi hàng","unanswered":[{"ref":1,"who":"Chị Lan","text":"còn hàng không"}],"needs":[],"todo":[]}',
+    );
+    (smax as any).isSaloZaloAccount = jest.fn().mockResolvedValue(true);
+    const messages = [
+      { id: 'z2', text: 'còn mứt xoài không em', fromMe: false, senderName: 'Chị Lan', createdAt: '2026-12-14T03:00:00Z' },
+      { id: 'z1', text: 'chào chị', fromMe: true, createdAt: '2026-12-14T02:00:00Z', attachments: [{ type: 'image', url: 'https://f1.zdn.vn/a.jpg' }] },
+    ];
+    const result = (await service.run(actor([]), {
+      mode: 'summary',
+      pagePid: 'zlw111',
+      tid: 'zlw222',
+      unreadCount: 1,
+      messages,
+    })) as any;
+    expect((smax as any).isSaloZaloAccount).toHaveBeenCalledWith(9, 'zlw111');
+    expect(smax.getThreadMessages).not.toHaveBeenCalled();
+    // Sắp cũ → mới: 1 tin chưa đọc là tin mới nhất (của khách)
+    expect(result.unanswered[0]).toEqual(expect.objectContaining({ messageId: 'z2' }));
+
+    // Chưa liên kết Salo → đọc Smax như cũ (Smax tự chặn kênh không liên kết)
+    (smax as any).isSaloZaloAccount = jest.fn().mockResolvedValue(false);
+    await service.run(actor([]), { mode: 'summary', pagePid: 'zlw111', tid: 'zlw222', unreadCount: 1, messages });
+    expect(smax.getThreadMessages).toHaveBeenCalledTimes(1);
+  });
+
   it('tóm tắt: trỏ đúng tin theo số, bỏ số không có thật; số trang theo tin chưa đọc', async () => {
     const { service, smax } = make(
       '{"overview":"Khách đặt mứt xoài","unanswered":[{"ref":1,"who":"Chị Huệ","text":"Lấy 2 thùng mứt xoài"},{"ref":99,"text":"bịa"}],"needs":[{"who":"Chị Huệ","need":"2 thùng mứt xoài"}],"todo":["Xác nhận đơn"]}',
