@@ -85,6 +85,7 @@ import { MisaSyncModule } from './misa-sync/misa-sync.module';
 import { HealthController } from './health/health.controller';
 import { SupplierReturnsModule } from './supplier-returns/supplier-returns.module';
 import { UserBankAccountsModule } from './user-bank-accounts/user-bank-accounts.module';
+import { SalesEventsModule } from './sales-events/sales-events.module';
 import { SmaxModule } from './smax/smax.module';
 import { LeadsModule } from './leads/leads.module';
 import { QuotesModule } from './quotes/quotes.module';
@@ -207,6 +208,7 @@ import { ManufacturersModule } from './manufacturers/manufacturers.module';
     AllPackingModule,
     BankAccountsModule,
     UserBankAccountsModule,
+    SalesEventsModule,
     SmaxModule,
     LeadsModule,
     QuotesModule,

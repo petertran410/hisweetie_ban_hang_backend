@@ -395,6 +395,7 @@ model Branch {
   internalFundSourceTransfers InternalFundTransfer[]       @relation("InternalFundTransferSourceBranch")
   internalFundDestinationTransfers InternalFundTransfer[]  @relation("InternalFundTransferDestinationBranch")
   internalFundDailyClosings  InternalFundDailyClosing[]
+  salesEvents               SalesEvent[]
 
   @@index([updatedAt, id])
   @@map("branches")
@@ -536,6 +537,7 @@ model Customer {
   invoices               Invoice[]                       @relation("InvoiceCustomer")
   parentInvoices         Invoice[]                       @relation("InvoiceParentCustomer")
   orders                 Order[]
+  salesEvents            SalesEvent[]
   customerDemands        CustomerDemand[]
   customerDemandLarkRecords CustomerDemandLarkRecord[]
   priceBookCustomers     PriceBookCustomer[]
@@ -1769,6 +1771,7 @@ model BankAccount {
   orderSupplierPayments OrderSupplierPayment[]
   purchaseOrderPayments PurchaseOrderPayment[]
   userMappings          UserBankAccount[]
+  salesEvents           SalesEvent[]
 
   @@map("bank_accounts")
 }
@@ -2067,7 +2070,11 @@ model Order {
   priceBook       PriceBook?            @relation("OrderPriceBook", fields: [priceBookId], references: [id])
   saleChannel     SaleChannel?          @relation(fields: [saleChannelId], references: [id])
   soldBy          User?                 @relation("OrderSeller", fields: [soldById], references: [id])
+  /// Bán hàng sự kiện: BE tự gán theo (khách, chi nhánh) khi có sự kiện đang bật
+  salesEventId    Int?                  @map("sales_event_id")
+  salesEvent      SalesEvent?           @relation(fields: [salesEventId], references: [id])
 
+  @@index([salesEventId])
   @@index([larkSyncStatus])
   @@index([updatedAt, id])
   @@index([branchId, orderDate(sort: Desc)])
@@ -2288,7 +2295,11 @@ model Invoice {
   productQualityTickets         ProductQualityTicket[]  @relation("ProductQualityInvoice")
   productQualityOutboundTickets ProductQualityTicket[]  @relation("ProductQualityOutboundInvoice")
   productQualityRelatedTickets  ProductQualityTicketInvoice[]
+  /// Bán hàng sự kiện: BE tự gán theo (khách, chi nhánh) hoặc chép từ đơn đặt hàng
+  salesEventId           Int?                    @map("sales_event_id")
+  salesEvent             SalesEvent?             @relation(fields: [salesEventId], references: [id])
 
+  @@index([salesEventId])
   @@index([purchaseDate])
   @@index([customerId, purchaseDate])
   @@index([branchId, purchaseDate])
@@ -2652,6 +2663,34 @@ model Settings {
   fuelAdvancePeriods               Json?     @map("fuel_advance_periods")
 
   @@map("settings")
+}
+
+/// Bán hàng sự kiện (/cai-dat/su-kien): 1 khách chung cho mọi chứng từ tại sự kiện; khi bán cho khách này
+/// ở chi nhánh branchId thì chỉ bán được SP trong các phiếu chuyển transferIds, tồn = SL nhận − đã bán;
+/// QR thanh toán trên mẫu in dùng bankAccountId thay TK của người bán.
+model SalesEvent {
+  id            Int          @id @default(autoincrement())
+  name          String
+  customerId    Int          @map("customer_id")
+  /// Chi nhánh bán = chi nhánh nhận của các phiếu chuyển
+  branchId      Int          @map("branch_id")
+  /// Phiếu chuyển cấp hàng (Đã nhận, cùng chi nhánh nhận). Nhiều phiếu = bổ sung hàng giữa sự kiện.
+  transferIds   Int[]        @default([]) @map("transfer_ids")
+  /// TK ngân hàng cho QR thanh toán trên mẫu in đơn/hóa đơn của sự kiện
+  bankAccountId Int?         @map("bank_account_id")
+  isActive      Boolean      @default(true) @map("is_active")
+  note          String?
+  createdById   Int          @map("created_by_id")
+  createdAt     DateTime     @default(now()) @map("created_at")
+  updatedAt     DateTime     @updatedAt @map("updated_at")
+  customer      Customer     @relation(fields: [customerId], references: [id])
+  branch        Branch       @relation(fields: [branchId], references: [id])
+  bankAccount   BankAccount? @relation(fields: [bankAccountId], references: [id])
+  orders        Order[]
+  invoices      Invoice[]
+
+  @@index([customerId, branchId, isActive])
+  @@map("sales_events")
 }
 
 /// Token Smax sửa ở /cai-dat/smax, dùng thay .env. id 1 = token đăng nhập (SMAX_USER_TOKEN: thả cảm xúc,

@@ -694,6 +694,12 @@ export class ProductQueryDto {
   @Type(() => Number)
   page?: number;
 
+  /** Bán hàng sự kiện: chỉ SP có trong các phiếu chuyển của sự kiện */
+  @IsOptional()
+  @IsInt()
+  @Type(() => Number)
+  salesEventId?: number;
+
   @IsOptional()
   @IsInt()
   @Type(() => Number)

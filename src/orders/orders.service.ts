@@ -43,6 +43,7 @@ import { RealtimeService } from 'src/realtime/realtime.service';
 import { searchCustomerIds } from '../common/customer-search.util';
 import { roundMoney } from '../common/money.util';
 import { PromotionsService } from '../promotions/promotions.service';
+import { SalesEventsService } from '../sales-events/sales-events.service';
 import { resolveGiftSwapLines } from '../promotions/promotion-engine';
 import {
   findOrderPriceWarningIds,
@@ -141,6 +142,7 @@ export class OrdersService {
     private promotionsService: PromotionsService,
     @Optional() private realtime?: RealtimeService,
     @Optional() private orderPriceNotifier?: LarkOrderPriceNotificationService,
+    @Optional() private salesEvents?: SalesEventsService,
   ) {}
 
   /**
@@ -710,6 +712,14 @@ export class OrdersService {
 
       // POS không gửi lựa chọn giao (tab POS bản cũ chưa tải lại…) → mặc định theo khách: chành ★ cùng chi nhánh /
       // giao trực tiếp
+      // Bán hàng sự kiện: chỉ SP trong phiếu chuyển, không vượt tồn phiếu
+      const salesEventId =
+        (await this.salesEvents?.applyToDocument(tx, {
+          customerId: dto.customerId,
+          branchId,
+          items: promo.effectiveItems,
+        })) ?? null;
+
       const orderDoc = { customerId: dto.customerId ?? null, branchId };
       let deliveryChoice = await resolveDeliveryChoice(tx, dto, orderDoc);
       if (!deliveryChoice?.deliveryMode)
@@ -720,6 +730,7 @@ export class OrdersService {
           code: orderCode,
           customerId: dto.customerId,
           branchId: branchId,
+          salesEventId,
           soldById: dto.soldById,
           saleChannelId: dto.saleChannelId,
           priceBookId: priceBook?.id || null,
@@ -938,6 +949,9 @@ export class OrdersService {
         (sum, it) => sum + Number(it.totalPrice),
         0,
       );
+      // Dòng hàng sau khi lưu — dùng kiểm tra tồn phiếu sự kiện
+      let finalItems: { productId: number; quantity: any }[] =
+        existingOrder.items;
 
       if (dto.items) {
         await tx.orderItem.deleteMany({ where: { orderId: id } });
@@ -963,6 +977,7 @@ export class OrdersService {
           soldById: dto.soldById ?? existingOrder.soldById ?? undefined,
         });
         promoExtraDiscount = promo.extraDiscount;
+        finalItems = promo.effectiveItems;
 
         const products = await tx.product.findMany({
           where: {
@@ -1108,6 +1123,23 @@ export class OrdersService {
         existingOrder,
       );
       if (deliveryChoice) Object.assign(updateData, deliveryChoice);
+
+      // Bán hàng sự kiện: đơn còn giữ hàng (Phiếu tạm / Đã xác nhận / Ra 1 phần HĐ) → kiểm tồn phiếu
+      if (this.salesEvents) {
+        const finalStatus = updateData.status ?? existingOrder.status;
+        if ([1, 5, 6].includes(finalStatus)) {
+          updateData.salesEventId = await this.salesEvents.applyToDocument(
+            tx,
+            {
+              customerId: dto.customerId ?? existingOrder.customerId,
+              branchId: existingOrder.branchId,
+              existingSalesEventId: existingOrder.salesEventId,
+              items: finalItems,
+              excludeOrderId: id,
+            },
+          );
+        }
+      }
 
       await tx.order.update({
         where: { id },

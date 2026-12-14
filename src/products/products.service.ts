@@ -265,6 +265,7 @@ export class ProductsService {
       page = 1,
       limit,
       search,
+      salesEventId,
       categoryIds,
       isActive,
       branchId,
@@ -300,6 +301,25 @@ export class ProductsService {
     if (search) {
       const matchedIds = await searchProductIds(this.prisma, search);
       where.id = { in: matchedIds.length > 0 ? matchedIds : [-1] };
+    }
+
+    if (salesEventId) {
+      const event = await this.prisma.salesEvent.findUnique({
+        where: { id: salesEventId },
+        select: { transferIds: true },
+      });
+      const details = event?.transferIds.length
+        ? await this.prisma.transferDetail.findMany({
+            where: { transferId: { in: event.transferIds } },
+            select: { productId: true },
+            distinct: ['productId'],
+          })
+        : [];
+      const eventIds = new Set(details.map((d) => d.productId));
+      const ids: number[] = where.id?.in
+        ? where.id.in.filter((id: number) => eventIds.has(id))
+        : [...eventIds];
+      where.id = { in: ids.length > 0 ? ids : [-1] };
     }
 
     if (priceBookId && priceBookId > 0 && onlyInPriceBook) {

@@ -84,6 +84,7 @@ import {
 } from '../lark-sync/services/lark-invoice-quantity-notification.service';
 import { MetaPurchaseOutboxService } from '../meta-purchase/meta-purchase-outbox.service';
 import { TiktokEventsOutboxService } from '../tiktok-events/tiktok-events-outbox.service';
+import { SalesEventsService } from '../sales-events/sales-events.service';
 import {
   assertCanCreateInvoiceForCustomer,
   assertCanDeliverForCustomer,
@@ -253,6 +254,7 @@ export class InvoicesService {
     @Optional() private realtime?: RealtimeService,
     @Optional()
     private invoiceQtyNotifier?: LarkInvoiceQuantityNotificationService,
+    @Optional() private salesEvents?: SalesEventsService,
   ) {}
 
   async resolveScan(
@@ -2364,6 +2366,14 @@ export class InvoicesService {
           dto.delivery,
         );
 
+        // Bán hàng sự kiện: chỉ SP trong phiếu chuyển, không vượt tồn phiếu
+        const salesEventId =
+          (await this.salesEvents?.applyToDocument(tx, {
+            customerId: dto.customerId,
+            branchId: dto.branchId,
+            items: effectiveItems,
+          })) ?? null;
+
         // POS không gửi lựa chọn giao → mặc định theo khách (chành ★ cùng chi nhánh / giao trực tiếp)
         const invoiceDoc = {
           customerId: dto.customerId ?? null,
@@ -2379,6 +2389,7 @@ export class InvoicesService {
             customerId: dto.customerId,
             parentCustomerId,
             branchId: dto.branchId,
+            salesEventId,
             soldById: dto.soldById,
             saleChannelId: dto.saleChannelId,
             priceBookId: priceBook?.id || null,
@@ -3081,8 +3092,15 @@ export class InvoicesService {
           inv.deliveryMode === invoices[0].deliveryMode &&
           inv.deliveryCarrierId === invoices[0].deliveryCarrierId,
       );
+      // Gộp HĐ cùng 1 sự kiện → HĐ gộp vẫn tính vào tồn phiếu sự kiện
+      const mergedSalesEventId = invoices.every(
+        (inv) => inv.salesEventId === invoices[0].salesEventId,
+      )
+        ? invoices[0].salesEventId
+        : null;
       const target = await tx.invoice.create({
         data: {
+          salesEventId: mergedSalesEventId,
           deliveryMode: sameDelivery ? invoices[0].deliveryMode : null,
           deliveryCarrierId: sameDelivery
             ? invoices[0].deliveryCarrierId
@@ -3631,6 +3649,18 @@ export class InvoicesService {
           ? await resolveDeliveryAddress(tx, updateCustomerId, dto.delivery)
           : null;
 
+        // Bán hàng sự kiện: HĐ cũ vừa hủy ở trên nên tồn phiếu đã trả lại SL cũ
+        const newSalesEventId =
+          (await this.salesEvents?.applyToDocument(tx, {
+            customerId: updateCustomerId,
+            branchId: dto.branchId ?? currentInvoice.branchId,
+            existingSalesEventId: currentInvoice.salesEventId,
+            items: effectiveItems,
+            consumeOrder: currentInvoice.orderId
+              ? { orderId: currentInvoice.orderId, items: effectiveItems }
+              : null,
+          })) ?? null;
+
         const newInvoice = await tx.invoice.create({
           data: {
             ...deliveryChoice,
@@ -3640,6 +3670,7 @@ export class InvoicesService {
             customerId: dto.customerId ?? currentInvoice.customerId,
             parentCustomerId: cancelParentCustomerId,
             branchId: dto.branchId ?? currentInvoice.branchId,
+            salesEventId: newSalesEventId,
             soldById: dto.soldById ?? currentInvoice.soldById,
             saleChannelId: currentInvoice.saleChannelId,
             priceBookId: newPriceBookId,
@@ -5001,6 +5032,16 @@ export class InvoicesService {
 
       const parentCustomerId = orderCustomer ? orderCustomer.id : null;
 
+      // Bán hàng sự kiện: kế thừa sự kiện của đơn; SL hóa đơn trừ vào phần đơn đang giữ
+      const salesEventId =
+        (await this.salesEvents?.applyToDocument(tx, {
+          customerId: order.customerId,
+          branchId: order.branchId,
+          existingSalesEventId: order.salesEventId,
+          items: effectiveItems,
+          consumeOrder: { orderId: order.id, items: effectiveItems },
+        })) ?? null;
+
       // Giao hàng: kế thừa đơn; POS gửi lựa chọn (đã sửa trên màn tạo hoá đơn) thì kiểm tra rồi dùng.
       // Vẫn trống (đơn cũ chưa có lựa chọn) → mặc định theo khách: chành ★ cùng chi nhánh / giao trực tiếp
       const orderDoc = {
@@ -5026,6 +5067,7 @@ export class InvoicesService {
           customerId: order.customerId,
           parentCustomerId,
           branchId: order.branchId,
+          salesEventId,
           soldById: dto.soldById ?? order.soldById,
           saleChannelId: order.saleChannelId,
           priceBookId: order.priceBookId,

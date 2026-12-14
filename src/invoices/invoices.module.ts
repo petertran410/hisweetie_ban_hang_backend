@@ -12,6 +12,7 @@ import { PromotionsModule } from '../promotions/promotions.module';
 import { LarkSyncModule } from '../lark-sync/lark-sync.module';
 import { MetaPurchaseModule } from '../meta-purchase/meta-purchase.module';
 import { TiktokEventsModule } from '../tiktok-events/tiktok-events.module';
+import { SalesEventsModule } from '../sales-events/sales-events.module';
 
 @Module({
   imports: [
@@ -24,6 +25,7 @@ import { TiktokEventsModule } from '../tiktok-events/tiktok-events.module';
     LarkSyncModule,
     MetaPurchaseModule,
     TiktokEventsModule,
+    SalesEventsModule,
   ],
   controllers: [InvoicesController, InvoicePaymentsController],
   providers: [InvoicesService, InvoicePaymentsService],
