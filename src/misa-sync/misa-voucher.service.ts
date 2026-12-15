@@ -401,25 +401,35 @@ export class MisaVoucherService {
       }
     }
 
-    // ── Giá trị người mua "cuối cùng" gửi lên Misa ──
-    // Mặc định: ưu tiên thông tin đã match trong MisaAccountObject, nếu không
-    // có thì dùng thông tin khách hàng (giữ nguyên hành vi cũ).
-    let resolvedBuyerName =
-      matchedAccountObject?.accountObjectName || customerName;
-    let resolvedBuyerTaxCode =
-      matchedAccountObject?.companyTaxCode || customerTaxIdentifier;
-    let resolvedBuyerAddress =
-      matchedAccountObject?.address || invoice.customer?.invoiceAddress || '';
-
-    // Ghi đè: chỉ khi CẢ 3 ô (mã số thuế, tên người mua, địa chỉ người mua)
-    // đều có dữ liệu thì dùng chính 3 giá trị nhập tay thay cho thông tin trên.
+    // ── Giá trị người mua "cuối cùng" gửi lên Misa (tên, MST, địa chỉ) ──
+    // Thứ tự ưu tiên (user chốt 15/12):
+    //  1. Đối tượng trong danh mục Misa (theo MST khách, không có thì tên gần giống).
+    //  2. Thông tin nhập tay ở "Thông tin xuất hóa đơn" — chỉ khi đủ CẢ 3 ô
+    //     (mã số thuế, tên, địa chỉ) và khách chưa khớp danh mục Misa.
+    //  3. Thông tin khách hàng trên POS.
     const overrideTaxCode = buyerOverride?.taxCode?.trim();
     const overrideBuyerName = buyerOverride?.buyerName?.trim();
     const overrideBuyerAddress = buyerOverride?.buyerAddress?.trim();
     const hasFullBuyerOverride =
       !!overrideTaxCode && !!overrideBuyerName && !!overrideBuyerAddress;
 
-    if (hasFullBuyerOverride) {
+    let resolvedBuyerName = customerName;
+    let resolvedBuyerTaxCode = customerTaxIdentifier;
+    let resolvedBuyerAddress = invoice.customer?.invoiceAddress || '';
+
+    if (matchedAccountObject) {
+      resolvedBuyerName =
+        matchedAccountObject.accountObjectName || resolvedBuyerName;
+      resolvedBuyerTaxCode =
+        matchedAccountObject.companyTaxCode || resolvedBuyerTaxCode;
+      resolvedBuyerAddress =
+        matchedAccountObject.address || resolvedBuyerAddress;
+      if (hasFullBuyerOverride) {
+        this.logger.log(
+          `ℹ️ Invoice ${invoice.code}: khách đã khớp danh mục Misa — bỏ qua thông tin nhập tay`,
+        );
+      }
+    } else if (hasFullBuyerOverride) {
       resolvedBuyerName = overrideBuyerName!;
       resolvedBuyerTaxCode = overrideTaxCode!;
       resolvedBuyerAddress = overrideBuyerAddress!;
@@ -744,7 +754,10 @@ export class MisaVoucherService {
       exchange_rate: 1,
       currency_id: 'VND',
       include_invoice: 1,
-      journal_memo: `Bán hàng - ${invoice.code}`,
+      // Diễn giải = tên người mua trên Misa (tên công ty / khách hàng / hộ kinh
+      // doanh — cùng giá trị account_object_name), không ghi mã hóa đơn POS
+      // (mã đã nằm ở org_refno).
+      journal_memo: `Bán hàng - ${resolvedBuyerName}`,
 
       total_sale_amount_oc: totalSaleAmount,
       total_sale_amount: totalSaleAmount,
