@@ -2647,6 +2647,8 @@ model Settings {
   sepayFilterByAccount             Boolean  @default(false) @map("sepay_filter_by_account")
   larkProductRetryCronEnabled      Boolean  @default(true) @map("lark_product_retry_cron_enabled")
   misaDictionaryCronEnabled        Boolean  @default(false) @map("misa_dictionary_cron_enabled")
+  /// Phiếu chuyển hàng sang Đã nhận thì tự đẩy chứng từ Chuyển kho 2030 lên MISA.
+  misaTransferAutoPushEnabled      Boolean  @default(false) @map("misa_transfer_auto_push_enabled")
   /// Cron mỗi ngày 23h30 đồng bộ trạng thái HĐ với Documenso (phòng webhook miss).
   contractDocumensoSyncCronEnabled Boolean  @default(true) @map("contract_documenso_sync_cron_enabled")
   /// Thời điểm chốt chuyển sổ tài chính nội bộ sang POS: khóa đồng bộ dữ liệu cũ.
@@ -2730,6 +2732,13 @@ model Transfer {
   updatedAt         DateTime         @updatedAt
   kiotVietId        BigInt?          @unique @map("kiot_viet_id")
   lastSyncedAt      DateTime?        @map("last_synced_at")
+  /// Đẩy MISA: chứng từ Chuyển kho 2030 (Xuất kho kiêm vận chuyển nội bộ)
+  misaOrgRefId           String?        @unique
+  misaSyncStatus         MisaSyncStatus @default(SKIP)
+  misaErrorMessage       String?
+  misaSyncedAt           DateTime?
+  misaCallbackReceivedAt DateTime?
+  misaConfirmed          Boolean        @default(false)
   details           TransferDetail[]
   creator           User             @relation("TransferCreator", fields: [createdById], references: [id])
   fromBranch        Branch           @relation("TransferFrom", fields: [fromBranchId], references: [id])

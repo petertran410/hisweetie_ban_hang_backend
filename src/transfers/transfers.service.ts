@@ -46,6 +46,7 @@ import {
   ORDER_STATUS,
 } from '../orders/dto/order-status.constants';
 import { USER_PUBLIC_SELECT } from '../common/user-select.util';
+import { MisaTransferVoucherService } from '../misa-sync/misa-transfer-voucher.service';
 
 /** Phần bục rách / cận date / KM nằm trong SL chuyển / SL nhận của 1 dòng. */
 interface TransferLineSplit {
@@ -104,6 +105,8 @@ export class TransfersService {
     private prisma: PrismaService,
     private auditLogsService: AuditLogsService,
     private larkProductSync: LarkProductSyncService,
+    // Optional để các spec cũ khởi tạo service với 3 tham số vẫn chạy.
+    private misaTransferVoucher?: MisaTransferVoucherService,
   ) {}
 
   async findAll(query: TransferQueryDto) {
@@ -291,6 +294,10 @@ export class TransfersService {
       updatedAt: transfer.updatedAt,
       createdById: transfer.createdById,
       createdByName: transfer.creator?.name || '',
+      misaSyncStatus: transfer.misaSyncStatus,
+      misaErrorMessage: transfer.misaErrorMessage,
+      misaSyncedAt: transfer.misaSyncedAt,
+      misaConfirmed: transfer.misaConfirmed,
       details: transfer.details.map((detail) => ({
         id: detail.id,
         productId: detail.productId,
@@ -815,6 +822,10 @@ export class TransfersService {
     }
     await this.syncTransferConditionLogs(transfer.id, createLogActor);
 
+    if (finalStatus === 3) {
+      this.misaTransferVoucher?.autoPushAfterReceive(transfer.code);
+    }
+
     await this.auditLogsService.create({
       actionType: 'POST',
       actionCode: 'TRANSFER_CREATE',
@@ -1010,6 +1021,15 @@ export class TransfersService {
       ...currentTransfer.details.map((d) => d.productId),
     ]);
 
+    if (newStatus === 3 && oldStatus !== 3) {
+      this.misaTransferVoucher?.autoPushAfterReceive(updatedTransfer.code);
+    } else if (oldStatus === 3 && newStatus !== 3) {
+      await this.misaTransferVoucher?.markChangedAfterPush(
+        id,
+        'Phiếu bỏ trạng thái Đã nhận',
+      );
+    }
+
     if (userId) {
       const user = await this.prisma.user.findUnique({
         where: { id: userId },
@@ -1053,6 +1073,12 @@ export class TransfersService {
 
   async remove(id: number, userId?: number) {
     const transfer = await this.findOne(id);
+    if (transfer.misaOrgRefId) {
+      this.logger.warn(
+        `⚠️ Deleting transfer ${transfer.code} already pushed to Misa ` +
+          `(orgRefId=${transfer.misaOrgRefId}) — chứng từ trên MISA cần xóa tay`,
+      );
+    }
 
     await this.prisma.$transaction(async (tx) => {
       const condLogs = await tx.stockConditionLog.findMany({
@@ -2797,6 +2823,10 @@ export class TransfersService {
         userName: user?.name || user?.email || 'System',
         branchId: transfer.fromBranchId,
       });
+    }
+
+    if (transfer.status === 3) {
+      await this.misaTransferVoucher?.markChangedAfterPush(id, 'Phiếu đã hủy');
     }
 
     return { message: 'Hủy phiếu chuyển hàng thành công' };

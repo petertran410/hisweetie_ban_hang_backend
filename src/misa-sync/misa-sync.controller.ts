@@ -16,11 +16,18 @@ import { MisaCallbackDataDto, MisaCallbackRequestDto } from './dto';
 import { MisaBulkVoucherRequestDto, MisaCreateVoucherRequestDto } from './dto';
 import { MisaDictionaryService } from './misa-dictionary.service';
 import { MisaVoucherService } from './misa-voucher.service';
+import { MisaTransferVoucherService } from './misa-transfer-voucher.service';
 import { MisaSyncCron } from './misa-sync.cron';
 import { MisaReceiptService } from './misa-receipt.service';
 import { ConfigService } from '@nestjs/config';
 import { createHmac, timingSafeEqual } from 'crypto';
-import { IsBoolean } from 'class-validator';
+import { IsBoolean, IsOptional } from 'class-validator';
+
+class MisaCreateTransferVoucherRequestDto {
+  @IsOptional()
+  @IsBoolean()
+  force?: boolean;
+}
 
 class ToggleCronDto {
   @IsBoolean()
@@ -39,6 +46,7 @@ export class MisaSyncController {
     private readonly cron: MisaSyncCron,
     private readonly misaReceiptService: MisaReceiptService,
     private readonly configService: ConfigService,
+    private readonly misaTransferVoucherService: MisaTransferVoucherService,
   ) {}
 
   @Get('employees')
@@ -165,6 +173,23 @@ export class MisaSyncController {
         message: error.message,
       };
     }
+  }
+
+  @Post('transfer-voucher/create/:transferCode')
+  @RequirePermissions('transfers:push_misa')
+  @HttpCode(200)
+  @ApiOperation({
+    summary: 'Đẩy phiếu chuyển hàng (Đã nhận) lên Misa — Chuyển kho 2030',
+  })
+  async createTransferVoucher(
+    @Param('transferCode') transferCode: string,
+    @Body() body?: MisaCreateTransferVoucherRequestDto,
+  ): Promise<{ success: boolean; orgRefId: string | null; message: string }> {
+    this.logger.log(`🚚 Manual create Misa transfer voucher: ${transferCode}`);
+    return this.misaTransferVoucherService.createTransferVoucher(
+      transferCode,
+      body?.force === true,
+    );
   }
 
   @Post('voucher/bulk-create')
@@ -318,6 +343,17 @@ export class MisaSyncController {
           );
           continue;
         }
+
+        // orgRefId của phiếu chuyển hàng → xử lý xong; còn lại là hóa đơn.
+        const handledAsTransfer =
+          await this.misaTransferVoucherService.handleMisaCallback(
+            item.org_refid,
+            ok ? 'success' : 'failed',
+            item.voucher_no,
+            item.error_code,
+            errorMessage,
+          );
+        if (handledAsTransfer) continue;
 
         await this.misaVoucherService.handleMisaCallback(
           item.org_refid,
