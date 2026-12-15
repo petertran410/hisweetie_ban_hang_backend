@@ -7,6 +7,10 @@ import { MisaDictionaryService } from './misa-dictionary.service';
 import { MisaVoucherService } from './misa-voucher.service';
 import { MisaSyncController } from './misa-sync.controller';
 import { MisaSyncCron } from './misa-sync.cron';
+import { MisaClientService } from './misa-client.service';
+import { MisaReceiptService } from './misa-receipt.service';
+import { MisaReceiptController } from './misa-receipt.controller';
+import { SepayModule } from '../sepay/sepay.module';
 
 @Module({
   imports: [
@@ -16,13 +20,16 @@ import { MisaSyncCron } from './misa-sync.cron';
     }),
     ConfigModule,
     PrismaModule,
+    SepayModule,
   ],
-  controllers: [MisaSyncController],
+  controllers: [MisaSyncController, MisaReceiptController],
   providers: [
     MisaAuthService,
     MisaDictionaryService,
     MisaVoucherService,
     MisaSyncCron,
+    MisaClientService,
+    MisaReceiptService,
   ],
   exports: [
     MisaAuthService,
