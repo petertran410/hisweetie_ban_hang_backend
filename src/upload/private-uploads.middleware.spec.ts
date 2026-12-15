@@ -22,6 +22,11 @@ describe('private-uploads.middleware', () => {
       '/salo-releases/releases.json',
       '/Salo-Releases/Salo-1.0-1.dmg',
       '/a/..%2Fsalo-releases/Salo-1.0-1.zip',
+      '/salo2-releases/releases.json',
+      '/salo2-releases/1.0.2/Salo2-macos-arm64.app.tar.gz',
+      '/salo2-releases/.incoming/1.0.2__Salo2-Setup-x64.exe',
+      '/SALO2-Releases/1.0.2/Salo2-Setup-x64.exe',
+      '/a/..%2Fsalo2-releases/1.0.2/x.zip',
     ])('chặn %p', (p) => {
       expect(isPrivateUploadPath(p)).toBe(true);
     });
@@ -31,6 +36,7 @@ describe('private-uploads.middleware', () => {
       '/products/cong-bo/x.pdf',
       '/contracts-old/x.pdf',
       '/salo-releases-old/x.zip',
+      '/salo2-releases-old/x.zip',
       '/x/contracts/y.pdf',
       '/smax-chat/abcd/file.pdf',
       '/',

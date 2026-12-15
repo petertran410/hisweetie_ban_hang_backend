@@ -77,7 +77,51 @@ export type ComposeInput = {
   /** Đọc ảnh: tin chứa ảnh và link ảnh (phải thuộc tin đó). */
   messageId?: string;
   imageUrl?: string;
+  /** Tin gần đây do Salo2 gửi kèm (tài khoản Zalo liên kết POS qua Salo, không cần là kênh Smax). */
+  messages?: ClientMessage[];
 };
+
+/** Một tin client gửi kèm (xem `ComposeMessageDto`). */
+export type ClientMessage = {
+  id?: string;
+  text: string;
+  fromMe: boolean;
+  senderName?: string;
+  createdAt: string;
+  attachments?: { type: string; url?: string; title?: string }[];
+  sticker?: boolean;
+  recalled?: boolean;
+  quoteText?: string;
+};
+
+/** Tin client gửi kèm → dạng tin Smax mà các chế độ soạn dùng (cũ → mới). */
+export function clientChatMessages(list: ClientMessage[]): SmaxMessage[] {
+  return list
+    .map(
+      (m, i): SmaxMessage => ({
+        id: m.id || `client-${i}`,
+        text: m.text ?? '',
+        type: 'text',
+        fromMe: !!m.fromMe,
+        senderPid: null,
+        senderName: m.senderName?.trim() || null,
+        attachments: (m.attachments ?? []).map((a) => ({
+          url: a.url ?? '',
+          thumbnail: null,
+          title: a.title ?? '',
+          type: a.type,
+        })),
+        albumId: null,
+        stickerId: m.sticker ? 'sticker' : null,
+        stickerImage: null,
+        quote: m.quoteText ? { pid: null, text: m.quoteText, senderName: null } : null,
+        reactions: [],
+        recalled: !!m.recalled,
+        createdAt: new Date(m.createdAt).toISOString(),
+      }),
+    )
+    .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+}
 
 export const THREAD_LABELS = [
   'order',
@@ -320,16 +364,20 @@ export class AiComposeService {
               ),
             )
           : 1;
+    // Tin Salo2 gửi kèm (tài khoản Zalo liên kết POS qua Salo) → không đọc Smax
+    const fromClient = await this.clientMessages(actor, input);
     // getThreadMessages tự chặn kênh không liên kết với người bấm
     const [messages, channels, customer] = await Promise.all([
-      this.loadMessages(
-        actor.id,
-        input.pagePid,
-        input.tid,
-        pages,
-        // Tóm tắt, xác nhận đơn đọc kho tin DB
-        input.mode === 'order' || input.mode === 'summary',
-      ),
+      fromClient
+        ? fromClient.slice(-pages * 20)
+        : this.loadMessages(
+            actor.id,
+            input.pagePid,
+            input.tid,
+            pages,
+            // Tóm tắt, xác nhận đơn đọc kho tin DB
+            input.mode === 'order' || input.mode === 'summary',
+          ),
       this.smax.myChannels(actor.id),
       input.customerId ? this.customerFacts(actor, input.customerId) : null,
     ]);
@@ -341,6 +389,23 @@ export class AiComposeService {
       messages,
       customer,
     };
+  }
+
+  /**
+   * Tin gần đây Salo2 gửi kèm, dùng khi hội thoại thuộc tài khoản Zalo cá nhân ("zlw" + uid) đã liên kết tài khoản
+   * POS của người bấm qua Salo (`salo/links`): tài khoản đó là kênh của người bấm, mang quyền của tài khoản POS, không
+   * cần là kênh Smax (Smax không có tin của nó). Còn lại → `null` (đọc Smax, chặn kênh không liên kết như cũ).
+   */
+  private async clientMessages(
+    actor: ComposeActor,
+    input: ComposeInput,
+  ): Promise<SmaxMessage[] | null> {
+    if (!input.messages?.length) return null;
+    if (!/^zlw\d+$/.test(input.pagePid) || !/^zlw\d+$/.test(input.tid))
+      return null;
+    if (!(await this.smax.isSaloZaloAccount(actor.id, input.pagePid)))
+      return null;
+    return clientChatMessages(input.messages).filter((m) => m.type !== 'system');
   }
 
   private async loadMessages(
@@ -1212,12 +1277,9 @@ export class AiComposeService {
     input: ComposeInput,
     track: (r: CompletionResult) => void,
   ) {
-    const messages = await this.loadMessages(
-      actor.id,
-      input.pagePid,
-      input.tid,
-      3,
-    );
+    const messages =
+      (await this.clientMessages(actor, input)) ??
+      (await this.loadMessages(actor.id, input.pagePid, input.tid, 3));
     const message = messages.find((m) => m.id === input.messageId);
     const url = input.imageUrl!;
     if (

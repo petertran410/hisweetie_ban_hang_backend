@@ -15,13 +15,16 @@ import { Type } from 'class-transformer';
 import {
   ArrayMaxSize,
   IsArray,
+  IsBoolean,
   IsIn,
   IsInt,
+  IsISO8601,
   IsOptional,
   IsString,
   Matches,
   MaxLength,
   Min,
+  ValidateNested,
 } from 'class-validator';
 import {
   RequireAnyPermission,
@@ -46,6 +49,68 @@ import { EventEncoder } from '@ag-ui/encoder';
 import { EventType, type BaseEvent } from '@ag-ui/core';
 import { UpsellService } from './upsell.service';
 import { DailyReportService } from './daily-report.service';
+
+/** Tệp / ảnh của một tin client gửi kèm. */
+export class ComposeAttachmentDto {
+  @IsIn(['image', 'photo', 'video', 'gif', 'file', 'voice', 'link', 'location'])
+  type: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(2000)
+  url?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(255)
+  title?: string;
+}
+
+/**
+ * Một tin của hội thoại do client gửi kèm (Salo2 đọc từ máy): tài khoản Zalo đăng nhập Salo2 không phải kênh Smax
+ * thì POS không đọc được tin trên Smax.
+ */
+export class ComposeMessageDto {
+  @IsOptional()
+  @IsString()
+  @MaxLength(100)
+  id?: string;
+
+  @IsString()
+  @MaxLength(4000)
+  text: string;
+
+  @IsBoolean()
+  fromMe: boolean;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(120)
+  senderName?: string;
+
+  @IsISO8601()
+  createdAt: string;
+
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(20)
+  @ValidateNested({ each: true })
+  @Type(() => ComposeAttachmentDto)
+  attachments?: ComposeAttachmentDto[];
+
+  @IsOptional()
+  @IsBoolean()
+  sticker?: boolean;
+
+  @IsOptional()
+  @IsBoolean()
+  recalled?: boolean;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(500)
+  quoteText?: string;
+}
 
 export class ComposeDto {
   @IsIn(COMPOSE_MODES)
@@ -109,6 +174,17 @@ export class ComposeDto {
   @IsInt({ each: true })
   @Min(1, { each: true })
   productIds?: number[];
+
+  /**
+   * Tin gần đây của hội thoại (cũ → mới) do Salo2 gửi kèm: dùng thay cho đọc Smax khi tài khoản Zalo (Zalo cá
+   * nhân "zlw" + uid) đã liên kết tài khoản POS qua Salo — không cần là kênh Smax.
+   */
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(150)
+  @ValidateNested({ each: true })
+  @Type(() => ComposeMessageDto)
+  messages?: ComposeMessageDto[];
 }
 
 export class ThreadLabelDto {
