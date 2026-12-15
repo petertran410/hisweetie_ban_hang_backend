@@ -5,7 +5,7 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { Response } from 'express';
-import type { TransferDetail } from '@prisma/client';
+import type { Prisma, TransferDetail } from '@prisma/client';
 import * as ExcelJS from 'exceljs';
 import { PrismaService } from '../prisma/prisma.service';
 import {
@@ -47,6 +47,7 @@ import {
 } from '../orders/dto/order-status.constants';
 import { USER_PUBLIC_SELECT } from '../common/user-select.util';
 import { MisaTransferVoucherService } from '../misa-sync/misa-transfer-voucher.service';
+import { nextTransferCode, transferCodePrefix } from './transfer-code.util';
 
 /** Phần bục rách / cận date / KM nằm trong SL chuyển / SL nhận của 1 dòng. */
 interface TransferLineSplit {
@@ -768,7 +769,8 @@ export class TransfersService {
       });
     }
 
-    const code = dto.code || (await this.generateTransferCode());
+    const code =
+      dto.code || (await this.generateTransferCode(dto.fromBranchId));
 
     const totalTransfer = dto.transferDetails.reduce(
       (sum, item) => sum + item.sendQuantity * item.price,
@@ -1332,7 +1334,7 @@ export class TransfersService {
         ]);
         if (!fromBranch || !toBranch)
           throw new NotFoundException('Không tìm thấy tuyến kho HN → SG');
-        const code = await this.generateTransferCode(tx);
+        const code = await this.generateTransferCode(branchHNId, tx);
         const details = drafts.map((draft) => {
           const product = productMap.get(draft.productId)!;
           const price = costMap.get(draft.productId) || 0;
@@ -1818,24 +1820,31 @@ export class TransfersService {
     });
   }
 
-  private async generateTransferCode(db: any = this.prisma): Promise<string> {
-    const prefix = 'TRF';
-
-    const last = await db.transfer.findFirst({
-      where: { code: { startsWith: prefix } },
-      orderBy: { code: 'desc' },
+  /**
+   * Mã phiếu chuyển: CK + chi nhánh chuyển + ngày tạo (ddMMyy, giờ VN) + .STT
+   * trong ngày, vd. CKHN151226.01 (xem transfer-code.util.ts).
+   */
+  private async generateTransferCode(
+    fromBranchId: number,
+    db: Prisma.TransactionClient = this.prisma,
+  ): Promise<string> {
+    const branch = await db.branch.findUnique({
+      where: { id: fromBranchId },
       select: { code: true },
     });
-
-    const lastNumber = last ? parseInt(last.code.replace(prefix, ''), 10) : 0;
-
-    let nextNumber = lastNumber + 1;
-    let code = `${prefix}${String(nextNumber).padStart(6, '0')}`;
+    const prefix = transferCodePrefix(fromBranchId, branch?.code, new Date());
+    const sameDay = await db.transfer.findMany({
+      where: { code: { startsWith: prefix } },
+      select: { code: true },
+    });
+    let code = nextTransferCode(
+      prefix,
+      sameDay.map((t) => t.code),
+    );
 
     // Đảm bảo không trùng trong trường hợp edge case
     while (await db.transfer.findUnique({ where: { code } })) {
-      nextNumber++;
-      code = `${prefix}${String(nextNumber).padStart(6, '0')}`;
+      code = nextTransferCode(prefix, [code]);
     }
 
     return code;

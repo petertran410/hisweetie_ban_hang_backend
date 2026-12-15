@@ -47,6 +47,7 @@ describe('TransfersService quick create', () => {
       },
       transfer: {
         findFirst: jest.fn().mockResolvedValue({ code: 'TRF000087' }),
+        findMany: jest.fn().mockResolvedValue([]),
         findUnique: jest.fn(({ where, include }) => {
           if (include) return Promise.resolve(existingTransfer || null);
           return Promise.resolve(null);
