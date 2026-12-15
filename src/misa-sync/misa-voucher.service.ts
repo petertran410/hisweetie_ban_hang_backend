@@ -1277,8 +1277,10 @@ export class MisaVoucherService {
     }
   }
 
-  private async sendDeleteVoucherToMisa(
+  /** Xóa đề nghị sinh chứng từ MISA (mặc định chứng từ bán hàng 13; chuyển kho = 9). */
+  async sendDeleteVoucherToMisa(
     orgRefId: string,
+    voucherType: number = this.VOUCHER_TYPE,
   ): Promise<{ success: boolean; message: string }> {
     const baseUrl =
       this.configService.get<string>('MISA_BASE_URL')?.replace(/\/+$/, '') ||
@@ -1298,7 +1300,7 @@ export class MisaVoucherService {
       org_company_code: orgCompanyCode || '',
       voucher: [
         {
-          voucher_type: this.VOUCHER_TYPE,
+          voucher_type: voucherType,
           org_refid: orgRefId,
         },
       ],

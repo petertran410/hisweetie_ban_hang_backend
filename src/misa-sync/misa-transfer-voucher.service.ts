@@ -24,6 +24,8 @@ const MAX_DETAIL_LINES = 500;
 
 /** Đơn vị nhận dùng cho mọi phiếu chuyển nội bộ (cả HCM → HN và HN → HCM). */
 export const MISA_TRANSFER_ACCOUNT_OBJECT_CODE = 'KM263';
+/** Tên ngắn chi nhánh trên ô "Về việc" (giống phiếu kế toán lập tay). */
+const BRANCH_SHORT_NAME: Record<number, string> = { 6: 'HN', 1: 'HCM' };
 const CONTRACT_OWNER = 'CÔNG TY TNHH XUẤT NHẬP KHẨU HI SWEETIE VIỆT NAM';
 const TRANSPORT = 'Ô tô';
 /** TK Nợ luôn 1561 (kho nhận); TK Có theo TK kho của vật tư (1551 / 1561). */
@@ -48,6 +50,8 @@ type TransferForMisa = {
   toBranchName: string;
   misaOrgRefId: string | null;
   misaSyncStatus: string;
+  fromBranch: BranchAddressSource;
+  toBranch: BranchAddressSource;
   details: Array<{
     productCode: string;
     sendQuantity: unknown;
@@ -61,6 +65,50 @@ type TransferForMisa = {
 };
 
 class TransferVoucherError extends Error {}
+
+type BranchAddressSource = {
+  name: string;
+  address: string | null;
+  wardName: string | null;
+  location: { name: string } | null;
+};
+
+/**
+ * Địa chỉ kho cho dòng chứng từ (MISA bắt buộc theo chuẩn XML hóa đơn điện tử;
+ * danh mục Kho MISA không có địa chỉ nên lấy từ Cài đặt › Chi nhánh trên POS).
+ * Ghép địa chỉ + phường + tỉnh, bỏ phần đã có sẵn trong địa chỉ.
+ */
+export function branchAddress(branch: BranchAddressSource): string {
+  const parts: string[] = [];
+  for (const raw of [branch.address, branch.wardName, branch.location?.name]) {
+    const part = raw?.trim();
+    if (!part) continue;
+    const joined = parts.join(', ').toLowerCase();
+    if (joined.includes(part.toLowerCase())) continue;
+    parts.push(part);
+  }
+  return parts.join(', ');
+}
+
+/** "Xuất hàng chuyển kho nội bộ từ HN - HCM" (HCM → HN thì đảo lại). */
+export function transferJournalMemo(transfer: {
+  fromBranchId: number;
+  toBranchId: number;
+  fromBranchName: string;
+  toBranchName: string;
+}): string {
+  const from =
+    BRANCH_SHORT_NAME[transfer.fromBranchId] ?? transfer.fromBranchName;
+  const to = BRANCH_SHORT_NAME[transfer.toBranchId] ?? transfer.toBranchName;
+  return `Xuất hàng chuyển kho nội bộ từ ${from} - ${to}`;
+}
+
+const BRANCH_ADDRESS_SELECT = {
+  name: true,
+  address: true,
+  wardName: true,
+  location: { select: { name: true } },
+} as const;
 
 @Injectable()
 export class MisaTransferVoucherService {
@@ -104,6 +152,8 @@ export class MisaTransferVoucherService {
         toBranchName: true,
         misaOrgRefId: true,
         misaSyncStatus: true,
+        fromBranch: { select: BRANCH_ADDRESS_SELECT },
+        toBranch: { select: BRANCH_ADDRESS_SELECT },
         details: {
           orderBy: { id: 'asc' },
           select: {
@@ -245,6 +295,67 @@ export class MisaTransferVoucherService {
   }
 
   /**
+   * Xóa đề nghị sinh chứng từ Chuyển kho trên MISA (vd. phiếu đã hủy trên POS).
+   * Thành công → phiếu về "Chưa đẩy", bỏ org_refid (đẩy lại sẽ tạo đề nghị mới).
+   */
+  async deleteTransferVoucher(
+    transferCode: string,
+  ): Promise<{ success: boolean; message: string }> {
+    const transfer = await this.prismaService.transfer.findUnique({
+      where: { code: transferCode },
+      select: { id: true, code: true, misaOrgRefId: true },
+    });
+    if (!transfer) {
+      return {
+        success: false,
+        message: `Không tìm thấy phiếu chuyển hàng ${transferCode}`,
+      };
+    }
+    if (!transfer.misaOrgRefId) {
+      return {
+        success: false,
+        message: `Phiếu ${transfer.code} chưa đẩy lên MISA nên không có chứng từ để xóa`,
+      };
+    }
+
+    try {
+      const result = await this.misaVoucherService.sendDeleteVoucherToMisa(
+        transfer.misaOrgRefId,
+        TRANSFER_VOUCHER_TYPE,
+      );
+      if (result.success) {
+        await this.prismaService.transfer.update({
+          where: { id: transfer.id },
+          data: {
+            misaSyncStatus: 'SKIP',
+            misaOrgRefId: null,
+            misaConfirmed: false,
+            misaSyncedAt: null,
+            misaCallbackReceivedAt: null,
+            misaErrorMessage: null,
+          },
+        });
+        this.logger.log(`🗑️ Misa transfer voucher ${transfer.code} deleted`);
+        return {
+          success: true,
+          message: 'Đã xóa chứng từ chuyển kho trên MISA',
+        };
+      }
+      this.logger.error(
+        `❌ Delete Misa transfer voucher ${transfer.code} failed: ${result.message}`,
+      );
+      return result;
+    } catch (error: unknown) {
+      const message =
+        error instanceof Error ? error.message : 'Lỗi xóa chứng từ MISA';
+      this.logger.error(
+        `❌ Delete Misa transfer voucher ${transfer.code} failed: ${message}`,
+      );
+      return { success: false, message };
+    }
+  }
+
+  /**
    * Callback MISA: trả `true` nếu orgRefId thuộc một phiếu chuyển hàng
    * (đã xử lý), `false` để controller chuyển sang xử lý hóa đơn.
    */
@@ -328,6 +439,18 @@ export class MisaTransferVoucherService {
       );
     }
 
+    const stockOutAddress = branchAddress(transfer.fromBranch);
+    const stockInAddress = branchAddress(transfer.toBranch);
+    const missingAddress = [
+      !stockOutAddress && transfer.fromBranch.name,
+      !stockInAddress && transfer.toBranch.name,
+    ].filter(Boolean);
+    if (missingAddress.length > 0) {
+      throw new TransferVoucherError(
+        `Chưa có địa chỉ chi nhánh (Cài đặt › Chi nhánh): ${missingAddress.join(', ')} — MISA bắt buộc địa chỉ kho xuất / kho nhập`,
+      );
+    }
+
     const [fromStock, toStock] = await Promise.all([
       this.misaVoucherService.resolveMisaStock(transfer.fromBranchId),
       this.misaVoucherService.resolveMisaStock(transfer.toBranchId),
@@ -408,6 +531,8 @@ export class MisaTransferVoucherService {
         to_stock_id: toStock.stockId,
         to_stock_code: toStock.stockCode,
         to_stock_name: toStock.stockName,
+        stock_out_address: stockOutAddress,
+        stock_in_address: stockInAddress,
       };
     });
 
@@ -425,7 +550,9 @@ export class MisaTransferVoucherService {
           org_refno: transfer.code,
           org_reftype_name: 'Phiếu chuyển hàng POS',
           branch_id: branchId,
-          // Số chứng từ = mã phiếu chuyển POS.
+          // Số chứng từ (khối hóa đơn bên phải: Mẫu số / Ký hiệu / Số chứng từ)
+          // = mã phiếu chuyển POS. refno_* là số chứng từ sổ kế toán.
+          inv_no: transfer.code,
           refno_finance: transfer.code,
           refno_management: transfer.code,
 
@@ -436,7 +563,7 @@ export class MisaTransferVoucherService {
           contract_code: transfer.code,
           contract_date: now,
           contract_owner: CONTRACT_OWNER,
-          journal_memo: `Xuất hàng chuyển kho nội bộ từ ${transfer.fromBranchName} - ${transfer.toBranchName} (${transfer.code})`,
+          journal_memo: transferJournalMemo(transfer),
 
           account_object_id: accountObject?.accountObjectId,
           account_object_code: MISA_TRANSFER_ACCOUNT_OBJECT_CODE,
