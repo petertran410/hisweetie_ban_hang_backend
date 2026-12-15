@@ -20,16 +20,16 @@ export type AnalyticsPerf = { queries: number; dbMs: number };
 export const analyticsPerf = new AsyncLocalStorage<AnalyticsPerf>();
 
 /** DATABASE_URL với connection_limit / pool_timeout của báo cáo (ghi đè nếu đã có). */
-export function analyticsDbUrl(raw: string | undefined): string | undefined {
+export function analyticsDbUrl(
+  raw: string | undefined,
+  poolSize = POOL_SIZE,
+): string | undefined {
   if (!raw) return raw;
   const [base, query = ''] = raw.split(/\?(.*)/s);
   const params = query
     .split('&')
     .filter((p) => p && !/^(connection_limit|pool_timeout)=/.test(p));
-  params.push(
-    `connection_limit=${POOL_SIZE}`,
-    `pool_timeout=${POOL_TIMEOUT_S}`,
-  );
+  params.push(`connection_limit=${poolSize}`, `pool_timeout=${POOL_TIMEOUT_S}`);
   return `${base}?${params.join('&')}`;
 }
 

@@ -510,6 +510,8 @@ model Customer {
   misaEmployeeCode       String?                         @db.VarChar(50)
   misaEmployeeId         String?                         @db.VarChar(36)
   misaEmployeeName       String?                         @db.VarChar(255)
+  misaAccountObjectId    String?                         @db.VarChar(36)
+  misaAccountObjectCode  String?                         @db.VarChar(50)
   larkRecordId           String?
   larkSyncRetries        Int                             @default(0)
   larkSyncStatus         String                          @default("PENDING")
@@ -1765,6 +1767,7 @@ model BankAccount {
   lastSyncedAt          DateTime?              @map("last_synced_at")
   /// Tiền vào tài khoản này là tiền mặt của quỹ nội bộ Văn phòng SG, không phải tiền khách.
   vpsgCashFund          Boolean                @default(false) @map("vpsg_cash_fund")
+  misaBankAccountMapId  Int?                   @map("misa_bank_account_map_id")
   cashFlows             CashFlow[]
   invoicePayments       InvoicePayment[]
   orderPayments         OrderPayment[]
@@ -4461,6 +4464,64 @@ model MisaSyncLog {
   @@index([syncType])
   @@index([startedAt])
   @@map("misa_sync_logs")
+}
+
+/// Danh mục Tài khoản ngân hàng kéo từ MISA (get_dictionary data_type = 8)
+model MisaBankAccount {
+  id                Int      @id @default(autoincrement())
+  bankAccountId     String   @unique @map("bank_account_id") @db.VarChar(36)
+  bankAccountNumber String   @map("bank_account_number") @db.VarChar(50)
+  bankName          String?  @map("bank_name") @db.VarChar(255)
+  bankBranchName    String?  @map("bank_branch_name") @db.VarChar(255)
+  accountHolder     String?  @map("account_holder") @db.VarChar(255)
+  inactive          Boolean  @default(false)
+  createdAt         DateTime @default(now()) @map("created_at")
+  updatedAt         DateTime @updatedAt @map("updated_at")
+
+  @@index([bankAccountNumber])
+  @@map("misa_bank_accounts")
+}
+
+/// Cấu hình MISA theo số tài khoản ngân hàng thật: tài khoản MISA + TK Nợ khi đẩy Thu tiền gửi
+model MisaBankAccountMap {
+  id                Int      @id @default(autoincrement())
+  accountNumber     String   @unique @map("account_number") @db.VarChar(50)
+  bankName          String?  @map("bank_name") @db.VarChar(255)
+  misaBankAccountId String?  @map("misa_bank_account_id") @db.VarChar(36)
+  debitAccount      String?  @map("debit_account") @db.VarChar(20)
+  updatedById       Int?     @map("updated_by_id")
+  createdAt         DateTime @default(now()) @map("created_at")
+  updatedAt         DateTime @updatedAt @map("updated_at")
+
+  @@map("misa_bank_account_maps")
+}
+
+/// Trạng thái đẩy MISA của tiền thu khách (trang Sổ quỹ Misa).
+/// Nguồn SEPAY: 1 giao dịch Sepay "Hoàn thành"; nguồn CASH_FLOW: 1 phiếu thu chuyển khoản nhập tay.
+/// Chưa có dòng / status null = chưa đẩy. SKIP = đã nhập tay trên AMIS, loại khỏi đồng bộ.
+model MisaReceiptSync {
+  id                 Int             @id @default(autoincrement())
+  sourceType         String          @map("source_type") @db.VarChar(20)
+  sepayTransactionId Int?            @unique @map("sepay_transaction_id")
+  cashFlowId         Int?            @unique @map("cash_flow_id")
+  voucherType        Int             @default(1) @map("voucher_type")
+  misaOrgRefId       String?         @unique @map("misa_org_ref_id") @db.VarChar(36)
+  misaRefno          String?         @map("misa_refno") @db.VarChar(100)
+  status             MisaSyncStatus?
+  syncedAt           DateTime?       @map("synced_at")
+  syncRetries        Int             @default(0) @map("sync_retries")
+  confirmed          Boolean         @default(false)
+  callbackReceivedAt DateTime?       @map("callback_received_at")
+  errorMessage       String?         @map("error_message")
+  payloadHash        String?         @map("payload_hash") @db.VarChar(64)
+  note               String?
+  unblockedAt        DateTime?       @map("unblocked_at")
+  updatedById        Int?            @map("updated_by_id")
+  createdAt          DateTime        @default(now()) @map("created_at")
+  updatedAt          DateTime        @updatedAt @map("updated_at")
+
+  @@index([status])
+  @@map("misa_receipt_syncs")
 }
 
 model UploadSession {

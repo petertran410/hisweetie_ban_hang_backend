@@ -51,6 +51,8 @@ export class CreateCustomerDto {
   groupIds?: number[];
   @IsOptional() @IsNumber() @Type(() => Number) branchId?: number;
   @IsOptional() @IsInt() @Type(() => Number) parentId?: number;
+  /** Nhân bản từ khách này: tên và mã khách mới không được trùng khách nào. */
+  @IsOptional() @IsInt() @Type(() => Number) duplicateFromId?: number;
   @IsOptional()
   @IsInt({ message: 'Sale PIC không hợp lệ' })
   @Type(() => Number)

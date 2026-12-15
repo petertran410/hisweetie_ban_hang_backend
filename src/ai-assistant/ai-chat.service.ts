@@ -159,8 +159,9 @@ export function sessionPrompt(
  * sau câu hỏi, sau điểm cache, và không lưu vào lịch sử.
  */
 export function requestContext(
-  input: Pick<PromptContext, 'page' | 'chatCustomer'>,
+  input: Pick<PromptContext, 'page' | 'chatCustomer'> & { client?: ClientInfo | null },
 ): string | null {
+  const thread = input.client?.thread;
   const lines = [
     ...(input.page
       ? [
@@ -170,6 +171,12 @@ export function requestContext(
     ...(input.chatCustomer
       ? [
           `Người hỏi đang chat với khách ${input.chatCustomer.name}${input.chatCustomer.code ? ` (mã ${input.chatCustomer.code})` : ''}; "khách này" là khách đó.`,
+        ]
+      : []),
+    // Salo / Salo2: hội thoại đang mở có thể thuộc tài khoản Zalo không phải kênh Smax → smax_chats không thấy
+    ...(thread
+      ? [
+          `Người hỏi đang mở ${thread.isGroup ? 'nhóm' : 'hội thoại'} Zalo "${thread.name || thread.tid}" trong app; "hội thoại này" là hội thoại đó — đọc tin của nó bằng công cụ read_messages của app (không dùng smax_chats).`,
         ]
       : []),
   ];
@@ -449,7 +456,7 @@ export class AiChatService {
       ...clientToolDefinitions(inAppTools),
     ];
     const context = await this.promptContext(scope, input, now);
-    const contextNote = requestContext(context);
+    const contextNote = requestContext({ ...context, client: info });
     const extraRules = clientRules(
       info,
       inAppTools,

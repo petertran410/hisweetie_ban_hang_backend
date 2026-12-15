@@ -469,8 +469,35 @@ describe('agent-client: đọc input', () => {
     ).toEqual({
       name: 'salo',
       capabilities: new Set(['tools']),
-      thread: { pagePid: 'zlw1', tid: 'zlw2', name: 'Nhóm A', isGroup: true },
+      thread: {
+        pagePid: 'zlw1',
+        tid: 'zlw2',
+        name: 'Nhóm A',
+        isGroup: true,
+        globalId: null,
+        messages: null,
+      },
     });
+    // Salo2 gửi kèm mã chung + tin của hội thoại đang mở: tin sai dạng bị bỏ, độ dài bị cắt
+    const withChat = clientInfo({
+      client: 'salo',
+      thread: {
+        pagePid: 'zlw1',
+        tid: 'zlw2',
+        name: 'A',
+        globalId: 'ILTFFOJAMBG50Q5J6T563FQA56C6C400',
+        messages: [
+          { text: 'chào', fromMe: false, senderName: 'Chị Lan', createdAt: '2026-12-14T02:00:00Z' },
+          { text: 'thiếu giờ', fromMe: true },
+          { text: 'x'.repeat(5000), fromMe: true, createdAt: '2026-12-14T02:01:00Z', attachments: [{ type: 'image', url: 'https://f1.zdn.vn/a.jpg' }, { type: 'exe' }] },
+        ],
+      },
+    }).thread!;
+    expect(withChat.globalId).toBe('ILTFFOJAMBG50Q5J6T563FQA56C6C400');
+    expect(withChat.messages).toHaveLength(2);
+    expect(withChat.messages![1].text).toHaveLength(4000);
+    expect(withChat.messages![1].attachments).toEqual([{ type: 'image', url: 'https://f1.zdn.vn/a.jpg', title: undefined }]);
+    expect(clientInfo({ thread: { pagePid: 'zlw1', tid: 'zlw2', globalId: 'bad id' } }).thread!.globalId).toBeNull();
     expect(clientInfo(undefined).capabilities.size).toBe(0);
     expect(
       clientToolResults([

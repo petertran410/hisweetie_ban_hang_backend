@@ -18,6 +18,9 @@ import { MisaDictionaryService } from './misa-dictionary.service';
 import { MisaVoucherService } from './misa-voucher.service';
 import { MisaTransferVoucherService } from './misa-transfer-voucher.service';
 import { MisaSyncCron } from './misa-sync.cron';
+import { MisaReceiptService } from './misa-receipt.service';
+import { ConfigService } from '@nestjs/config';
+import { createHmac, timingSafeEqual } from 'crypto';
 import { IsBoolean, IsOptional } from 'class-validator';
 
 class MisaCreateTransferVoucherRequestDto {
@@ -41,6 +44,8 @@ export class MisaSyncController {
     private readonly misaVoucherService: MisaVoucherService,
     private readonly misaDictionaryService: MisaDictionaryService,
     private readonly cron: MisaSyncCron,
+    private readonly misaReceiptService: MisaReceiptService,
+    private readonly configService: ConfigService,
     private readonly misaTransferVoucherService: MisaTransferVoucherService,
   ) {}
 
@@ -276,14 +281,31 @@ export class MisaSyncController {
   @ApiOperation({ summary: 'Callback Misa sau khi xử lý chứng từ' })
   async handleCallback(
     @Body() body: MisaCallbackRequestDto,
-  ): Promise<{ success: boolean; message: string }> {
+  ): Promise<{ Success: boolean; ErrorCode?: string; ErrorMessage: string }> {
     try {
+      // Chữ ký: HMAC-SHA256(data, key = ClientID), hex chữ thường (tài liệu AMIS KT).
+      // MISA_CALLBACK_SIGNATURE = enforce (mặc định) | log | off.
+      const mode = (
+        this.configService.get<string>('MISA_CALLBACK_SIGNATURE') || 'enforce'
+      ).toLowerCase();
+      if (mode !== 'off' && !this.isValidSignature(body)) {
+        this.logger.warn('⚠️ Misa callback sai chữ ký');
+        if (mode === 'enforce') {
+          return {
+            Success: false,
+            ErrorCode: 'InvalidParam',
+            ErrorMessage: 'Signature invalid',
+          };
+        }
+      }
+
       const callbackItems = this.parseMisaCallbackData(body.data);
       if (!callbackItems) {
         this.logger.warn('⚠️ Invalid callback data format');
         return {
-          success: false,
-          message: 'Invalid data format',
+          Success: false,
+          ErrorCode: 'InvalidParam',
+          ErrorMessage: 'Invalid data format',
         };
       }
 
@@ -298,16 +320,35 @@ export class MisaSyncController {
           this.logger.warn('⚠️ Ignoring Misa callback item without org_refid');
           continue;
         }
-
-        const status =
-          item.status || (item.success === true ? 'success' : 'failed');
+        const ok =
+          item.status != null
+            ? item.status === 'success'
+            : item.success === true;
         const errorMessage = item.error_message || body.error_message;
+
+        if (Number(body.data_type) === 7) {
+          await this.misaReceiptService.handleDictionaryCallback(
+            item.org_refid,
+            ok,
+            errorMessage,
+          );
+          continue;
+        }
+        if (Number(item.voucher_type) === 1) {
+          await this.misaReceiptService.handleCallback(
+            item.org_refid,
+            ok,
+            item.error_code,
+            errorMessage,
+          );
+          continue;
+        }
 
         // orgRefId của phiếu chuyển hàng → xử lý xong; còn lại là hóa đơn.
         const handledAsTransfer =
           await this.misaTransferVoucherService.handleMisaCallback(
             item.org_refid,
-            status,
+            ok ? 'success' : 'failed',
             item.voucher_no,
             item.error_code,
             errorMessage,
@@ -316,7 +357,7 @@ export class MisaSyncController {
 
         await this.misaVoucherService.handleMisaCallback(
           item.org_refid,
-          status,
+          ok ? 'success' : 'failed',
           item.voucher_id,
           item.voucher_no,
           item.error_code,
@@ -324,17 +365,30 @@ export class MisaSyncController {
         );
       }
 
-      return {
-        success: true,
-        message: `Processed ${callbackItems.length} callback(s)`,
-      };
+      return { Success: true, ErrorMessage: '' };
     } catch (error) {
       this.logger.error(`❌ Error processing Misa callback: ${error.message}`);
       return {
-        success: false,
-        message: error.message,
+        Success: false,
+        ErrorCode: 'Exception',
+        ErrorMessage: error.message,
       };
     }
+  }
+
+  private isValidSignature(body: MisaCallbackRequestDto): boolean {
+    const clientId = this.configService.get<string>('MISA_CLIENT_ID');
+    if (!clientId || !body?.signature) return false;
+    const data =
+      typeof body.data === 'string'
+        ? body.data
+        : JSON.stringify(body.data ?? '');
+    const expected = createHmac('sha256', clientId).update(data).digest('hex');
+    const given = String(body.signature).trim().toLowerCase();
+    return (
+      given.length === expected.length &&
+      timingSafeEqual(Buffer.from(given), Buffer.from(expected))
+    );
   }
 
   private parseMisaCallbackData(

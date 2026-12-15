@@ -335,6 +335,47 @@ export class MisaDictionaryService {
   }
 
   /**
+   * Sync Tài khoản ngân hàng (data_type = 8) — dùng cho Sổ quỹ Misa (Thu tiền gửi)
+   */
+  async syncBankAccounts(): Promise<number> {
+    let totalSynced = 0;
+    let skip = 0;
+    const take = 1000;
+    while (true) {
+      const items = await this.fetchDictionary<{
+        bank_account_id?: string;
+        bank_account_number?: string;
+        bank_name?: string;
+        bank_branch_name?: string;
+        account_holder?: string;
+        inactive?: boolean;
+      }>(8, skip, take);
+      if (!items || items.length === 0) break;
+      for (const item of items) {
+        if (!item.bank_account_id || !item.bank_account_number) continue;
+        const data = {
+          bankAccountNumber:
+            this.truncateString(item.bank_account_number.trim(), 50) || '',
+          bankName: this.truncateString(item.bank_name, 255),
+          bankBranchName: this.truncateString(item.bank_branch_name, 255),
+          accountHolder: this.truncateString(item.account_holder, 255),
+          inactive: item.inactive || false,
+        };
+        await this.prisma.misaBankAccount.upsert({
+          where: { bankAccountId: item.bank_account_id },
+          update: data,
+          create: { bankAccountId: item.bank_account_id, ...data },
+        });
+        totalSynced++;
+      }
+      if (items.length < take) break;
+      skip += take;
+    }
+    this.logger.log(`✅ Synced ${totalSynced} bank accounts`);
+    return totalSynced;
+  }
+
+  /**
    * Sync Account Objects (data_type = 1)
    */
   async syncAccountObjects(): Promise<number> {

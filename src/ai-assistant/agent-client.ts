@@ -16,13 +16,68 @@ export const CLIENT_CAPABILITIES = [
 ] as const;
 export type ClientCapability = (typeof CLIENT_CAPABILITIES)[number];
 
-/** Hội thoại chat (Smax / Zalo) đang mở ở client: cho công cụ gắn khách, lên đơn. */
+/** Một tin của hội thoại đang mở do client gửi kèm (Salo2 đọc từ máy) — cùng dạng `ComposeMessageDto`. */
+export type ClientThreadMessage = {
+  id?: string;
+  text: string;
+  fromMe: boolean;
+  senderName?: string;
+  createdAt: string;
+  attachments?: { type: string; url?: string; title?: string }[];
+  sticker?: boolean;
+  recalled?: boolean;
+  quoteText?: string;
+};
+
+/** Hội thoại chat (Smax / Zalo) đang mở ở client: cho công cụ đọc tin, gắn khách, lên đơn. */
 export type ClientThread = {
   pagePid: string;
   tid: string;
   name: string;
   isGroup: boolean;
+  /** Mã chung Zalo (globalId) của người / nhóm — lưu kèm khi gắn khách (khớp trên tài khoản Zalo khác). */
+  globalId: string | null;
+  /** Tin gần đây (cũ → mới, tối đa 150) Salo2 gửi kèm: tài khoản Zalo không phải kênh Smax thì Smax không có tin. */
+  messages: ClientThreadMessage[] | null;
 };
+
+const MAX_THREAD_MESSAGES = 150;
+const ATTACHMENT_TYPES = new Set(['image', 'photo', 'video', 'gif', 'file', 'voice', 'link', 'location']);
+
+const cut = (v: unknown, max: number) => (typeof v === 'string' ? v.slice(0, max) : undefined);
+
+/** Tin client gửi kèm, sai dạng thì bỏ từng tin (giới hạn độ dài như `ComposeMessageDto`). */
+export function clientThreadMessages(raw: unknown): ClientThreadMessage[] | null {
+  if (!Array.isArray(raw)) return null;
+  const out: ClientThreadMessage[] = [];
+  for (const m of raw.slice(-MAX_THREAD_MESSAGES)) {
+    if (!m || typeof m !== 'object') continue;
+    const r = m as Record<string, unknown>;
+    if (typeof r.text !== 'string' || typeof r.createdAt !== 'string' || Number.isNaN(Date.parse(r.createdAt)))
+      continue;
+    const attachments = Array.isArray(r.attachments)
+      ? r.attachments
+          .slice(0, 20)
+          .filter(
+            (a): a is Record<string, unknown> =>
+              !!a && typeof a === 'object' && ATTACHMENT_TYPES.has(String((a as Record<string, unknown>).type)),
+          )
+          .map((a) => ({ type: String(a.type), url: cut(a.url, 2000), title: cut(a.title, 255) }))
+      : undefined;
+    out.push({
+      id: cut(r.id, 100),
+      text: r.text.slice(0, 4000),
+      fromMe: r.fromMe === true,
+      senderName: cut(r.senderName, 120),
+      createdAt: r.createdAt,
+      attachments,
+      sticker: r.sticker === true,
+      recalled: r.recalled === true,
+      quoteText: cut(r.quoteText, 500),
+    });
+  }
+  return out.length ? out : null;
+}
 
 export type ClientInfo = {
   name: string;
@@ -63,6 +118,11 @@ export function clientInfo(forwardedProps: unknown): ClientInfo {
               ? raw.name.replace(/\s+/g, ' ').trim().slice(0, 120)
               : '',
           isGroup: raw.isGroup === true,
+          globalId:
+            typeof raw.globalId === 'string' && /^[A-Za-z0-9]{16,64}$/.test(raw.globalId)
+              ? raw.globalId
+              : null,
+          messages: clientThreadMessages(raw.messages),
         }
       : null;
   return { name, capabilities, thread };
