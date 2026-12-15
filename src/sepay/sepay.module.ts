@@ -27,5 +27,6 @@ import { DebtTicketsModule } from '../debt-tickets/debt-tickets.module';
   ],
   controllers: [SepayController],
   providers: [SepayService, SepaySyncService, SepayMatchService],
+  exports: [SepayMatchService],
 })
 export class SepayModule {}
