@@ -777,7 +777,10 @@ describe('MisaVoucherService OpenAPI flow', () => {
     });
 
     // Dựng payload thật qua createSaleVoucherFromInvoice, chặn ở httpService.post.
-    const pushVoucher = async (details: any[]) => {
+    const pushVoucher = async (
+      details: any[],
+      invoiceExtra: Record<string, unknown> = {},
+    ) => {
       const invoice = {
         id: 20,
         code: 'INV-VAT',
@@ -789,6 +792,7 @@ describe('MisaVoucherService OpenAPI flow', () => {
         customerName: 'Khách lẻ',
         customer: null,
         details,
+        ...invoiceExtra,
       };
       const savePost = jest
         .fn()
@@ -909,6 +913,58 @@ describe('MisaVoucherService OpenAPI flow', () => {
         total_vat_amount: 2,
         total_amount: 80,
       });
+    });
+
+    it('phân bổ ship + thùng xốp vào giá, BSA1 đổi sang Kg (SL × 25, giá ÷ 25)', async () => {
+      const voucher = await pushVoucher(
+        [
+          { ...line('BSA1', 250000, 0, 2), id: 1 },
+          { ...line('HNYM', 75000, 0, 36), id: 2 },
+          { ...line('TX', 20000, 0, 1), id: 3 },
+        ],
+        { shippingFee: 50000, discount: 10000 },
+      );
+
+      // TX không thành dòng riêng.
+      expect(voucher.detail.map((d: any) => d.inventory_item_code)).toEqual([
+        'M-BSA1',
+        'M-HNYM',
+      ]);
+      // pool = 50.000 + 20.000 − 10.000 = 60.000 → 1.578,95đ/đơn vị POS (38).
+      const [bsa, hnym] = voucher.detail;
+      expect(bsa).toMatchObject({
+        quantity: 50,
+        main_quantity: 50,
+        unit_name: 'Kg',
+        unit_id: undefined,
+      });
+      expect(bsa.amount + bsa.vat_amount).toBe(500000 + 3158);
+      expect(hnym.quantity).toBe(36);
+      expect(hnym.amount + hnym.vat_amount).toBe(2700000 + 56842);
+      // Tổng sau thuế = Tổng cộng POS (500.000 + 2.700.000 + 20.000 − 10.000 + 50.000).
+      for (const target of [voucher, voucher.sa_invoice]) {
+        expect(target.total_amount).toBe(3260000);
+      }
+    });
+
+    it('giảm giá lớn hơn tiền hàng (như HD115399) → chứng từ 0đ, không dòng âm', async () => {
+      const voucher = await pushVoucher(
+        [
+          { ...line('P-001', 30000, 0, 2), id: 1 },
+          { ...line('P-002', 150000, 0, 1), id: 2 },
+        ],
+        { shippingFee: 0, discount: 250000 },
+      );
+
+      expect(voucher.detail.map((d: any) => d.amount + d.vat_amount)).toEqual([
+        0, 0,
+      ]);
+      for (const d of voucher.detail) {
+        expect(d.unit_price).toBeGreaterThanOrEqual(0);
+      }
+      for (const target of [voucher, voucher.sa_invoice]) {
+        expect(target.total_amount).toBe(0);
+      }
     });
   });
 });

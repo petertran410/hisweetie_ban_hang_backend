@@ -7,7 +7,8 @@ import { randomUUID } from 'crypto';
 import { MisaAuthService } from './misa-auth.service';
 import { MisaDictionaryService } from './misa-dictionary.service';
 import {
-  computeLineVatForKind,
+  isMisaPackagingProduct,
+  planMisaInvoiceLines,
   resolveLineVatRate,
   type ResolvedLineVat,
 } from './misa-vat.util';
@@ -137,6 +138,8 @@ export class MisaVoucherService {
         where: { code: invoiceCode },
         include: {
           details: {
+            // Thứ tự cố định: phân bổ ship/thùng xốp/giảm giá theo id dòng.
+            orderBy: { id: 'asc' },
             include: {
               product: {
                 select: {
@@ -216,9 +219,12 @@ export class MisaVoucherService {
         };
       }
 
+      // Thùng xốp không đẩy thành dòng riêng (phân bổ vào giá) → không cần mã Misa.
       const productsWithoutMisaCode = invoice.details.filter(
         (detail) =>
-          !detail.product?.misa_code || detail.product.misa_code.trim() === '',
+          !isMisaPackagingProduct(detail.product?.code ?? detail.productCode) &&
+          (!detail.product?.misa_code ||
+            detail.product.misa_code.trim() === ''),
       );
 
       if (productsWithoutMisaCode.length > 0) {
@@ -429,20 +435,34 @@ export class MisaVoucherService {
     const totalDiscountAmount = 0;
     let totalVatAmount = 0;
 
-    for (let i = 0; i < invoice.details.length; i++) {
-      const detail = invoice.details[i];
-      const product = detail.product;
+    // Bước 1: gom các dòng sẽ tính (có mã Misa + có trong danh mục vật tư; thùng
+    // xốp luôn được gom vì tiền của nó phân bổ vào giá các dòng khác).
+    const candidates: {
+      detail: any;
+      product: any;
+      productCode: string;
+      inventoryItem: Awaited<
+        ReturnType<MisaDictionaryService['findInventoryItemByCode']>
+      >;
+      lineVat: ResolvedLineVat;
+    }[] = [];
 
-      if (!product?.misa_code) {
+    for (const detail of invoice.details) {
+      const product = detail.product;
+      const productCode = product?.code ?? detail.productCode;
+      const isPackaging = isMisaPackagingProduct(productCode);
+
+      if (!product?.misa_code && !isPackaging) {
         continue;
       }
 
-      const inventoryItem =
-        await this.misaDictionaryService.findInventoryItemByCode(
-          product.misa_code,
-        );
+      const inventoryItem = product?.misa_code
+        ? await this.misaDictionaryService.findInventoryItemByCode(
+            product.misa_code,
+          )
+        : null;
 
-      if (!inventoryItem) {
+      if (!inventoryItem && !isPackaging) {
         missingInventoryItemCount++;
         this.logger.warn(
           `⚠️ [stage=missing_inventory_item] Inventory item not found for invoice ${invoice.code}`,
@@ -450,30 +470,89 @@ export class MisaVoucherService {
         continue;
       }
 
-      const quantity = Number(detail.quantity);
       // SP007601 theo lựa chọn GTGT dòng trên POS: 5 → 5%, 0 → KKKNT (-2,
       // không kê khai nộp thuế, KHÔNG phải thuế suất 0%). Còn lại 8% như cũ.
       const lineVat = resolveLineVatRate(
-        {
-          productCode: product.code ?? detail.productCode,
-          lineVatRate: detail.lineVatRate,
-        },
+        { productCode, lineVatRate: detail.lineVatRate },
         this.VAT_RATE,
       );
-      const { unitPriceAfterTax, unitPrice, amountBeforeTax, vatAmount } =
-        computeLineVatForKind(
-          {
-            quantity: detail.quantity,
-            price: detail.price,
-            discount: detail.discount,
-          },
-          lineVat,
+      candidates.push({ detail, product, productCode, inventoryItem, lineVat });
+    }
+
+    // Bước 2: phân bổ phí ship + thùng xốp − giảm giá tổng hóa đơn vào giá các
+    // dòng (theo số lượng), đổi đơn vị BSA1 (SL × 25, giá ÷ 25). Tổng sau thuế
+    // = Tổng cộng của hóa đơn POS.
+    const plan = planMisaInvoiceLines(
+      candidates.map((c) => ({
+        id: c.detail.id,
+        productCode: c.productCode,
+        quantity: c.detail.quantity,
+        price: c.detail.price,
+        discount: c.detail.discount,
+        resolvedVat: c.lineVat,
+      })),
+      { shippingFee: invoice.shippingFee, discount: invoice.discount },
+    );
+    // Giảm giá ≥ tiền hàng (vd HD115399 giảm 1.120.000 / tiền hàng 1.035.000):
+    // về bản chất là hóa đơn 0đ → mọi dòng 0đ, phần giảm thừa bỏ qua (đúng ý
+    // nghiệp vụ, không phải lỗi). Nhận biết: còn thừa (âm) dù đã có dòng để chia
+    // (khi không có dòng nào để chia thì unallocated === pool).
+    const isZeroInvoice =
+      plan.unallocated < 0 && plan.unallocated !== plan.pool;
+    if (isZeroInvoice) {
+      this.logger.log(
+        `ℹ️ Invoice ${invoice.code}: giảm giá ≥ tiền hàng → hóa đơn 0đ (bỏ ${-plan.unallocated} VND giảm thừa)`,
+      );
+    } else if (plan.unallocated !== 0) {
+      this.logger.warn(
+        `⚠️ Invoice ${invoice.code}: không có sản phẩm > 0đ để phân bổ ${plan.unallocated} VND (ship/thùng xốp/giảm giá) — giữ cách tính cũ`,
+      );
+    }
+    if (plan.pool !== 0 && plan.unallocated === 0) {
+      this.logger.log(
+        `🔀 Invoice ${invoice.code}: phân bổ ${plan.pool} VND (ship/thùng xốp/giảm giá) vào giá sản phẩm`,
+      );
+    }
+
+    // Bước 3: dựng dòng chi tiết Misa.
+    for (let c = 0; c < candidates.length; c++) {
+      const { product, inventoryItem, lineVat } = candidates[c];
+      const planned = plan.lines[c];
+
+      // Thùng xốp đã phân bổ, hoặc (không phân bổ được) thùng xốp chưa map Misa.
+      if (planned.excluded || !inventoryItem) {
+        continue;
+      }
+
+      const {
+        unitPriceAfterTax,
+        unitPrice,
+        amountBeforeTax,
+        vatAmount,
+        misaQuantity: quantity,
+      } = planned;
+      if (amountBeforeTax + vatAmount < 0) {
+        this.logger.warn(
+          `⚠️ Invoice ${invoice.code}: dòng ${product.code} âm sau khi phân bổ giảm giá (${amountBeforeTax + vatAmount})`,
         );
+      }
 
       totalSaleAmount += amountBeforeTax;
       totalVatAmount += vatAmount;
 
-      const unitName = inventoryItem.unitName || product.misa_unit || '';
+      // Đơn vị bắt buộc (BSA1 → Kg): dùng unit_id danh mục nếu cùng tên, nếu
+      // không chỉ gửi tên đơn vị.
+      const catalogUnitName = inventoryItem.unitName || product.misa_unit || '';
+      const forcedUnitName = planned.unitName;
+      const useCatalogUnit =
+        !forcedUnitName ||
+        catalogUnitName.trim().toLowerCase() === forcedUnitName.toLowerCase();
+      const unitName = useCatalogUnit
+        ? catalogUnitName || forcedUnitName || ''
+        : forcedUnitName;
+      const unitId = useCatalogUnit
+        ? inventoryItem.unitId || undefined
+        : undefined;
       if (!unitName) {
         this.logger.warn(
           `⚠️ Missing unit name for product ${product.code} (misa_code ${product.misa_code}) on invoice ${invoice.code}`,
@@ -487,9 +566,9 @@ export class MisaVoucherService {
         inventory_item_type: 0,
         description: inventoryItem.inventoryItemName,
 
-        unit_id: inventoryItem.unitId || undefined,
+        unit_id: unitId,
         unit_name: unitName,
-        main_unit_id: inventoryItem.unitId || undefined,
+        main_unit_id: unitId,
         main_unit_name: unitName,
 
         quantity,
@@ -524,7 +603,7 @@ export class MisaVoucherService {
         stock_code: misaStock.stockCode,
         stock_name: misaStock.stockName,
 
-        sort_order: i + 1,
+        sort_order: details.length + 1,
         exchange_rate_operator: '*',
         is_promotion: false,
         is_description: false,

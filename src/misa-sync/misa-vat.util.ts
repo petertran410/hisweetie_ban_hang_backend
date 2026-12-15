@@ -214,3 +214,306 @@ export function computeInvoiceVatFromTotal(
 
   return { totalPreTax, totalVat, totalAfterTax };
 }
+
+// ─── Quy tắc riêng khi đẩy hóa đơn lên Misa ────────────────────────────────
+
+/**
+ * Sản phẩm bao bì (thùng xốp) — KHÔNG đẩy thành dòng riêng lên Misa; tiền của
+ * dòng được phân bổ vào giá các sản phẩm khác (như phí ship).
+ * PHẢI giữ giống MISA_PACKAGING_PRODUCT_CODES ở pos-hisweetie/lib/utils/vat.ts.
+ */
+export const MISA_PACKAGING_PRODUCT_CODES = ['TX'];
+
+/**
+ * Sản phẩm đổi đơn vị khi đẩy Misa: số lượng × factor, đơn giá ÷ factor
+ * (thành tiền giữ nguyên). Vd BSA1: 1 bao trên POS = 25 kg trên Misa.
+ * PHẢI giữ giống MISA_UNIT_CONVERSIONS ở pos-hisweetie/lib/utils/vat.ts.
+ */
+export const MISA_UNIT_CONVERSIONS: Record<
+  string,
+  { factor: number; unitName: string }
+> = {
+  BSA1: { factor: 25, unitName: 'Kg' },
+};
+
+export interface MisaPlanLineInput {
+  /** id dòng chi tiết — thứ tự phân bổ theo id tăng dần (khớp SQL getVatTotals). */
+  id?: number | null;
+  productCode?: string | null;
+  quantity: VatNumeric;
+  price: VatNumeric;
+  discount?: VatNumeric | null;
+  resolvedVat: ResolvedLineVat;
+}
+
+export interface MisaPlanLine {
+  /** Vị trí dòng trong mảng đầu vào. */
+  index: number;
+  /** true = không đẩy Misa (thùng xốp đã phân bổ vào giá) — tiền = 0. */
+  excluded: boolean;
+  posQuantity: number;
+  /** Số lượng gửi Misa (đã × factor đổi đơn vị). */
+  misaQuantity: number;
+  /** Đơn vị tính bắt buộc trên Misa (vd "Kg" cho BSA1), null = theo danh mục. */
+  unitName: string | null;
+  /** Thành tiền gốc trên POS: round((price - discount) × quantity). */
+  baseAmount: number;
+  /** Tiền phân bổ thêm (ship + thùng xốp − giảm giá tổng hóa đơn). */
+  allocation: number;
+  /** Đơn giá sau thuế theo đơn vị Misa. */
+  unitPriceAfterTax: number;
+  /** Đơn giá trước thuế theo đơn vị Misa. */
+  unitPrice: number;
+  amountBeforeTax: number;
+  vatAmount: number;
+  /** = baseAmount + allocation (0 nếu excluded). */
+  amountAfterTax: number;
+}
+
+export interface MisaInvoicePlan {
+  lines: MisaPlanLine[];
+  /** Tổng tiền cần phân bổ = phí ship + thùng xốp − giảm giá tổng hóa đơn. */
+  pool: number;
+  /**
+   * Phần pool không phân bổ được: không có SP > 0đ (giữ cách cũ), hoặc giảm giá
+   * lớn hơn tiền hàng (phần giảm thừa, âm).
+   */
+  unallocated: number;
+  totalPreTax: number;
+  totalVat: number;
+  totalAfterTax: number;
+}
+
+const productCodeOf = (code?: string | null) => (code ?? '').trim();
+
+export const isMisaPackagingProduct = (code?: string | null) =>
+  MISA_PACKAGING_PRODUCT_CODES.includes(productCodeOf(code));
+
+const round2 = (value: number) => Math.round(value * 100) / 100;
+
+/**
+ * Dựng các dòng hóa đơn đúng như sẽ đẩy lên Misa:
+ *  1. Thùng xốp (TX) không thành dòng riêng — tiền của nó gộp vào "pool".
+ *  2. pool = phí ship + tiền thùng xốp − giảm giá tổng hóa đơn, chia đều theo
+ *     SỐ LƯỢNG (đơn vị POS) cho các dòng còn lại có thành tiền > 0 (bỏ dòng 0đ).
+ *     Chia bằng làm tròn lũy kế: extra_i = round(pool·Q_i/Q) − round(pool·Q_{i−1}/Q)
+ *     (Q_i = tổng SL lũy kế theo id dòng) → tổng extra === pool, không lệch 1đ,
+ *     nên tổng sau thuế === tổng tiền hàng − giảm giá + ship (Tổng cộng POS).
+ *  3. Giảm giá lớn: dòng nào bị trừ quá tiền của nó thì về 0đ (không âm), phần
+ *     dư chuyển sang chia đều cho các dòng còn lại. Giảm 100% → mọi dòng 0đ.
+ *  4. Đổi đơn vị (BSA1): SL × 25, đơn giá (đã cộng phân bổ) ÷ 25 — thành tiền
+ *     không đổi.
+ * Không có dòng nào để phân bổ → giữ nguyên cách cũ (TX vẫn là dòng riêng, ship
+ * và giảm giá bỏ qua), unallocated = pool để bên gọi cảnh báo. Giảm giá ≥ tiền
+ * hàng → về bản chất là hóa đơn 0đ: mọi dòng 0đ, unallocated = phần giảm thừa
+ * (âm, bỏ qua).
+ */
+export function planMisaInvoiceLines(
+  lines: MisaPlanLineInput[],
+  invoice: { shippingFee?: VatNumeric | null; discount?: VatNumeric | null },
+): MisaInvoicePlan {
+  const base = lines.map((line) => {
+    const quantity = Number(line.quantity);
+    const unitAfterTax = Number(line.price) - Number(line.discount || 0);
+    return {
+      quantity,
+      baseAmount: Math.round(unitAfterTax * quantity),
+      isPackaging: isMisaPackagingProduct(line.productCode),
+    };
+  });
+
+  const eligible = base
+    .map((b, index) => ({ ...b, index, id: lines[index].id }))
+    .filter((b) => !b.isPackaging && b.baseAmount > 0 && b.quantity > 0);
+  const eligibleQty = eligible.reduce((sum, b) => sum + b.quantity, 0);
+  const canAllocate = eligible.length > 0 && eligibleQty > 0;
+
+  const packagingAmount = base
+    .filter((b) => b.isPackaging)
+    .reduce((sum, b) => sum + b.baseAmount, 0);
+  const pool =
+    Math.round(Number(invoice.shippingFee || 0)) -
+    Math.round(Number(invoice.discount || 0)) +
+    packagingAmount;
+
+  const allocation = new Map<number, number>();
+  let unallocated = canAllocate ? 0 : pool;
+  if (canAllocate && pool !== 0) {
+    // Thứ tự cố định theo id dòng (dòng chưa có id giữ thứ tự đầu vào).
+    const byId = (a: (typeof eligible)[number], b: (typeof eligible)[number]) =>
+      (a.id ?? Number.MAX_SAFE_INTEGER) - (b.id ?? Number.MAX_SAFE_INTEGER) ||
+      a.index - b.index;
+
+    let active = eligible;
+    let activePool = pool;
+
+    if (pool < 0) {
+      // Giảm giá: dòng nào bị trừ quá tiền của nó thì dừng ở 0đ, phần dư chia
+      // tiếp cho các dòng còn lại. Xét từ đơn giá thấp → cao; dòng k về 0đ khi
+      //   đơn giá_k ≤ (giảm giá − tiền các dòng rẻ hơn) / (SL còn lại từ dòng k)
+      // (nhân chéo để không chia; y hệt SQL getVatTotals).
+      const discountLeft = -pool;
+      const byUnitPrice = [...eligible].sort(
+        (a, b) =>
+          a.baseAmount * b.quantity - b.baseAmount * a.quantity || byId(a, b),
+      );
+      const zeroed = new Set<number>();
+      let amountBefore = 0;
+      let qtyBefore = 0;
+      for (const line of byUnitPrice) {
+        if (
+          line.baseAmount * (eligibleQty - qtyBefore) <=
+          (discountLeft - amountBefore) * line.quantity
+        ) {
+          zeroed.add(line.index);
+          allocation.set(line.index, -line.baseAmount);
+          activePool += line.baseAmount;
+        }
+        amountBefore += line.baseAmount;
+        qtyBefore += line.quantity;
+      }
+      active = eligible.filter((line) => !zeroed.has(line.index));
+      if (active.length === 0) {
+        // Giảm giá ≥ tiền hàng = hóa đơn 0đ: mọi dòng 0đ, bỏ phần giảm thừa.
+        unallocated = activePool;
+        activePool = 0;
+      }
+    }
+
+    const activeQty = active.reduce((sum, line) => sum + line.quantity, 0);
+    let cumulativeQty = 0;
+    let allocatedSoFar = 0;
+    for (const line of [...active].sort(byId)) {
+      cumulativeQty += line.quantity;
+      const target = Math.round((activePool * cumulativeQty) / activeQty);
+      allocation.set(line.index, target - allocatedSoFar);
+      allocatedSoFar = target;
+    }
+  }
+
+  const planLines: MisaPlanLine[] = lines.map((line, index) => {
+    const { quantity, baseAmount, isPackaging } = base[index];
+    const conversion = MISA_UNIT_CONVERSIONS[productCodeOf(line.productCode)];
+    const factor = conversion?.factor ?? 1;
+    const misaQuantity = quantity * factor;
+
+    if (isPackaging && canAllocate) {
+      return {
+        index,
+        excluded: true,
+        posQuantity: quantity,
+        misaQuantity,
+        unitName: conversion?.unitName ?? null,
+        baseAmount,
+        allocation: 0,
+        unitPriceAfterTax: 0,
+        unitPrice: 0,
+        amountBeforeTax: 0,
+        vatAmount: 0,
+        amountAfterTax: 0,
+      };
+    }
+
+    const extra = allocation.get(index) ?? 0;
+    const lineVat = computeLineVatForKind(
+      { quantity: line.quantity, price: line.price, discount: line.discount },
+      line.resolvedVat,
+    );
+
+    if (extra === 0 && factor === 1) {
+      // Dòng không phân bổ, không đổi đơn vị → y hệt cách tính cũ.
+      return {
+        index,
+        excluded: false,
+        posQuantity: quantity,
+        misaQuantity,
+        unitName: null,
+        baseAmount,
+        allocation: 0,
+        unitPriceAfterTax: lineVat.unitPriceAfterTax,
+        unitPrice: lineVat.unitPrice,
+        amountBeforeTax: lineVat.amountBeforeTax,
+        vatAmount: lineVat.vatAmount,
+        amountAfterTax: lineVat.amountAfterTax,
+      };
+    }
+
+    const amountAfterTax = baseAmount + extra;
+    const amountBeforeTax =
+      line.resolvedVat.kind === 'KKKNT'
+        ? amountAfterTax
+        : Math.round(amountAfterTax / (1 + line.resolvedVat.misaVatRate / 100));
+    return {
+      index,
+      excluded: false,
+      posQuantity: quantity,
+      misaQuantity,
+      unitName: conversion?.unitName ?? null,
+      baseAmount,
+      allocation: extra,
+      unitPriceAfterTax: misaQuantity
+        ? round2(amountAfterTax / misaQuantity)
+        : 0,
+      unitPrice: misaQuantity ? round2(amountBeforeTax / misaQuantity) : 0,
+      amountBeforeTax,
+      vatAmount: amountAfterTax - amountBeforeTax,
+      amountAfterTax,
+    };
+  });
+
+  let totalPreTax = 0;
+  let totalVat = 0;
+  let totalAfterTax = 0;
+  for (const l of planLines) {
+    totalPreTax += l.amountBeforeTax;
+    totalVat += l.vatAmount;
+    totalAfterTax += l.amountAfterTax;
+  }
+
+  return {
+    lines: planLines,
+    pool,
+    unallocated,
+    totalPreTax,
+    totalVat,
+    totalAfterTax,
+  };
+}
+
+/**
+ * planMisaInvoiceLines cho trang /don-hang/hoa-don-vat (list, export): thuế
+ * từng dòng theo product.vat (mặc định 8) + GTGT dòng SP007601 như trước.
+ */
+export function planInvoiceVatFromDetails(invoice: {
+  shippingFee?: VatNumeric | null;
+  discount?: VatNumeric | null;
+  details?:
+    | {
+        id?: number | null;
+        productCode?: string | null;
+        quantity: VatNumeric;
+        price: VatNumeric;
+        discount?: VatNumeric | null;
+        lineVatRate?: VatNumeric | null;
+        product?: { code?: string | null; vat?: VatNumeric | null } | null;
+      }[]
+    | null;
+}): MisaInvoicePlan {
+  return planMisaInvoiceLines(
+    (invoice.details || []).map((d) => {
+      const productCode = d.product?.code ?? d.productCode;
+      return {
+        id: d.id,
+        productCode,
+        quantity: d.quantity,
+        price: d.price,
+        discount: d.discount,
+        resolvedVat: resolveLineVatRate(
+          { productCode, lineVatRate: d.lineVatRate },
+          Number(d.product?.vat ?? MISA_VAT_RATE),
+        ),
+      };
+    }),
+    invoice,
+  );
+}

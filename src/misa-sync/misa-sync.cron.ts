@@ -64,7 +64,9 @@ export class MisaSyncCron implements OnModuleInit {
       return;
     }
     const job = new CronJob(CRON_EXPR, () => {
-      void runExclusive(CRON_NAME, LOCK_TTL_LONG, () => this.handleDictionarySync());
+      void runExclusive(CRON_NAME, LOCK_TTL_LONG, () =>
+        this.handleDictionarySync(),
+      );
     });
     this.schedulerRegistry.addCronJob(CRON_NAME, job);
     job.start();

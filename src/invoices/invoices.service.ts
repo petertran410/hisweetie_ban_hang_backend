@@ -68,8 +68,9 @@ import {
   buildInventoryLogBase,
 } from '../common/inventory-log.util';
 import {
-  computeInvoiceVat,
-  computeLineVatForKind,
+  isMisaPackagingProduct,
+  MISA_PACKAGING_PRODUCT_CODES,
+  planInvoiceVatFromDetails,
   LINE_VAT_PRODUCT_CODES,
   resolveLineVatRate,
 } from '../misa-sync/misa-vat.util';
@@ -1423,22 +1424,13 @@ export class InvoicesService {
     const dataWithVat = data.map((invoice) => {
       // Tính VAT theo từng dòng sản phẩm (đúng nghiệp vụ kế toán) rồi cộng dồn.
       // SP007601: 5% hoặc KKKNT theo lựa chọn GTGT dòng — khớp voucher Misa.
-      const vat = computeInvoiceVat(
-        (invoice.details || []).map((d) => ({
-          quantity: d.quantity,
-          price: d.price,
-          discount: d.discount,
-          resolvedVat: resolveLineVatRate(
-            {
-              productCode: d.product?.code ?? d.productCode,
-              lineVatRate: d.lineVatRate,
-            },
-            Number((d.product as any)?.vat ?? 8),
-          ),
-        })),
-      );
+      // + phân bổ ship/thùng xốp/giảm giá tổng HĐ, đổi đơn vị BSA1 — y hệt
+      // chứng từ đẩy Misa (planMisaInvoiceLines).
+      const vat = planInvoiceVatFromDetails(invoice);
       const missingMisaCode = (invoice.details || []).some(
-        (d) => !d.product?.misa_code || d.product.misa_code.trim() === '',
+        (d) =>
+          !isMisaPackagingProduct(d.product?.code ?? d.productCode) &&
+          (!d.product?.misa_code || d.product.misa_code.trim() === ''),
       );
 
       return {
@@ -1463,9 +1455,11 @@ export class InvoicesService {
    * Dùng cho hàng "tổng" dưới header bảng hóa đơn VAT.
    *
    * Cộng ngay trong Postgres thay vì kéo mọi dòng chi tiết về Node (cách cũ
-   * mất 12–21s khi filter rộng). Công thức từng dòng bê y hệt computeLineVat
-   * (misa-vat.util) để tổng khớp với findAllVat và voucher đẩy Misa:
-   *  - after_tax = Math.round((price - discount) * quantity)
+   * mất 12–21s khi filter rộng). Công thức từng dòng bê y hệt
+   * planMisaInvoiceLines (misa-vat.util) để tổng khớp với findAllVat và voucher
+   * đẩy Misa:
+   *  - after_tax = Math.round((price - discount) * quantity) + phần phân bổ
+   *    (ship + thùng xốp − giảm giá tổng HĐ, chia theo SL, làm tròn lũy kế)
    *  - pre_tax   = Math.round(after_tax / (1 + vat/100))
    *  - VAT       = after_tax - pre_tax
    * `FLOOR(x + 0.5)` = Math.round của JS (ROUND của Postgres khác ở số âm .5).
@@ -1487,7 +1481,11 @@ export class InvoicesService {
       { totalAfterTax: Prisma.Decimal; totalPreTax: Prisma.Decimal }[]
     >(Prisma.sql`
       WITH lines AS (
-        SELECT FLOOR((d.price - d.discount) * d.quantity + 0.5) AS after_tax,
+        SELECT d."invoiceId" AS inv_id,
+               d.id AS line_id,
+               d.quantity AS qty,
+               FLOOR((d.price - d.discount) * d.quantity + 0.5) AS base_after,
+               COALESCE(p.code, d."productCode") IN (${Prisma.join(MISA_PACKAGING_PRODUCT_CODES)}) AS is_pack,
                -- SP007601 theo GTGT dòng POS: 5 → 5%; 0 → KKKNT (không kê khai
                -- nộp thuế, KHÔNG phải thuế suất 0%) — tính rate 0 chỉ để thuế = 0,
                -- trước thuế = sau thuế. Dòng cũ (trống) & SP khác: VAT SP như cũ.
@@ -1500,10 +1498,85 @@ export class InvoicesService {
         FROM unnest(${ids}::int[]) AS f(id)
         JOIN invoice_details d ON d."invoiceId" = f.id
         LEFT JOIN products p ON p.id = d."productId"
+      ),
+      flagged AS (
+        SELECT l.*,
+               (NOT l.is_pack AND l.base_after > 0 AND l.qty > 0) AS eligible
+        FROM lines l
+      ),
+      -- pool = ship − giảm giá tổng HĐ + tiền thùng xốp; elig_qty = tổng SL
+      -- các dòng > 0đ (không tính thùng xốp) — y hệt planMisaInvoiceLines.
+      inv AS (
+        SELECT f.inv_id,
+               FLOOR(i."shippingFee" + 0.5) - FLOOR(i.discount + 0.5)
+                 + COALESCE(SUM(f.base_after) FILTER (WHERE f.is_pack), 0) AS pool,
+               COALESCE(SUM(f.qty) FILTER (WHERE f.eligible), 0) AS elig_qty
+        FROM flagged f
+        JOIN invoices i ON i.id = f.inv_id
+        GROUP BY f.inv_id, i."shippingFee", i.discount
+      ),
+      -- Giảm giá (pool < 0): xét từ đơn giá thấp → cao, dòng bị trừ quá tiền
+      -- của nó thì về 0đ (zeroed), phần dư chia cho các dòng còn lại.
+      -- Điều kiện nhân chéo y hệt planMisaInvoiceLines.
+      ranked AS (
+        SELECT f.inv_id, f.line_id,
+               inv.pool < 0
+               AND f.base_after * (inv.elig_qty - (SUM(f.qty) OVER w - f.qty))
+                   <= (-inv.pool - (SUM(f.base_after) OVER w - f.base_after)) * f.qty
+                 AS zeroed
+        FROM flagged f
+        JOIN inv ON inv.inv_id = f.inv_id
+        WHERE f.eligible
+        WINDOW w AS (
+          PARTITION BY f.inv_id
+          ORDER BY f.base_after / f.qty, f.line_id
+          ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+        )
+      ),
+      marked AS (
+        SELECT f.*, COALESCE(r.zeroed, false) AS zeroed,
+               (f.eligible AND NOT COALESCE(r.zeroed, false)) AS active
+        FROM flagged f
+        LEFT JOIN ranked r ON r.line_id = f.line_id
+      ),
+      inv2 AS (
+        SELECT m.inv_id,
+               inv.pool + COALESCE(SUM(m.base_after) FILTER (WHERE m.zeroed), 0)
+                 AS active_pool,
+               COALESCE(SUM(m.qty) FILTER (WHERE m.active), 0) AS active_qty
+        FROM marked m
+        JOIN inv ON inv.inv_id = m.inv_id
+        GROUP BY m.inv_id, inv.pool
+      ),
+      -- Làm tròn lũy kế theo id dòng trên các dòng còn lại:
+      -- extra = round(pool·Q_i/Q) − round(pool·Q_{i−1}/Q).
+      alloc AS (
+        SELECT m.*, inv.elig_qty,
+               CASE
+                 WHEN m.zeroed THEN -m.base_after
+                 WHEN m.active AND inv2.active_qty > 0 THEN
+                   FLOOR(inv2.active_pool * cum_qty / inv2.active_qty + 0.5)
+                   - FLOOR(inv2.active_pool * (cum_qty - m.qty) / inv2.active_qty + 0.5)
+                 ELSE 0
+               END AS extra
+        FROM (
+          SELECT m.*,
+                 SUM(CASE WHEN m.active THEN m.qty ELSE 0 END)
+                   OVER (PARTITION BY m.inv_id ORDER BY m.line_id) AS cum_qty
+          FROM marked m
+        ) m
+        JOIN inv ON inv.inv_id = m.inv_id
+        JOIN inv2 ON inv2.inv_id = m.inv_id
+      ),
+      -- Thùng xốp đã phân bổ (có dòng để phân bổ) không đẩy Misa → bỏ.
+      result_lines AS (
+        SELECT base_after + extra AS after_tax, rate
+        FROM alloc
+        WHERE NOT (is_pack AND elig_qty > 0)
       )
       SELECT COALESCE(SUM(after_tax), 0) AS "totalAfterTax",
              COALESCE(SUM(FLOOR(after_tax / (1 + rate / 100) + 0.5)), 0) AS "totalPreTax"
-      FROM lines
+      FROM result_lines
     `);
 
     const totalAfterTax = Number(sums?.totalAfterTax ?? 0);
@@ -7998,6 +8071,8 @@ export class InvoicesService {
           code: true,
           purchaseDate: true,
           grandTotal: true,
+          shippingFee: true,
+          discount: true,
           misaSyncStatus: true,
           misaOrgRefId: true,
           misaSyncedAt: true,
@@ -8015,6 +8090,7 @@ export class InvoicesService {
           },
           details: {
             select: {
+              id: true,
               productCode: true,
               quantity: true,
               price: true,
@@ -8030,20 +8106,7 @@ export class InvoicesService {
 
       for (const inv of batch) {
         stt++;
-        const vat = computeInvoiceVat(
-          (inv.details || []).map((d) => ({
-            quantity: d.quantity,
-            price: d.price,
-            discount: d.discount,
-            resolvedVat: resolveLineVatRate(
-              {
-                productCode: d.product?.code ?? d.productCode,
-                lineVatRate: d.lineVatRate,
-              },
-              Number((d.product as any)?.vat ?? 8),
-            ),
-          })),
-        );
+        const vat = planInvoiceVatFromDetails(inv);
         sheet
           .addRow({
             stt,
@@ -8135,6 +8198,8 @@ export class InvoicesService {
           createdAt: true,
           updatedAt: true,
           grandTotal: true,
+          shippingFee: true,
+          discount: true,
           description: true,
           misaSyncStatus: true,
           misaOrgRefId: true,
@@ -8159,6 +8224,7 @@ export class InvoicesService {
           creator: { select: { name: true } },
           details: {
             select: {
+              id: true,
               productCode: true,
               productName: true,
               note: true,
@@ -8190,15 +8256,13 @@ export class InvoicesService {
             },
             Number((d.product as any)?.vat ?? 8),
           );
-        const lines = (inv.details || []).map((d) => ({
-          quantity: d.quantity,
-          price: d.price,
-          discount: d.discount,
-          resolvedVat: resolveDetailVat(d),
-        }));
-        const invVat = computeInvoiceVat(lines);
+        // Số liệu theo chứng từ Misa: phân bổ ship/thùng xốp/giảm giá tổng HĐ,
+        // đổi đơn vị BSA1 (planMisaInvoiceLines). Dòng thùng xốp đã phân bổ = 0.
+        const invVat = planInvoiceVatFromDetails(inv);
         const missingMisaCode = (inv.details || []).some(
-          (d) => !d.product?.misa_code || d.product.misa_code.trim() === '',
+          (d) =>
+            !isMisaPackagingProduct(d.product?.code ?? d.productCode) &&
+            (!d.product?.misa_code || d.product.misa_code.trim() === ''),
         );
 
         const invData: Record<string, any> = {
@@ -8245,17 +8309,7 @@ export class InvoicesService {
               ? resolvedVat.label
               : resolvedVat.misaVatRate
             : 0;
-          const lineVat =
-            detail && resolvedVat
-              ? computeLineVatForKind(
-                  {
-                    quantity: detail.quantity,
-                    price: detail.price,
-                    discount: detail.discount,
-                  },
-                  resolvedVat,
-                )
-              : null;
+          const lineVat = detail ? invVat.lines[i] : null;
 
           for (const col of activeCols) {
             if (col.key in invData) {
@@ -8278,7 +8332,8 @@ export class InvoicesService {
                   row[col.key] = detail.note ?? '';
                   break;
                 case 'quantity':
-                  row[col.key] = Number(detail.quantity);
+                  // Số lượng theo Misa (BSA1: bao × 25 = kg).
+                  row[col.key] = lineVat?.misaQuantity ?? 0;
                   break;
                 case 'vatRate':
                   row[col.key] = vatRate;
