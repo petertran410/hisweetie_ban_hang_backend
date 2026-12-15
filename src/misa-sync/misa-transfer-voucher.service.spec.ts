@@ -1,6 +1,7 @@
 import {
   MISA_TRANSFER_ACCOUNT_OBJECT_CODE,
   MisaTransferVoucherService,
+  costExVat,
 } from './misa-transfer-voucher.service';
 
 describe('MisaTransferVoucherService', () => {
@@ -130,7 +131,8 @@ describe('MisaTransferVoucherService', () => {
       account_object_id: 'km263-id',
       transport: 'Ô tô',
       branch_id: 'misa-branch-id',
-      total_amount_finance: 50000,
+      // 5.000 (gồm VAT) ÷ 1,08 = 4.629,63 × 10 = 46.296
+      total_amount_finance: 46296,
     });
     expect(v.org_refid).toBe(result.orgRefId);
     expect(v.detail).toHaveLength(1);
@@ -139,6 +141,10 @@ describe('MisaTransferVoucherService', () => {
       quantity: 10,
       from_stock_code: 'KHO1',
       to_stock_code: 'KHOHCM',
+      unit_price_finance: 4629.63,
+      amount_finance: 46296,
+      sale_price: 0,
+      sale_amount: 0,
       debit_account: '1561',
       credit_account: '1561',
     });
@@ -150,6 +156,31 @@ describe('MisaTransferVoucherService', () => {
         }),
       }),
     );
+  });
+
+  it('removes 8% VAT from the POS cost (2 decimals, like MISA)', () => {
+    expect(costExVat(75411)).toBe(69825);
+    expect(costExVat(66512)).toBe(61585.19);
+    expect(costExVat(0)).toBe(0);
+  });
+
+  it('debits 1561 and credits the item inventory account (1551 thành phẩm)', async () => {
+    const { service, prisma, voucher } = makeService(makeTransfer());
+    prisma.misaInventoryItem.findMany.mockResolvedValueOnce([
+      {
+        inventoryItemId: 'item-1',
+        inventoryItemCode: 'VT-SP001',
+        inventoryItemName: 'Thành phẩm 1',
+        unitId: 'unit-1',
+        unitName: 'Túi',
+        inventoryAccount: '1551',
+      },
+    ]);
+    await service.createTransferVoucher('TRF000123');
+    const line = (voucher.sendVoucherToMisa.mock.calls[0][0] as any)
+      .voucher[0].detail[0];
+    expect(line.debit_account).toBe('1561');
+    expect(line.credit_account).toBe('1551');
   });
 
   it('uses the reverse stocks for HCM → HN', async () => {

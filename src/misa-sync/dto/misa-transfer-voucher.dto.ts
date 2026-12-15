@@ -26,6 +26,9 @@ export interface MisaTransferVoucherDetailDto {
   amount_finance: number;
   unit_price_management: number;
   amount_management: number;
+  /** Đơn giá bán / thành tiền (chỉ dùng cho gửi bán đại lý) — luôn 0. */
+  sale_price: number;
+  sale_amount: number;
 
   debit_account: string;
   credit_account: string;

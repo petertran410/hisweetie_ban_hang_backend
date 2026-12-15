@@ -23,7 +23,16 @@ const MAX_DETAIL_LINES = 500;
 export const MISA_TRANSFER_ACCOUNT_OBJECT_CODE = 'KM263';
 const CONTRACT_OWNER = 'CÔNG TY TNHH XUẤT NHẬP KHẨU HI SWEETIE VIỆT NAM';
 const TRANSPORT = 'Ô tô';
+/** TK Nợ luôn 1561 (kho nhận); TK Có theo TK kho của vật tư (1551 / 1561). */
+const DEBIT_ACCOUNT = '1561';
 const DEFAULT_INVENTORY_ACCOUNT = '1561';
+/** Giá vốn POS đã gồm VAT 8% — MISA ghi giá vốn trước VAT. */
+const VAT_DIVISOR = 1.08;
+
+/** Giá vốn trước VAT, làm tròn 2 số lẻ như cột "Đơn giá vốn" trên MISA. */
+export function costExVat(costInclVat: number): number {
+  return Math.round((costInclVat / VAT_DIVISOR) * 100) / 100;
+}
 // Giống chứng từ bán hàng (MisaVoucherService.DEFAULT_CREATED_BY).
 const CREATED_BY = 'Trần Ngọc Nhân';
 
@@ -375,11 +384,13 @@ export class MisaTransferVoucherService {
     const detail: MisaTransferVoucherDetailDto[] = lines.map((line, index) => {
       const item = itemByCode.get(line.product!.misa_code.trim())!;
       const quantity = Number(line.receivedQuantity);
-      const unitPrice = Number(line.receivePrice) || 0;
-      const amount = Number(line.totalReceive) || quantity * unitPrice;
+      // Đơn giá phiếu chuyển = giá vốn POS kho xuất (gồm VAT) → bỏ VAT 8%.
+      const unitPrice = costExVat(Number(line.receivePrice) || 0);
+      // Tiền vốn làm tròn đồng như cột "Tiền vốn" trên MISA.
+      const amount = Math.round(quantity * unitPrice);
       totalAmount += amount;
       const unitName = item.unitName || line.product!.misa_unit || '';
-      const account = item.inventoryAccount || DEFAULT_INVENTORY_ACCOUNT;
+      const creditAccount = item.inventoryAccount || DEFAULT_INVENTORY_ACCOUNT;
 
       return {
         sort_order: index + 1,
@@ -405,9 +416,12 @@ export class MisaTransferVoucherService {
         amount_finance: amount,
         unit_price_management: unitPrice,
         amount_management: amount,
+        // Chuyển kho nội bộ: không có giá bán.
+        sale_price: 0,
+        sale_amount: 0,
 
-        debit_account: account,
-        credit_account: account,
+        debit_account: DEBIT_ACCOUNT,
+        credit_account: creditAccount,
 
         from_stock_id: fromStock.stockId,
         from_stock_code: fromStock.stockCode,
