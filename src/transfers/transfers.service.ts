@@ -822,8 +822,9 @@ export class TransfersService {
     }
     await this.syncTransferConditionLogs(transfer.id, createLogActor);
 
-    if (finalStatus === 3) {
-      this.misaTransferVoucher?.autoPushAfterReceive(transfer.code);
+    // Tạo thẳng Đang chuyển / Đã nhận = hàng đã rời kho xuất → đẩy MISA.
+    if (finalStatus === 2 || finalStatus === 3) {
+      this.misaTransferVoucher?.autoPushAfterSend(transfer.code);
     }
 
     await this.auditLogsService.create({
@@ -1021,12 +1022,26 @@ export class TransfersService {
       ...currentTransfer.details.map((d) => d.productId),
     ]);
 
-    if (newStatus === 3 && oldStatus !== 3) {
-      this.misaTransferVoucher?.autoPushAfterReceive(updatedTransfer.code);
-    } else if (oldStatus === 3 && newStatus !== 3) {
+    // MISA nhận chứng từ lúc hàng rời kho xuất (Phiếu tạm → Đang chuyển /
+    // Đã nhận), số lượng = SL chuyển.
+    if (oldStatus === 1 && (newStatus === 2 || newStatus === 3)) {
+      this.misaTransferVoucher?.autoPushAfterSend(updatedTransfer.code);
+    } else if (oldStatus >= 2 && newStatus === 1) {
       await this.misaTransferVoucher?.markChangedAfterPush(
         id,
-        'Phiếu bỏ trạng thái Đã nhận',
+        'Phiếu về Phiếu tạm',
+      );
+    } else if (
+      oldStatus >= 2 &&
+      newStatus >= 2 &&
+      this.sendQuantitiesChanged(
+        currentTransfer.details,
+        updatedTransfer.details,
+      )
+    ) {
+      await this.misaTransferVoucher?.markChangedAfterPush(
+        id,
+        'Phiếu sửa SL chuyển',
       );
     }
 
@@ -2825,11 +2840,27 @@ export class TransfersService {
       });
     }
 
-    if (transfer.status === 3) {
+    if (transfer.status === 2 || transfer.status === 3) {
       await this.misaTransferVoucher?.markChangedAfterPush(id, 'Phiếu đã hủy');
     }
 
     return { message: 'Hủy phiếu chuyển hàng thành công' };
+  }
+
+  /** SL chuyển theo SP có đổi không (thêm / bớt SP cũng tính là đổi). */
+  private sendQuantitiesChanged(
+    before: { productId: number; sendQuantity: unknown }[],
+    after: { productId: number; sendQuantity: unknown }[],
+  ): boolean {
+    const toMap = (rows: { productId: number; sendQuantity: unknown }[]) =>
+      new Map(rows.map((r) => [r.productId, Number(r.sendQuantity) || 0]));
+    const a = toMap(before);
+    const b = toMap(after);
+    if (a.size !== b.size) return true;
+    for (const [productId, qty] of a) {
+      if (b.get(productId) !== qty) return true;
+    }
+    return false;
   }
 
   private buildTransferSnapshot(transfer: any) {

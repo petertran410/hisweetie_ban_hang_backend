@@ -21,11 +21,9 @@ export interface MisaTransferVoucherDetailDto {
 
   quantity: number;
   main_quantity: number;
-  unit_price_finance: number;
-  main_unit_price_finance: number;
-  amount_finance: number;
-  unit_price_management: number;
-  amount_management: number;
+  /** Giá vốn: không gửi — MISA tự tính khi tính giá xuất kho. */
+  unit_price_finance?: number;
+  amount_finance?: number;
   /** Đơn giá bán / thành tiền (chỉ dùng cho gửi bán đại lý) — luôn 0. */
   sale_price: number;
   sale_amount: number;
@@ -49,6 +47,9 @@ export interface MisaTransferVoucherDto {
   org_refno: string;
   org_reftype_name: string;
   branch_id: string;
+  /** Số chứng từ (sổ tài chính / sổ quản trị) */
+  refno_finance: string;
+  refno_management: string;
 
   refdate: string;
   posted_date: string;
@@ -70,8 +71,6 @@ export interface MisaTransferVoucherDto {
   /** 3 = PXK kiêm vận chuyển nội bộ */
   inv_type_in: number;
 
-  total_amount_finance: number;
-  total_amount_management: number;
 
   created_date: string;
   created_by: string;
