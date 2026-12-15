@@ -780,6 +780,7 @@ describe('MisaVoucherService OpenAPI flow', () => {
     const pushVoucher = async (
       details: any[],
       invoiceExtra: Record<string, unknown> = {},
+      opts: { misaObject?: any; buyerOverride?: any } = {},
     ) => {
       const invoice = {
         id: 20,
@@ -824,12 +825,14 @@ describe('MisaVoucherService OpenAPI flow', () => {
             unitId: 'unit-1',
             unitName: 'Cái',
           })),
-          findAccountObjectByNameFuzzy: jest.fn().mockResolvedValue(null),
+          findAccountObjectByNameFuzzy: jest
+            .fn()
+            .mockResolvedValue(opts.misaObject ?? null),
         } as any,
       );
 
       await expect(
-        service.createSaleVoucherFromInvoice(invoice.code),
+        service.createSaleVoucherFromInvoice(invoice.code, opts.buyerOverride),
       ).resolves.toMatchObject({ success: true });
       return savePost.mock.calls[0][1].voucher[0];
     };
@@ -965,6 +968,72 @@ describe('MisaVoucherService OpenAPI flow', () => {
       for (const target of [voucher, voucher.sa_invoice]) {
         expect(target.total_amount).toBe(0);
       }
+    });
+
+    it('diễn giải = "Bán hàng - <tên người mua Misa>", không ghi mã hóa đơn', async () => {
+      const voucher = await pushVoucher([line('P-001', 108, 0)], {
+        customerName: 'Công ty TNHH ABC',
+      });
+
+      expect(voucher.journal_memo).toBe('Bán hàng - Công ty TNHH ABC');
+      expect(voucher.journal_memo).not.toContain('INV-VAT');
+      expect(voucher.account_object_name).toBe('Công ty TNHH ABC');
+      // Mã hóa đơn POS vẫn nằm ở số chứng từ gốc.
+      expect(voucher.org_refno).toBe('INV-VAT');
+    });
+
+    describe('thứ tự ưu tiên người mua: Misa → nhập tay → POS', () => {
+      const misaObject = {
+        accountObjectId: 'ao-1',
+        accountObjectCode: 'KH-MISA',
+        accountObjectName: 'CÔNG TY TNHH MISA MATCH',
+        address: 'Địa chỉ Misa',
+        companyTaxCode: '0300000001',
+        receiveAccount: '131',
+      };
+      const manual = {
+        taxCode: '0399999999',
+        buyerName: 'Tên nhập tay',
+        buyerAddress: 'Địa chỉ nhập tay',
+      };
+
+      it('1. khách khớp danh mục Misa → dùng Misa, bỏ qua nhập tay', async () => {
+        const voucher = await pushVoucher(
+          [line('P-001', 108, 0)],
+          { customerName: 'Khách POS' },
+          { misaObject, buyerOverride: manual },
+        );
+        expect(voucher).toMatchObject({
+          account_object_name: 'CÔNG TY TNHH MISA MATCH',
+          account_object_tax_code: '0300000001',
+          account_object_address: 'Địa chỉ Misa',
+          journal_memo: 'Bán hàng - CÔNG TY TNHH MISA MATCH',
+        });
+      });
+
+      it('2. chưa khớp Misa + nhập đủ 3 ô → dùng nhập tay', async () => {
+        const voucher = await pushVoucher(
+          [line('P-001', 108, 0)],
+          { customerName: 'Khách POS' },
+          { buyerOverride: manual },
+        );
+        expect(voucher).toMatchObject({
+          account_object_name: 'Tên nhập tay',
+          account_object_tax_code: '0399999999',
+          account_object_address: 'Địa chỉ nhập tay',
+          journal_memo: 'Bán hàng - Tên nhập tay',
+        });
+      });
+
+      it('3. chưa khớp Misa, nhập thiếu ô → dùng tên khách POS', async () => {
+        const voucher = await pushVoucher(
+          [line('P-001', 108, 0)],
+          { customerName: 'Khách POS' },
+          { buyerOverride: { ...manual, buyerAddress: '' } },
+        );
+        expect(voucher.account_object_name).toBe('Khách POS');
+        expect(voucher.journal_memo).toBe('Bán hàng - Khách POS');
+      });
     });
   });
 });
