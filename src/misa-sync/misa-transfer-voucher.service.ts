@@ -8,8 +8,11 @@ import type {
   MisaTransferVoucherDetailDto,
 } from './dto';
 
-/** Trạng thái phiếu chuyển hàng trên POS. */
-const TRANSFER_STATUS_RECEIVED = 3;
+/**
+ * Trạng thái phiếu chuyển POS được đẩy MISA: Đang chuyển (2) — hàng rời kho xuất;
+ * Đã nhận (3) vẫn cho đẩy (phiếu tạo thẳng Đã nhận / đẩy lại).
+ */
+const PUSHABLE_TRANSFER_STATUSES = new Set([2, 3]);
 
 /** Chứng từ Chuyển kho MISA: Xuất kho kiêm vận chuyển nội bộ. */
 const TRANSFER_VOUCHER_TYPE = 9;
@@ -26,13 +29,6 @@ const TRANSPORT = 'Ô tô';
 /** TK Nợ luôn 1561 (kho nhận); TK Có theo TK kho của vật tư (1551 / 1561). */
 const DEBIT_ACCOUNT = '1561';
 const DEFAULT_INVENTORY_ACCOUNT = '1561';
-/** Giá vốn POS đã gồm VAT 8% — MISA ghi giá vốn trước VAT. */
-const VAT_DIVISOR = 1.08;
-
-/** Giá vốn trước VAT, làm tròn 2 số lẻ như cột "Đơn giá vốn" trên MISA. */
-export function costExVat(costInclVat: number): number {
-  return Math.round((costInclVat / VAT_DIVISOR) * 100) / 100;
-}
 // Giống chứng từ bán hàng (MisaVoucherService.DEFAULT_CREATED_BY).
 const CREATED_BY = 'Trần Ngọc Nhân';
 
@@ -50,15 +46,11 @@ type TransferForMisa = {
   toBranchId: number;
   fromBranchName: string;
   toBranchName: string;
-  receivedDate: Date | null;
-  updatedAt: Date;
   misaOrgRefId: string | null;
   misaSyncStatus: string;
   details: Array<{
     productCode: string;
-    receivedQuantity: unknown;
-    receivePrice: unknown;
-    totalReceive: unknown;
+    sendQuantity: unknown;
     product: {
       code: string;
       misa_code: string;
@@ -92,7 +84,8 @@ export class MisaTransferVoucherService {
   }
 
   /**
-   * Đẩy phiếu chuyển hàng (đã nhận) lên MISA thành chứng từ Chuyển kho 2030.
+   * Đẩy phiếu chuyển hàng (Đang chuyển / Đã nhận) lên MISA thành chứng từ
+   * Chuyển kho 2030, số lượng = SL chuyển. Giá vốn để MISA tự tính.
    * `force` = đẩy lại phiếu đã gửi (cùng org_refid → MISA cập nhật đề nghị cũ).
    */
   async createTransferVoucher(
@@ -109,17 +102,13 @@ export class MisaTransferVoucherService {
         toBranchId: true,
         fromBranchName: true,
         toBranchName: true,
-        receivedDate: true,
-        updatedAt: true,
         misaOrgRefId: true,
         misaSyncStatus: true,
         details: {
           orderBy: { id: 'asc' },
           select: {
             productCode: true,
-            receivedQuantity: true,
-            receivePrice: true,
-            totalReceive: true,
+            sendQuantity: true,
             product: {
               select: {
                 code: true,
@@ -141,11 +130,11 @@ export class MisaTransferVoucherService {
       };
     }
 
-    if (transfer.status !== TRANSFER_STATUS_RECEIVED) {
+    if (!PUSHABLE_TRANSFER_STATUSES.has(transfer.status)) {
       return {
         success: false,
         orgRefId: transfer.misaOrgRefId,
-        message: `Phiếu ${transfer.code} chưa ở trạng thái Đã nhận nên chưa đẩy MISA`,
+        message: `Phiếu ${transfer.code} chưa chuyển hàng (hoặc đã hủy) nên không đẩy MISA`,
       };
     }
 
@@ -208,10 +197,11 @@ export class MisaTransferVoucherService {
   }
 
   /**
-   * Tự đẩy sau khi phiếu chuyển sang Đã nhận (chỉ khi bật trong Cài đặt).
-   * Không chờ, không ném lỗi: lỗi MISA không được làm hỏng thao tác nhận hàng.
+   * Tự đẩy khi phiếu bắt đầu chuyển hàng (Phiếu tạm → Đang chuyển / Đã nhận),
+   * chỉ khi bật trong Cài đặt. Không chờ, không ném lỗi: lỗi MISA không được
+   * làm hỏng thao tác chuyển hàng.
    */
-  autoPushAfterReceive(transferCode: string): void {
+  autoPushAfterSend(transferCode: string): void {
     const run = async () => {
       if (!(await this.isAutoPushEnabled())) return;
       await this.createTransferVoucher(transferCode);
@@ -226,7 +216,8 @@ export class MisaTransferVoucherService {
   }
 
   /**
-   * Phiếu đã đẩy MISA rồi bị hủy / bỏ nhận trên POS: MISA không tự biết, nên
+   * Phiếu đã đẩy MISA rồi bị hủy / về phiếu tạm / sửa SL chuyển trên POS: MISA
+   * không tự biết, nên
    * đánh dấu lỗi để kế toán xóa hoặc sửa chứng từ trên MISA.
    */
   async markChangedAfterPush(transferId: number, reason: string) {
@@ -316,12 +307,10 @@ export class MisaTransferVoucherService {
     }
     const branchId = this.configService.get<string>('MISA_BRANCH_ID') || '';
 
-    const lines = transfer.details.filter(
-      (d) => Number(d.receivedQuantity) > 0,
-    );
+    const lines = transfer.details.filter((d) => Number(d.sendQuantity) > 0);
     if (lines.length === 0) {
       throw new TransferVoucherError(
-        `Phiếu ${transfer.code} không có dòng nào có SL nhận > 0`,
+        `Phiếu ${transfer.code} không có dòng nào có SL chuyển > 0`,
       );
     }
     if (lines.length > MAX_DETAIL_LINES) {
@@ -380,15 +369,9 @@ export class MisaTransferVoucherService {
       );
     }
 
-    let totalAmount = 0;
     const detail: MisaTransferVoucherDetailDto[] = lines.map((line, index) => {
       const item = itemByCode.get(line.product!.misa_code.trim())!;
-      const quantity = Number(line.receivedQuantity);
-      // Đơn giá phiếu chuyển = giá vốn POS kho xuất (gồm VAT) → bỏ VAT 8%.
-      const unitPrice = costExVat(Number(line.receivePrice) || 0);
-      // Tiền vốn làm tròn đồng như cột "Tiền vốn" trên MISA.
-      const amount = Math.round(quantity * unitPrice);
-      totalAmount += amount;
+      const quantity = Number(line.sendQuantity);
       const unitName = item.unitName || line.product!.misa_unit || '';
       const creditAccount = item.inventoryAccount || DEFAULT_INVENTORY_ACCOUNT;
 
@@ -411,11 +394,7 @@ export class MisaTransferVoucherService {
 
         quantity,
         main_quantity: quantity,
-        unit_price_finance: unitPrice,
-        main_unit_price_finance: unitPrice,
-        amount_finance: amount,
-        unit_price_management: unitPrice,
-        amount_management: amount,
+        // Không gửi đơn giá vốn / tiền vốn: MISA tự tính khi tính giá xuất kho.
         // Chuyển kho nội bộ: không có giá bán.
         sale_price: 0,
         sale_amount: 0,
@@ -432,8 +411,7 @@ export class MisaTransferVoucherService {
       };
     });
 
-    const voucherDate = transfer.receivedDate ?? transfer.updatedAt;
-    const date = this.misaVoucherService.formatDateForMisa(voucherDate);
+    // Ngày lệnh điều động, ngày hạch toán, ngày chứng từ = lúc đẩy lên MISA.
     const now = this.misaVoucherService.formatDateForMisa(new Date());
 
     return {
@@ -447,13 +425,16 @@ export class MisaTransferVoucherService {
           org_refno: transfer.code,
           org_reftype_name: 'Phiếu chuyển hàng POS',
           branch_id: branchId,
+          // Số chứng từ = mã phiếu chuyển POS.
+          refno_finance: transfer.code,
+          refno_management: transfer.code,
 
-          refdate: date,
-          posted_date: date,
-          in_reforder: date,
+          refdate: now,
+          posted_date: now,
+          in_reforder: now,
 
           contract_code: transfer.code,
-          contract_date: date,
+          contract_date: now,
           contract_owner: CONTRACT_OWNER,
           journal_memo: `Xuất hàng chuyển kho nội bộ từ ${transfer.fromBranchName} - ${transfer.toBranchName} (${transfer.code})`,
 
@@ -465,9 +446,6 @@ export class MisaTransferVoucherService {
           company_tax_code: accountObject?.companyTaxCode || undefined,
           transport: TRANSPORT,
           inv_type_in: TRANSFER_INV_TYPE_IN,
-
-          total_amount_finance: totalAmount,
-          total_amount_management: totalAmount,
 
           created_date: now,
           created_by: CREATED_BY,
