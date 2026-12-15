@@ -1,6 +1,8 @@
 import {
   MISA_TRANSFER_ACCOUNT_OBJECT_CODE,
   MisaTransferVoucherService,
+  branchAddress,
+  transferJournalMemo,
 } from './misa-transfer-voucher.service';
 
 describe('MisaTransferVoucherService', () => {
@@ -33,6 +35,12 @@ describe('MisaTransferVoucherService', () => {
       success: true,
       message: 'queued',
     })),
+    sendDeleteVoucherToMisa: jest.fn(
+      async (_orgRefId: string, _voucherType?: number) => ({
+        success: true,
+        message: 'Voucher deleted successfully',
+      }),
+    ),
   });
 
   const product = (code: string, misaCode = `VT-${code}`) => ({
@@ -52,6 +60,18 @@ describe('MisaTransferVoucherService', () => {
     toBranchName: 'Kho Sài Gòn',
     misaOrgRefId: null,
     misaSyncStatus: 'SKIP',
+    fromBranch: {
+      name: 'Kho Hà Nội',
+      address: 'Thanh Oai',
+      wardName: null,
+      location: { name: 'Hà Nội' },
+    },
+    toBranch: {
+      name: 'Kho Sài Gòn',
+      address: 'Số 262/1/1D đường Phan Anh',
+      wardName: 'Phường Phú Thạnh',
+      location: { name: 'Hồ Chí Minh' },
+    },
     details: [
       {
         productCode: 'SP001',
@@ -125,6 +145,7 @@ describe('MisaTransferVoucherService', () => {
       transport: 'Ô tô',
       branch_id: 'misa-branch-id',
       // Số chứng từ = mã phiếu chuyển
+      inv_no: 'TRF000123',
       refno_finance: 'TRF000123',
       refno_management: 'TRF000123',
       // Ngày lệnh điều động / hạch toán / chứng từ = lúc đẩy
@@ -140,6 +161,9 @@ describe('MisaTransferVoucherService', () => {
       quantity: 10,
       from_stock_code: 'KHO1',
       to_stock_code: 'KHOHCM',
+      stock_out_address: 'Thanh Oai, Hà Nội',
+      stock_in_address:
+        'Số 262/1/1D đường Phan Anh, Phường Phú Thạnh, Hồ Chí Minh',
       sale_price: 0,
       sale_amount: 0,
       debit_account: '1561',
@@ -156,6 +180,93 @@ describe('MisaTransferVoucherService', () => {
         }),
       }),
     );
+  });
+
+  it('builds a branch address without repeating parts', () => {
+    expect(
+      branchAddress({
+        name: 'Kho Hà Nội',
+        address: 'Thanh Oai, Hà Nội',
+        wardName: null,
+        location: { name: 'Hà Nội' },
+      }),
+    ).toBe('Thanh Oai, Hà Nội');
+    expect(
+      branchAddress({
+        name: 'X',
+        address: '  ',
+        wardName: null,
+        location: null,
+      }),
+    ).toBe('');
+  });
+
+  it('refuses to push when a branch has no address (MISA requires it)', async () => {
+    const transfer = makeTransfer();
+    transfer.toBranch = {
+      name: 'Kho Sài Gòn',
+      address: null,
+      wardName: null,
+      location: null,
+    } as any;
+    const { service, voucher, prisma } = makeService(transfer);
+    const result = await service.createTransferVoucher('TRF000123');
+    expect(result.success).toBe(false);
+    expect(result.message).toContain('Kho Sài Gòn');
+    expect(voucher.sendVoucherToMisa).not.toHaveBeenCalled();
+    expect(prisma.transfer.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ misaSyncStatus: 'FAILED' }),
+      }),
+    );
+  });
+
+  it('writes "Về việc" with HN / HCM like the accountant', () => {
+    const base = { fromBranchName: 'Kho Hà Nội', toBranchName: 'Kho Sài Gòn' };
+    expect(
+      transferJournalMemo({ ...base, fromBranchId: 6, toBranchId: 1 }),
+    ).toBe('Xuất hàng chuyển kho nội bộ từ HN - HCM');
+    expect(
+      transferJournalMemo({
+        fromBranchId: 1,
+        toBranchId: 6,
+        fromBranchName: 'Kho Sài Gòn',
+        toBranchName: 'Kho Hà Nội',
+      }),
+    ).toBe('Xuất hàng chuyển kho nội bộ từ HCM - HN');
+    // Chi nhánh chưa có tên ngắn → dùng tên chi nhánh
+    expect(
+      transferJournalMemo({ ...base, fromBranchId: 9, toBranchId: 1 }),
+    ).toBe('Xuất hàng chuyển kho nội bộ từ Kho Hà Nội - HCM');
+  });
+
+  it('deletes the Chuyển kho voucher (type 9) and resets the transfer', async () => {
+    const { service, prisma, voucher } = makeService(
+      makeTransfer({
+        status: 4,
+        misaOrgRefId: 'ref-1',
+        misaSyncStatus: 'FAILED',
+      }),
+    );
+    const result = await service.deleteTransferVoucher('TRF000123');
+    expect(result.success).toBe(true);
+    expect(voucher.sendDeleteVoucherToMisa).toHaveBeenCalledWith('ref-1', 9);
+    expect(prisma.transfer.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          misaSyncStatus: 'SKIP',
+          misaOrgRefId: null,
+        }),
+      }),
+    );
+  });
+
+  it('does not call MISA delete for a transfer never pushed', async () => {
+    const { service, voucher, prisma } = makeService(makeTransfer());
+    const result = await service.deleteTransferVoucher('TRF000123');
+    expect(result.success).toBe(false);
+    expect(voucher.sendDeleteVoucherToMisa).not.toHaveBeenCalled();
+    expect(prisma.transfer.update).not.toHaveBeenCalled();
   });
 
   it('pushes the date of the push, not the transfer dates', async () => {
@@ -178,8 +289,8 @@ describe('MisaTransferVoucherService', () => {
       },
     ]);
     await service.createTransferVoucher('TRF000123');
-    const line = (voucher.sendVoucherToMisa.mock.calls[0][0] as any)
-      .voucher[0].detail[0];
+    const line = (voucher.sendVoucherToMisa.mock.calls[0][0] as any).voucher[0]
+      .detail[0];
     expect(line.debit_account).toBe('1561');
     expect(line.credit_account).toBe('1551');
   });

@@ -192,6 +192,19 @@ export class MisaSyncController {
     );
   }
 
+  @Post('transfer-voucher/delete/:transferCode')
+  @RequirePermissions('transfers:push_misa')
+  @HttpCode(200)
+  @ApiOperation({
+    summary: 'Xóa đề nghị sinh chứng từ Chuyển kho Misa của phiếu chuyển hàng',
+  })
+  async deleteTransferVoucher(
+    @Param('transferCode') transferCode: string,
+  ): Promise<{ success: boolean; message: string }> {
+    this.logger.log(`🗑️ Delete Misa transfer voucher: ${transferCode}`);
+    return this.misaTransferVoucherService.deleteTransferVoucher(transferCode);
+  }
+
   @Post('voucher/bulk-create')
   @RequirePermissions('vat_invoices:push')
   @HttpCode(200)

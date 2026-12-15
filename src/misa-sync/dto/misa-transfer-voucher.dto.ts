@@ -37,6 +37,9 @@ export interface MisaTransferVoucherDetailDto {
   to_stock_id: string;
   to_stock_code: string;
   to_stock_name: string;
+  /** Địa chỉ kho xuất / kho nhập (bắt buộc theo chuẩn XML hóa đơn điện tử) */
+  stock_out_address: string;
+  stock_in_address: string;
 }
 
 export interface MisaTransferVoucherDto {
@@ -50,6 +53,8 @@ export interface MisaTransferVoucherDto {
   /** Số chứng từ (sổ tài chính / sổ quản trị) */
   refno_finance: string;
   refno_management: string;
+  /** Số chứng từ trên khối hóa đơn (Số hóa đơn PXK kiêm VCNB) */
+  inv_no: string;
 
   refdate: string;
   posted_date: string;
@@ -70,7 +75,6 @@ export interface MisaTransferVoucherDto {
   transport: string;
   /** 3 = PXK kiêm vận chuyển nội bộ */
   inv_type_in: number;
-
 
   created_date: string;
   created_by: string;
