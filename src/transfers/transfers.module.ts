@@ -4,9 +4,10 @@ import { TransfersService } from './transfers.service';
 import { PrismaModule } from '../prisma/prisma.module';
 import { AuditLogsModule } from '../audit-logs/audit-logs.module';
 import { LarkSyncModule } from '../lark-sync/lark-sync.module';
+import { MisaSyncModule } from '../misa-sync/misa-sync.module';
 
 @Module({
-  imports: [PrismaModule, AuditLogsModule, LarkSyncModule],
+  imports: [PrismaModule, AuditLogsModule, LarkSyncModule, MisaSyncModule],
   controllers: [TransfersController],
   providers: [TransfersService],
   exports: [TransfersService],

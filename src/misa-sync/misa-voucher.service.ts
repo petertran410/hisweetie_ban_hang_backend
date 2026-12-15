@@ -19,7 +19,13 @@ import {
   MisaDeleteVoucherResponseDto,
   MisaSaInvoiceDetailDto,
   MisaBuyerOverrideDto,
+  MisaSaveTransferVoucherRequestDto,
 } from './dto';
+
+/** Body API save: chứng từ bán hàng (13) hoặc chuyển kho (9). */
+type MisaSavePayload =
+  | MisaSaveVoucherRequestDto
+  | MisaSaveTransferVoucherRequestDto;
 
 const MISA_STOCK_CODE_BY_POS_BRANCH_ID: Record<number, string> = {
   1: 'KHOHCM',
@@ -47,7 +53,7 @@ const MISA_TOKEN_ERROR_CODES = new Set([
   'InvalidAccessToken',
 ]);
 
-type MisaFailureStage =
+export type MisaFailureStage =
   | 'invoice_not_found'
   | 'cancelled'
   | 'already_synced'
@@ -735,7 +741,8 @@ export class MisaVoucherService {
     };
   }
 
-  private async resolveMisaStock(branchId: number | null | undefined): Promise<{
+  /** Kho MISA theo chi nhánh POS (dùng chung với chứng từ Chuyển kho). */
+  async resolveMisaStock(branchId: number | null | undefined): Promise<{
     stockId: string;
     stockCode: string;
     stockName: string;
@@ -773,7 +780,7 @@ export class MisaVoucherService {
     return stock;
   }
 
-  private formatDateForMisa(date: Date): string {
+  formatDateForMisa(date: Date): string {
     const year = date.getFullYear();
     const month = String(date.getMonth() + 1).padStart(2, '0');
     const day = String(date.getDate()).padStart(2, '0');
@@ -790,7 +797,7 @@ export class MisaVoucherService {
    * 1 lần; nếu không, mọi hóa đơn sau đó trong đợt đẩy hàng loạt đều lỗi theo.
    * An toàn khi gửi lại: cùng org_refid thì MISA cập nhật đề nghị cũ, không tạo trùng.
    */
-  private async sendVoucherToMisa(payload: MisaSaveVoucherRequestDto): Promise<{
+  async sendVoucherToMisa(payload: MisaSavePayload): Promise<{
     success: boolean;
     message: string;
     stage?: MisaFailureStage;
@@ -836,7 +843,7 @@ export class MisaVoucherService {
     }
   }
 
-  private async postVoucherOnce(payload: MisaSaveVoucherRequestDto): Promise<{
+  private async postVoucherOnce(payload: MisaSavePayload): Promise<{
     success: boolean;
     message: string;
     stage?: MisaFailureStage;

@@ -41,6 +41,11 @@ export class UpdateSettingsDto {
   @IsBoolean()
   misaDictionaryCronEnabled?: boolean;
 
+  /** Tự đẩy phiếu chuyển hàng (Đã nhận) lên MISA. */
+  @IsOptional()
+  @IsBoolean()
+  misaTransferAutoPushEnabled?: boolean;
+
   @IsOptional()
   @IsBoolean()
   contractDocumensoSyncCronEnabled?: boolean;

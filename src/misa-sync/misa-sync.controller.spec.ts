@@ -5,14 +5,20 @@ describe('MisaSyncController callback adapter', () => {
     const voucherService = {
       handleMisaCallback: jest.fn().mockResolvedValue(undefined),
     };
+    const transferVoucherService = {
+      // orgRefId không thuộc phiếu chuyển hàng → controller xử lý như hóa đơn.
+      handleMisaCallback: jest.fn().mockResolvedValue(false),
+    };
 
     return {
       controller: new MisaSyncController(
         voucherService as any,
         {} as any,
         {} as any,
+        transferVoucherService as any,
       ),
       voucherService,
+      transferVoucherService,
     };
   };
 
@@ -73,6 +79,28 @@ describe('MisaSyncController callback adapter', () => {
       undefined,
       'Invalid voucher',
     );
+  });
+
+  it('routes a transfer orgRefId to the transfer service only', async () => {
+    const { controller, voucherService, transferVoucherService } =
+      makeController();
+    transferVoucherService.handleMisaCallback.mockResolvedValue(true);
+
+    await controller.handleCallback({
+      success: true,
+      data: JSON.stringify([
+        { org_refid: 'transfer-refid', success: true, voucher_no: 'CK001' },
+      ]),
+    });
+
+    expect(transferVoucherService.handleMisaCallback).toHaveBeenCalledWith(
+      'transfer-refid',
+      'success',
+      'CK001',
+      undefined,
+      undefined,
+    );
+    expect(voucherService.handleMisaCallback).not.toHaveBeenCalled();
   });
 
   it('returns an invalid format response for malformed callback data', async () => {

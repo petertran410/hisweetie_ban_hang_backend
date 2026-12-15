@@ -5,6 +5,7 @@ import { PrismaModule } from '../prisma/prisma.module';
 import { MisaAuthService } from './misa-auth.service';
 import { MisaDictionaryService } from './misa-dictionary.service';
 import { MisaVoucherService } from './misa-voucher.service';
+import { MisaTransferVoucherService } from './misa-transfer-voucher.service';
 import { MisaSyncController } from './misa-sync.controller';
 import { MisaSyncCron } from './misa-sync.cron';
 
@@ -22,12 +23,14 @@ import { MisaSyncCron } from './misa-sync.cron';
     MisaAuthService,
     MisaDictionaryService,
     MisaVoucherService,
+    MisaTransferVoucherService,
     MisaSyncCron,
   ],
   exports: [
     MisaAuthService,
     MisaDictionaryService,
     MisaVoucherService,
+    MisaTransferVoucherService,
     MisaSyncCron,
   ],
 })

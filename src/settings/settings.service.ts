@@ -37,6 +37,7 @@ export class SettingsService {
           syncKiotEnabled: true,
           larkProductRetryCronEnabled: true,
           misaDictionaryCronEnabled: false,
+          misaTransferAutoPushEnabled: false,
           contractDocumensoSyncCronEnabled: true,
         },
       });
@@ -72,6 +73,7 @@ export class SettingsService {
       sepayFilterByAccount: settings.sepayFilterByAccount,
       larkProductRetryCronEnabled: settings.larkProductRetryCronEnabled,
       misaDictionaryCronEnabled: settings.misaDictionaryCronEnabled,
+      misaTransferAutoPushEnabled: settings.misaTransferAutoPushEnabled,
       contractDocumensoSyncCronEnabled:
         settings.contractDocumensoSyncCronEnabled,
       larkTaxCodeNotifyUserIds: settings.larkTaxCodeNotifyUserIds,
@@ -119,6 +121,7 @@ export class SettingsService {
         sepayFilterByAccount: dto.sepayFilterByAccount,
         larkProductRetryCronEnabled: dto.larkProductRetryCronEnabled,
         misaDictionaryCronEnabled: dto.misaDictionaryCronEnabled,
+        misaTransferAutoPushEnabled: dto.misaTransferAutoPushEnabled,
         contractDocumensoSyncCronEnabled: dto.contractDocumensoSyncCronEnabled,
         larkTaxCodeNotifyUserIds,
         larkNewCustomerTaskUserIds,
