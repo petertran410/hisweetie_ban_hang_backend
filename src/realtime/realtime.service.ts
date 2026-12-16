@@ -62,6 +62,24 @@ export class RealtimeService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
+  /**
+   * Gửi sự kiện tới mọi kết nối của các user (phòng `user:<id>`), vd. Salo2 — Giao việc. Payload tối thiểu, client tự
+   * tải lại qua API có phân quyền. Không bao giờ ném lỗi.
+   */
+  emitToUsers(userIds: number[], event: string, payload: unknown) {
+    try {
+      const server = this.gateway.server;
+      if (!server) return;
+      const rooms = [...new Set(userIds)].map((id) => userRoom(id));
+      if (rooms.length === 0) return;
+      server.to(rooms).emit(event, payload);
+    } catch (error) {
+      this.logger.warn(
+        `emitToUsers(${event}) lỗi: ${(error as Error)?.message ?? error}`,
+      );
+    }
+  }
+
   private readonly onSessionRevoked = (event: SessionRevokedEvent) =>
     this.emitSessionRevoked(event);
 

@@ -69,6 +69,8 @@ export class SaloLinksService {
       app: dto.app,
       appVersion: dto.appVersion?.trim() || null,
       os: dto.os?.trim() || null,
+      // Bản Salo cũ không báo globalId: giữ giá trị đã có, không xoá.
+      ...(dto.zaloGlobalId ? { zaloGlobalId: dto.zaloGlobalId } : {}),
     };
     const row = await this.prisma.saloLink.upsert({
       where: {
