@@ -1797,22 +1797,92 @@ model UserBankAccount {
 /// Salo (app Zalo cho Mac) đã kết nối POS báo tài khoản Zalo đang đăng nhập: 1 dòng / (người dùng POS, máy, tài khoản
 /// Zalo); báo lại thì cập nhật lần thấy gần nhất. Trang Cài đặt → Ứng dụng Salo → Lịch sử liên kết.
 model SaloLink {
-  id          Int      @id @default(autoincrement())
-  userId      Int      @map("user_id")
+  id           Int      @id @default(autoincrement())
+  userId       Int      @map("user_id")
   /// X-Device-Id của Salo (cùng mã với dòng auth_sessions của máy đó)
-  deviceId    String   @map("device_id") @db.VarChar(64)
-  zaloUserId  String   @map("zalo_user_id") @db.VarChar(32)
-  zaloName    String?  @map("zalo_name") @db.VarChar(200)
+  deviceId     String   @map("device_id") @db.VarChar(64)
+  zaloUserId   String   @map("zalo_user_id") @db.VarChar(32)
+  zaloName     String?  @map("zalo_name") @db.VarChar(200)
+  /// Mã chung Zalo (globalId, giống nhau trên mọi tài khoản xem) — Salo2 báo, dùng cho Giao việc.
+  zaloGlobalId String?  @map("zalo_global_id") @db.VarChar(64)
   /// salo-rs | salo
-  app         String   @db.VarChar(20)
-  appVersion  String?  @map("app_version") @db.VarChar(40)
-  os          String?  @db.VarChar(80)
-  firstSeenAt DateTime @default(now()) @map("first_seen_at")
-  lastSeenAt  DateTime @default(now()) @map("last_seen_at")
+  app          String   @db.VarChar(20)
+  appVersion   String?  @map("app_version") @db.VarChar(40)
+  os           String?  @db.VarChar(80)
+  firstSeenAt  DateTime @default(now()) @map("first_seen_at")
+  lastSeenAt   DateTime @default(now()) @map("last_seen_at")
 
   @@unique([userId, deviceId, zaloUserId])
   @@index([lastSeenAt])
+  @@index([zaloGlobalId])
   @@map("salo_links")
+}
+
+/// Salo2 — Giao việc: công việc giao từ hội thoại Zalo. Người được nhận diện bằng mã chung Zalo (globalId).
+/// Chỉ người giao, người làm, người theo dõi xem được.
+model Salo2Task {
+  id               Int       @id @default(autoincrement())
+  /// Nhóm: `g:<groupId>`; 1-1: `u:<globalId nhỏ>:<globalId lớn>`.
+  conversationKey  String    @map("conversation_key") @db.VarChar(160)
+  conversationName String?   @map("conversation_name") @db.VarChar(200)
+  isGroup          Boolean   @default(false) @map("is_group")
+  /// Tin nhắn nguồn (msgId Zalo) — thẻ công việc hiện ngay dưới tin này.
+  sourceMsgId      String?   @map("source_msg_id") @db.VarChar(40)
+  sourceMsgTs      DateTime? @map("source_msg_ts")
+  title            String    @db.VarChar(300)
+  content          String?   @db.Text
+  /// [{ name, url, size?, kind? }] — tệp đính kèm của tin nguồn.
+  attachments      Json?
+  giverGlobalId    String    @map("giver_global_id") @db.VarChar(64)
+  giverName        String?   @map("giver_name") @db.VarChar(200)
+  giverUserId      Int       @map("giver_user_id")
+  deadline         DateTime?
+  doneAt           DateTime? @map("done_at")
+  doneByGlobalId   String?   @map("done_by_global_id") @db.VarChar(64)
+  /// Đã phát nhắc tự động "sắp đến hạn" (24 giờ / 1 giờ) cho hạn hiện tại.
+  due24hSentAt     DateTime? @map("due_24h_sent_at")
+  due1hSentAt      DateTime? @map("due_1h_sent_at")
+  createdAt        DateTime  @default(now()) @map("created_at")
+  updatedAt        DateTime  @updatedAt @map("updated_at")
+
+  members Salo2TaskMember[]
+  events  Salo2TaskEvent[]
+
+  @@index([conversationKey])
+  @@index([giverGlobalId])
+  @@index([deadline])
+  @@map("salo2_tasks")
+}
+
+model Salo2TaskMember {
+  id       Int       @id @default(autoincrement())
+  taskId   Int       @map("task_id")
+  globalId String    @map("global_id") @db.VarChar(64)
+  name     String?   @db.VarChar(200)
+  /// assignee | follower
+  role     String    @db.VarChar(20)
+  task     Salo2Task @relation(fields: [taskId], references: [id], onDelete: Cascade)
+
+  @@unique([taskId, globalId])
+  @@index([globalId])
+  @@map("salo2_task_members")
+}
+
+/// Lịch sử việc — đồng thời là nguồn thẻ thông báo cuối hội thoại.
+model Salo2TaskEvent {
+  id            Int       @id @default(autoincrement())
+  taskId        Int       @map("task_id")
+  /// give | update | remind | done | reopen | due_24h | due_1h
+  kind          String    @db.VarChar(20)
+  /// null: Salo2 tự phát (nhắc sắp đến hạn)
+  actorGlobalId String?   @map("actor_global_id") @db.VarChar(64)
+  actorName     String?   @map("actor_name") @db.VarChar(200)
+  detail        Json?
+  createdAt     DateTime  @default(now()) @map("created_at")
+  task          Salo2Task @relation(fields: [taskId], references: [id], onDelete: Cascade)
+
+  @@index([taskId, createdAt])
+  @@map("salo2_task_events")
 }
 
 model SmaxChannelUser {

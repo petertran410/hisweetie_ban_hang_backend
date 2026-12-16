@@ -129,6 +129,24 @@ describe('SaloLinksService', () => {
     });
   });
 
+  it('report: Salo2 báo mã chung Zalo (globalId); bản cũ không báo thì giữ giá trị đã có', async () => {
+    const prisma = makePrisma();
+    const svc = new SaloLinksService(prisma);
+    const G = 'GLANG000000000000000000000000001';
+    await svc.report(
+      7,
+      DEV_A,
+      { zaloUserId: '111', app: 'salo2', zaloGlobalId: G },
+      NOW,
+    );
+    expect(prisma.saloLink.upsert.mock.calls[0][0].update.zaloGlobalId).toBe(G);
+    expect(prisma.saloLink.upsert.mock.calls[0][0].create.zaloGlobalId).toBe(G);
+    await svc.report(7, DEV_A, { zaloUserId: '111', app: 'salo-rs' }, NOW);
+    expect(prisma.saloLink.upsert.mock.calls[1][0].update).not.toHaveProperty(
+      'zaloGlobalId',
+    );
+  });
+
   it('list: liên kết + phiên Salo cũ chưa rõ Zalo, trạng thái phiên, mới thấy trước', async () => {
     const res = await new SaloLinksService(makePrisma()).list({}, NOW);
     expect(res.rows.map((r) => r.key)).toEqual([

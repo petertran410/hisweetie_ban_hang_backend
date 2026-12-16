@@ -24,6 +24,12 @@ export class ReportSaloLinkDto {
   @MaxLength(200)
   zaloName?: string;
 
+  /** Mã chung Zalo (globalId) — Salo2 báo để dùng Giao việc. */
+  @IsOptional()
+  @IsString()
+  @Matches(/^[A-Za-z0-9_-]{8,64}$/)
+  zaloGlobalId?: string;
+
   @IsIn(SALO_APPS)
   app: (typeof SALO_APPS)[number];
 
