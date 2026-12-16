@@ -150,5 +150,6 @@ export const CARRIER_BRIEF_SELECT = {
   destinationArea: true,
   yard: true,
   pickupAddress: true,
+  phone: true,
   branchId: true,
 } as const;
