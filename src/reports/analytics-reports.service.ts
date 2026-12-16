@@ -251,12 +251,29 @@ const PARENT_MAP_TTL = 10 * 60_000;
 /** Quy tắc KPI giữ trong bộ nhớ vài giây: một trang gọi baseCtes nhiều lần song song. */
 const KPI_RULES_TTL = 5_000;
 
+/** Mã hàng (codeExpr) thuộc các nguồn gốc này (products.middle_name, không phân biệt hoa thường). */
+export function originCond(
+  codeExpr: Prisma.Sql,
+  origins: string[],
+): Prisma.Sql {
+  return Prisma.sql`${codeExpr} IN (SELECT po.code FROM products po
+    WHERE lower(btrim(po.middle_name)) IN (${Prisma.join(
+      origins.map((o) => o.trim().toLowerCase()),
+    )}))`;
+}
+
 /**
- * Lọc sản phẩm chọn nhiều (thương hiệu / danh mục / mã hàng): điều kiện trên cột brand, category
- * của alias sản phẩm (prod hoặc dòng đã có cột này) và cột mã hàng. Rỗng khi không lọc.
+ * Lọc sản phẩm chọn nhiều (thương hiệu / danh mục / nguồn gốc / mã hàng): điều kiện trên cột brand,
+ * category của alias sản phẩm (prod hoặc dòng đã có cột này) và cột mã hàng. Rỗng khi không lọc.
+ * Nguồn gốc (products.middle_name, không phân biệt hoa thường) lọc theo mã hàng nên dùng được với mọi alias.
  */
 export function productMultiConds(
-  q: { brands?: string[]; categories?: string[]; productCodes?: string[] },
+  q: {
+    brands?: string[];
+    categories?: string[];
+    origins?: string[];
+    productCodes?: string[];
+  },
   alias: string,
   codeCol: string,
 ): Prisma.Sql[] {
@@ -266,6 +283,7 @@ export function productMultiConds(
     out.push(Prisma.sql`${a('brand')} IN (${Prisma.join(q.brands)})`);
   if (q.categories?.length)
     out.push(Prisma.sql`${a('category')} IN (${Prisma.join(q.categories)})`);
+  if (q.origins?.length) out.push(originCond(Prisma.raw(codeCol), q.origins));
   if (q.productCodes?.length)
     out.push(
       Prisma.sql`${Prisma.raw(codeCol)} IN (${Prisma.join(q.productCodes)})`,

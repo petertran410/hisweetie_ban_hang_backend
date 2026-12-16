@@ -205,6 +205,7 @@ interface QtFilter {
   /** Chọn nhiều: thương hiệu / danh mục / mã hàng. */
   brands?: string[];
   categories?: string[];
+  origins?: string[];
   productCodes?: string[];
 }
 
@@ -996,6 +997,7 @@ export class AnalyticsQuanTriService {
       productCode: q.productCode,
       brands: q.brands,
       categories: q.categories,
+      origins: q.origins,
       productCodes: q.productCodes,
     };
   }
