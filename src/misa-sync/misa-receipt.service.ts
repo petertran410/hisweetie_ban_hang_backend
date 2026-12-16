@@ -54,7 +54,7 @@ export interface ReceiptListQuery {
   from?: string; // YYYY-MM-DD (giờ VN)
   to?: string;
   source?: ReceiptSourceType;
-  accountNumber?: string; // số tài khoản thật
+  accountNumber?: string[]; // số tài khoản thật (chọn nhiều)
   status?: ReceiptSyncStatus[];
   issue?: ReceiptIssue;
   search?: string;
@@ -893,8 +893,8 @@ export class MisaReceiptService {
             ? { lt: new Date(new Date(`${to}T00:00:00Z`).getTime() + 86400000) }
             : {}),
         },
-        ...(query.accountNumber && !onlyId
-          ? { accountNumber: query.accountNumber }
+        ...(query.accountNumber?.length && !onlyId
+          ? { accountNumber: { in: query.accountNumber } }
           : {}),
         AND: [nonVpsgAccountClause(vpsg)],
       },
@@ -1112,7 +1112,11 @@ export class MisaReceiptService {
         : undefined;
       const realNumber =
         map?.accountNumber ?? cf.account?.accountNumber ?? null;
-      if (query.accountNumber && !onlyId && realNumber !== query.accountNumber)
+      if (
+        query.accountNumber?.length &&
+        !onlyId &&
+        !query.accountNumber.includes(realNumber ?? '')
+      )
         continue;
       const amount = round2(Number(cf.amount));
       drafts.push({
@@ -1620,7 +1624,10 @@ export class MisaReceiptService {
     const search = normalizeName(query.search);
     return rows.filter((r) => {
       if (query.source && r.sourceType !== query.source) return false;
-      if (query.accountNumber && r.bank.accountNumber !== query.accountNumber)
+      if (
+        query.accountNumber?.length &&
+        !query.accountNumber.includes(r.bank.accountNumber ?? '')
+      )
         return false;
       if (statuses && !statuses.has(r.sync.status)) return false;
       if (query.from && r.date.slice(0, 10) < query.from) return false;

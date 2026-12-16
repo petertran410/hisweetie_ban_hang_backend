@@ -241,6 +241,27 @@ describe('MisaReceiptService', () => {
     });
   });
 
+  it('lọc theo nhiều tài khoản ngân hàng', () => {
+    const { service } = makeService();
+    const acb = baseRow();
+    const vcb = baseRow({
+      key: 'sepay:2',
+      bank: { accountNumber: '3095686868', bankName: 'VCB', subAccount: null },
+    });
+    const mb = baseRow({
+      key: 'sepay:3',
+      bank: { accountNumber: '0868123456', bankName: 'MB', subAccount: null },
+    });
+    const rows = [acb, vcb, mb];
+    const keys = (accountNumber?: string[]) =>
+      service.applyFilters(rows, { accountNumber }).map((r) => r.key);
+
+    expect(keys(['616233666', '3095686868'])).toEqual([acb.key, vcb.key]);
+    expect(keys(['0868123456'])).toEqual([mb.key]);
+    expect(keys([])).toHaveLength(3);
+    expect(keys(undefined)).toHaveLength(3);
+  });
+
   it('đọc kết quả get_call_back_detail_error ở nhiều dạng', () => {
     const item = { org_refid: 'a', success: true };
     expect(parseCallbackItems(JSON.stringify([item]))).toEqual([item]);
