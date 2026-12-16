@@ -47,8 +47,12 @@ export class OrdersController {
     );
   }
 
+  /**
+   * Số "KH Đặt" theo sản phẩm (giỏ hàng Bán hàng, danh sách hàng hóa).
+   * Chỉ cần đăng nhập, KHÔNG đòi orders:view: chỉ trả { productId: SL }, là số
+   * để xem; quyền Đặt hàng chỉ chặn vào trang/phiếu đặt hàng.
+   */
   @Get('pending-summary')
-  @RequirePermissions('orders:view')
   getPendingSummary(
     @Query('productIds') productIds?: string,
     @Query('branchId') branchId?: string,
