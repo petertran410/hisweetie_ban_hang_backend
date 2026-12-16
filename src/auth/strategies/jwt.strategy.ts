@@ -10,6 +10,7 @@ import {
   isAccessTokenClaims,
 } from '../jwt-secret.util';
 import { SessionService } from '../session/session.service';
+import { withDefaultPermissions } from '../../permissions/permission-policy';
 
 const SUPER_ADMIN_ROLE = 'Super Admin';
 
@@ -139,8 +140,11 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
           .filter((up) => up.type === 'deny')
           .map((up) => `${up.permission.resource}:${up.permission.action}`),
       );
-      permissions = [...new Set([...rolePerms, ...grantPerms])].filter(
-        (p) => !denyKeys.has(p),
+      permissions = withDefaultPermissions(
+        [...new Set([...rolePerms, ...grantPerms])].filter(
+          (p) => !denyKeys.has(p),
+        ),
+        (p) => denyKeys.has(p),
       );
     }
 
