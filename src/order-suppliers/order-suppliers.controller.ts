@@ -55,8 +55,13 @@ export class OrderSuppliersController {
     return this.orderSuppliersService.findAll(query, getSupplierScope(req));
   }
 
+  /**
+   * Số "Đặt NCC" theo sản phẩm (giỏ hàng Bán hàng, danh sách hàng hóa).
+   * Chỉ cần đăng nhập, KHÔNG đòi order_suppliers:view: chỉ trả { productId: SL },
+   * là số để xem; quyền Đặt hàng nhập chỉ chặn vào trang/phiếu (confirmed-by-product
+   * vẫn giữ quyền). Tài khoản NCC vẫn bị lọc theo supplierScope như cũ.
+   */
   @Get('confirmed-summary')
-  @RequirePermissions('order_suppliers:view')
   getConfirmedSummary(
     @Req() req: any,
     @Query('productIds') productIds?: string,
