@@ -62,6 +62,47 @@ export class InventoriesService {
     });
   }
 
+  /**
+   * Tồn kho cho màn Bán hàng (giỏ hàng POS): CHỈ trả số lượng.
+   * Endpoint này mở cho mọi tài khoản đã đăng nhập (không đòi inventory:view),
+   * nên KHÔNG được thêm giá vốn (`cost`) hay cột tiền nào vào `select`.
+   * Bắt buộc có productIds (không trả cả chi nhánh như getInventoryByBranch).
+   * 3 cột bucket lấy từ sổ cái StockConditionLog, giống getInventoryByBranch.
+   */
+  async getPosInventoryByBranch(branchId: number, productIds: number[]) {
+    if (productIds.length === 0) return [];
+
+    const inventories = await this.prisma.inventory.findMany({
+      where: { branchId, productId: { in: productIds } },
+      select: {
+        productId: true,
+        branchId: true,
+        onHand: true,
+        damagedQuantity: true,
+        nearExpiryQuantity: true,
+        promoQuantity: true,
+      },
+    });
+    if (inventories.length === 0) return inventories;
+
+    const totalsMap = await computeBucketTotalsBatch(
+      this.prisma,
+      inventories.map((inv) => inv.productId),
+      branchId,
+    );
+
+    return inventories.map((inv) => {
+      const totals = totalsMap[inv.productId];
+      if (!totals) return inv;
+      return {
+        ...inv,
+        damagedQuantity: totals.damaged as any,
+        nearExpiryQuantity: totals.nearExpiry as any,
+        promoQuantity: totals.promo as any,
+      };
+    });
+  }
+
   async getProductInventoryAcrossBranches(productId: number) {
     const inventories = await this.prisma.inventory.findMany({
       where: { productId },
