@@ -1,6 +1,7 @@
 import { InvoicesService } from './invoices.service';
 import { INVOICE_STATUS } from './dto';
 import { ORDER_STATUS } from '../orders/dto/order-status.constants';
+import { createDocumentQrPayload } from '../common/document-qr.util';
 
 describe('InvoicesService findAll', () => {
   it.each(['createdAt', 'remainingAmount'])(
@@ -770,5 +771,138 @@ describe('InvoicesService source shipping fee allocation', () => {
         undefined,
       ),
     ).toBe(25_000);
+  });
+});
+
+describe('InvoicesService resolveScan — đặt xe giao hàng', () => {
+  const previousSecret = process.env.DOCUMENT_QR_SECRET;
+  beforeAll(() => {
+    process.env.DOCUMENT_QR_SECRET = 'test-document-qr-secret';
+  });
+  afterAll(() => {
+    if (previousSecret === undefined) delete process.env.DOCUMENT_QR_SECRET;
+    else process.env.DOCUMENT_QR_SECRET = previousSecret;
+  });
+
+  const createService = (invoice: any) => {
+    const prisma = {
+      invoice: { findUnique: jest.fn().mockResolvedValue(invoice) },
+      consignment: { findUnique: jest.fn() },
+    };
+    const service = new InvoicesService(
+      prisma as any,
+      {} as any,
+      {} as any,
+      {} as any,
+      {} as any,
+      {} as any,
+      {} as any,
+      {} as any,
+      {} as any,
+    );
+    return { service, prisma };
+  };
+  const user = { branchIds: [1], roles: [] };
+
+  it('nhận hóa đơn đang giao của chi nhánh được phép', async () => {
+    const { service } = createService({
+      id: 9,
+      code: 'HD141715',
+      branchId: 1,
+      grandTotal: 100,
+      status: INVOICE_STATUS.LOADING,
+      customer: null,
+      details: [],
+      paymentNotes: [],
+    });
+    const doc = await service.resolveScan(
+      createDocumentQrPayload('invoice', 'HD141715'),
+      'delivery-booking',
+      user,
+    );
+    expect(doc).toMatchObject({ kind: 'invoice', id: 9, code: 'HD141715' });
+  });
+
+  it('từ chối phiếu ký gửi và hóa đơn đã giao', async () => {
+    const { service, prisma } = createService({
+      id: 9,
+      code: 'HD141715',
+      branchId: 1,
+      grandTotal: 100,
+      status: INVOICE_STATUS.DELIVERED,
+      customer: null,
+      details: [],
+      paymentNotes: [],
+    });
+    await expect(
+      service.resolveScan(
+        createDocumentQrPayload('consignment', 'KG0001'),
+        'delivery-booking',
+        user,
+      ),
+    ).rejects.toThrow('Chỉ đặt xe cho hóa đơn');
+    expect(prisma.consignment.findUnique).not.toHaveBeenCalled();
+    await expect(
+      service.resolveScan(
+        createDocumentQrPayload('invoice', 'HD141715'),
+        'delivery-booking',
+        user,
+      ),
+    ).rejects.toThrow('Hóa đơn đã giao hoặc đã hoàn thành');
+  });
+});
+
+describe('InvoicesService đặt xe giao hàng — danh sách & dữ liệu soạn tin', () => {
+  const make = (findMany: jest.Mock) =>
+    new InvoicesService(
+      { invoice: { findMany } } as any,
+      {} as any,
+      {} as any,
+      {} as any,
+      {} as any,
+      {} as any,
+      {} as any,
+      {} as any,
+      {} as any,
+    );
+  const user = { branchIds: [1], roles: [] };
+
+  it('danh sách: chặn chi nhánh không được phép, lọc trạng thái còn cần giao', async () => {
+    const findMany = jest.fn().mockResolvedValue([]);
+    const service = make(findMany);
+    await expect(
+      service.findDeliveryBookingCandidates({ branchId: '2' }, user),
+    ).rejects.toThrow('Bạn không có quyền truy cập chi nhánh này');
+    await service.findDeliveryBookingCandidates(
+      { branchId: '1', search: 'HD14' },
+      user,
+    );
+    const where = findMany.mock.calls[0][0].where;
+    expect(where.branchId).toBe(1);
+    expect(where.status.in).toEqual([
+      INVOICE_STATUS.PROCESSING,
+      INVOICE_STATUS.PACKED,
+      INVOICE_STATUS.LOADING,
+    ]);
+    expect(where.OR).toHaveLength(2);
+    expect(where.purchaseDate).toBeUndefined();
+  });
+
+  it('dữ liệu soạn tin: giữ thứ tự chọn, chặn hóa đơn chi nhánh khác', async () => {
+    const service = make(
+      jest.fn().mockResolvedValue([
+        { id: 5, code: 'HD5', branchId: 1 },
+        { id: 7, code: 'HD7', branchId: 1 },
+      ]),
+    );
+    const docs = await service.findDeliveryBookingDocs([7, 5], user);
+    expect(docs.map((d) => d?.code)).toEqual(['HD7', 'HD5']);
+
+    const other = make(
+      jest.fn().mockResolvedValue([{ id: 9, code: 'HD9', branchId: 2 }]),
+    );
+    await expect(other.findDeliveryBookingDocs([9], user)).rejects.toThrow(
+      'Bạn không có quyền truy cập chi nhánh này',
+    );
   });
 });

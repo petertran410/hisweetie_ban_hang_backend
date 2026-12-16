@@ -10,6 +10,7 @@ import {
   ParseIntPipe,
   Res,
   Req,
+  BadRequestException,
 } from '@nestjs/common';
 import { InvoicesService } from './invoices.service';
 import {
@@ -21,7 +22,7 @@ import {
   CancelInvoiceDto,
   INVOICE_STATUS,
 } from './dto';
-import { ResolveScanDto } from './dto/resolve-scan.dto';
+import { ResolveBookingScanDto, ResolveScanDto } from './dto/resolve-scan.dto';
 import { CreateInvoiceFromConsignmentDto } from '../consignments/dto';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
@@ -80,6 +81,48 @@ export class InvoicesController {
   @ApiOperation({ summary: 'Tra cứu hóa đơn hoặc phiếu ký gửi từ QR' })
   resolveScan(@Body() dto: ResolveScanDto, @CurrentUser() user: any) {
     return this.invoicesService.resolveScan(dto.payload, dto.packingType, user);
+  }
+
+  // Đặt xe giao hàng: mọi người dùng đã đăng nhập, chỉ hóa đơn thuộc chi nhánh được phép
+  @Get('delivery-booking/candidates')
+  @ApiOperation({ summary: 'Hóa đơn còn cần giao để chọn đặt xe' })
+  deliveryBookingCandidates(
+    @Query('branchId') branchId: string,
+    @Query('search') search: string,
+    @Query('from') from: string,
+    @Query('to') to: string,
+    @CurrentUser() user: any,
+  ) {
+    return this.invoicesService.findDeliveryBookingCandidates(
+      { branchId, search, from, to },
+      user,
+    );
+  }
+
+  @Get('delivery-booking/docs')
+  @ApiOperation({ summary: 'Dữ liệu soạn tin đặt xe của các hóa đơn' })
+  deliveryBookingDocs(@Query('ids') ids: string, @CurrentUser() user: any) {
+    const list = String(ids || '')
+      .split(',')
+      .map(Number)
+      .filter((n) => Number.isInteger(n) && n > 0);
+    if (!list.length || list.length > 30) {
+      throw new BadRequestException('Chọn từ 1 đến 30 hóa đơn');
+    }
+    return this.invoicesService.findDeliveryBookingDocs(list, user);
+  }
+
+  @Post('delivery-booking/scan-resolve')
+  @ApiOperation({ summary: 'Tra cứu hóa đơn từ QR phiếu giao hàng để đặt xe' })
+  resolveBookingScan(
+    @Body() dto: ResolveBookingScanDto,
+    @CurrentUser() user: any,
+  ) {
+    return this.invoicesService.resolveScan(
+      dto.payload,
+      'delivery-booking',
+      user,
+    );
   }
 
   @Get('for-packing')
