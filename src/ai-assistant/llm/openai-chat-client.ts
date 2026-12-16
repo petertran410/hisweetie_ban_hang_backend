@@ -14,6 +14,28 @@ export type ToolCall = {
 export type ChatImage = { mediaType: string; data: string };
 
 /**
+ * Tài liệu gửi kèm tin user: PDF nguyên tệp (base64, Claude tự đọc cả trang scan, bảng, biểu đồ)
+ * hoặc chữ app đã lấy ra từ Word / Excel / PowerPoint / CSV / TXT.
+ */
+export type ChatDocument =
+  | { name: string; kind: 'pdf'; data: string }
+  | { name: string; kind: 'text'; text: string };
+
+/**
+ * Tài liệu dạng chữ cho model không nhận khối tài liệu (cổng OpenAI-compatible): chữ bọc trong
+ * thẻ có tên tệp; PDF thì chỉ báo là có, vì model cổng không đọc được.
+ */
+export function documentsAsText(documents: readonly ChatDocument[]): string {
+  return documents
+    .map((doc) =>
+      doc.kind === 'text'
+        ? `<tai_lieu ten="${doc.name}">\n${doc.text}\n</tai_lieu>`
+        : `[Tài liệu PDF "${doc.name}": model này không đọc được PDF — hãy nói người dùng biết.]`,
+    )
+    .join('\n\n');
+}
+
+/**
  * `cache` (Claude only): put a prompt-cache breakpoint right after this system block / this
  * user text, so a later request that starts with the same bytes reads it from cache.
  * `context` (user only): per-request facts (open page, chat customer) sent right after the
@@ -25,6 +47,7 @@ export type ChatMessage =
       role: 'user';
       content: string;
       images?: ChatImage[];
+      documents?: ChatDocument[];
       context?: string;
       cache?: boolean;
     }
@@ -125,7 +148,7 @@ function usageOf(chunk: StreamChunk): CompletionUsage | null {
 /**
  * The shared conversation in OpenAI chat shape: Claude-only fields dropped (`anthropicContent`,
  * `cache`), adjacent system messages joined into one, a user message's `context` appended to
- * its text, images as `image_url` data URIs.
+ * its text, images as `image_url` data URIs, documents as text before the question.
  */
 export function toOpenAiMessages(
   messages: readonly ChatMessage[],
@@ -138,9 +161,12 @@ export function toOpenAiMessages(
         last.content = `${String(last.content)}\n\n${message.content}`;
       else out.push({ role: 'system', content: message.content });
     } else if (message.role === 'user') {
-      const text = message.context
+      const question = message.context
         ? `${message.content}\n\n${message.context}`
         : message.content;
+      const text = message.documents?.length
+        ? `${documentsAsText(message.documents)}\n\n${question}`
+        : question;
       out.push(
         message.images?.length
           ? {

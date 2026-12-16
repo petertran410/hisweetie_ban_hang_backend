@@ -331,6 +331,46 @@ describe('AG-UI cho client ngoài web POS (Salo)', () => {
     ]);
   });
 
+  it('câu hỏi kèm ảnh và tài liệu: model thấy cả hai ở lượt chạy tiếp, lịch sử chỉ lưu chữ, số ảnh và tên tệp', async () => {
+    const s = store();
+    const llm = scripted([
+      call('insert_draft', '{"text":"Dạ chị"}'),
+      say('Ảnh là phiếu giao hàng.'),
+    ]);
+    const svc = service(s, llm);
+    const image = { mediaType: 'image/jpeg', data: 'QUJD' };
+    const documents = [
+      { name: 'bao-gia.pdf', kind: 'pdf' as const, data: 'JVBE' },
+      { name: 'don.xlsx', kind: 'text' as const, text: 'Mã\tSL\nTS01\t2' },
+    ];
+    const first = await run(svc, {
+      question: '',
+      images: [image],
+      documents,
+      forwarded: SALO,
+      clientTools: INSERT_DRAFT,
+    });
+    const stored =
+      'Xem tệp đính kèm.\n[Kèm 1 ảnh]\n[Kèm tài liệu: bao-gia.pdf, don.xlsx]';
+    const question = llm.calls[0].messages.find((m) => m.role === 'user')!;
+    expect(question).toMatchObject({
+      content: stored,
+      images: [image],
+      documents,
+    });
+    expect(s.messages.find((m) => m.role === 'user')!.content).toBe(stored);
+    const conversationId = first.find((e) => e.type === 'STATE_SNAPSHOT')!
+      .snapshot.conversation.id;
+    await run(svc, {
+      conversationId,
+      forwarded: SALO,
+      clientTools: INSERT_DRAFT,
+      toolResults: [{ toolCallId: 'call_1', content: '{"inserted":true}' }],
+    });
+    const again = llm.calls[1].messages.find((m) => m.role === 'user')!;
+    expect(again).toMatchObject({ images: [image], documents });
+  });
+
   it('công cụ cần duyệt: interrupt, duyệt thì thực hiện, từ chối thì không', async () => {
     for (const approved of [true, false]) {
       const s = store();

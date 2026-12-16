@@ -10,6 +10,8 @@ import { createModelRouter } from './llm/model-router';
 import {
   createOpenAiChatClient,
   LlmError,
+  type ChatDocument,
+  type ChatImage,
   type ChatMessage,
   type CompletionRequest,
   type CompletionResult,
@@ -45,6 +47,26 @@ export type AgentEvent = BaseEvent;
 export type AssistantState = { conversation: { id: number; title: string } };
 
 export const MAX_QUESTION_CHARS = 2000;
+/** Câu hỏi chỉ có ảnh / tài liệu. */
+export const ATTACHMENT_ONLY_QUESTION = 'Xem tệp đính kèm.';
+
+/**
+ * Câu hỏi lưu vào lịch sử: ảnh và tài liệu không lưu, chỉ ghi số ảnh và tên tài liệu để các lượt
+ * sau biết câu đó từng có tệp kèm.
+ */
+export function withAttachmentNote(
+  question: string,
+  images: number,
+  documents: readonly { name: string }[] = [],
+): string {
+  const notes = [
+    ...(images ? [`[Kèm ${images} ảnh]`] : []),
+    ...(documents.length
+      ? [`[Kèm tài liệu: ${documents.map((doc) => doc.name).join(', ')}]`]
+      : []),
+  ];
+  return notes.length ? `${question}\n${notes.join('\n')}` : question;
+}
 export const AUDIT_ASK = 'AI_CHAT_ASK';
 export const AUDIT_TOOL = 'AI_CHAT_TOOL';
 /** Lượt chạy tiếp sau khi app trả kết quả công cụ / người dùng duyệt (không tính là câu hỏi). */
@@ -82,6 +104,10 @@ export type AskInput = {
   /** Hội thoại đã lưu để hỏi tiếp, null = hội thoại mới. */
   conversationId: number | null;
   question: string;
+  /** Ảnh gửi kèm câu hỏi (tối đa 4, đã kiểm dạng ở controller). Lịch sử chỉ lưu chữ + số ảnh. */
+  images?: ChatImage[];
+  /** Tài liệu gửi kèm câu hỏi (tối đa 3, đã kiểm ở controller). Lịch sử chỉ lưu tên tệp. */
+  documents?: ChatDocument[];
   /** Trang POS đang mở, để "trang này" có nghĩa. */
   page?: { path: string; title: string } | null;
   /** Khách đang mở ở khung chat Smax (nếu có). */
@@ -344,8 +370,15 @@ export class AiChatService {
     };
     send({ type: EventType.RUN_STARTED, threadId, runId });
     let question = input.question.trim();
-    if (!continuing && (!question || question.length > MAX_QUESTION_CHARS))
+    let images = input.images ?? [];
+    let documents = input.documents ?? [];
+    const attached = images.length + documents.length;
+    if (
+      !continuing &&
+      ((!question && !attached) || question.length > MAX_QUESTION_CHARS)
+    )
       return fail('invalid_question');
+    if (!question && attached) question = ATTACHMENT_ONLY_QUESTION;
     if (!llm) return fail('llm_unavailable');
     if (continuing && !input.conversationId)
       return fail('conversation_not_found');
@@ -428,13 +461,20 @@ export class AiChatService {
       if (!row) return fail('pending_expired');
       questionId = row.id;
       question = row.content;
+      images = paused.images ?? [];
+      documents = paused.documents ?? [];
     } else {
       questionId = (
         await prisma.aiChatMessage.create({
-          data: { conversationId, role: 'user', content: question },
+          data: {
+            conversationId,
+            role: 'user',
+            content: withAttachmentNote(question, images.length, documents),
+          },
           select: { id: true },
         })
       ).id;
+      question = withAttachmentNote(question, images.length, documents);
     }
 
     const tools = availableTools(this.tools.tools, scope);
@@ -482,6 +522,8 @@ export class AiChatService {
       {
         role: 'user',
         content: question,
+        ...(images.length ? { images } : {}),
+        ...(documents.length ? { documents } : {}),
         cache: true,
         ...(contextNote ? { context: contextNote } : {}),
       },
@@ -879,6 +921,8 @@ export class AiChatService {
             used,
             model,
             expiresAt: new Date(now.getTime() + PENDING_TTL_MS).toISOString(),
+            ...(images.length ? { images } : {}),
+            ...(documents.length ? { documents } : {}),
           };
           await prisma.aiChatMessage.create({
             data: {
