@@ -174,6 +174,8 @@ describe('AuthService.getPermissionsForBranch — branch from the client', () =>
   const make = (membership: {
     branchId?: number;
     userBranches?: unknown[];
+    userPermissions?: unknown[];
+    branchOverrides?: unknown[];
   }) => {
     const prisma = {
       user: {
@@ -183,10 +185,14 @@ describe('AuthService.getPermissionsForBranch — branch from the client', () =>
           userBranches: membership.userBranches ?? [],
           userBranchRoles: [],
           userRoles: [{ role }],
-          userPermissions: [],
+          userPermissions: membership.userPermissions ?? [],
         }),
       },
-      userBranchPermission: { findMany: jest.fn().mockResolvedValue([]) },
+      userBranchPermission: {
+        findMany: jest
+          .fn()
+          .mockResolvedValue(membership.branchOverrides ?? []),
+      },
     };
     return new AuthService(prisma as any, {} as any, {} as any, {} as any);
   };
@@ -196,7 +202,7 @@ describe('AuthService.getPermissionsForBranch — branch from the client', () =>
       9,
       2,
     );
-    expect(permissions).toEqual(['invoices:view']);
+    expect(permissions.sort()).toEqual(['invoices:view', 'salo:update']);
   });
 
   it('a member of branch 2 gets them', async () => {
@@ -204,6 +210,32 @@ describe('AuthService.getPermissionsForBranch — branch from the client', () =>
       branchId: 1,
       userBranches: [{ branchId: 2 }],
     }).getPermissionsForBranch(9, 2);
-    expect(permissions.sort()).toEqual(['invoices:delete', 'invoices:view']);
+    expect(permissions.sort()).toEqual([
+      'invoices:delete',
+      'invoices:view',
+      'salo:update',
+    ]);
+  });
+
+  it('every account gets salo:update by default, with or without a branch', async () => {
+    const svc = make({ branchId: 1 });
+    expect(await svc.getPermissionsForBranch(9)).toContain('salo:update');
+    expect(await svc.getPermissionsForBranch(9, 1)).toContain('salo:update');
+  });
+
+  it('a personal deny still removes the default salo:update', async () => {
+    const permissions = await make({
+      branchId: 1,
+      userPermissions: [{ type: 'deny', ...perm('salo', 'update') }],
+    }).getPermissionsForBranch(9, 1);
+    expect(permissions).not.toContain('salo:update');
+  });
+
+  it('a branch-level deny removes the default salo:update in that branch', async () => {
+    const permissions = await make({
+      branchId: 1,
+      branchOverrides: [{ granted: false, ...perm('salo', 'update') }],
+    }).getPermissionsForBranch(9, 1);
+    expect(permissions).not.toContain('salo:update');
   });
 });

@@ -5,7 +5,10 @@ import { LoginAttemptsService } from './login-attempts.service';
 import { SecurityAuditService } from '../audit-logs/security-audit.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { PermissionCacheService } from '../permission-cache/permission-cache.service';
-import { isRetiredPermissionName } from '../permissions/permission-policy';
+import {
+  isRetiredPermissionName,
+  withDefaultPermissions,
+} from '../permissions/permission-policy';
 import * as bcrypt from 'bcrypt';
 import {
   IssuedRefresh,
@@ -191,9 +194,12 @@ export class AuthService {
           .filter((up) => up.type === 'deny')
           .map((up) => up.permission.name),
       );
-      permissions = [
-        ...new Set([...rolePermissions, ...grantPermissions]),
-      ].filter((p) => !denyPermissions.has(p) && !isRetiredPermissionName(p));
+      permissions = withDefaultPermissions(
+        [...new Set([...rolePermissions, ...grantPermissions])].filter(
+          (p) => !denyPermissions.has(p) && !isRetiredPermissionName(p),
+        ),
+        (p) => denyPermissions.has(p),
+      );
     }
 
     const userBranches = await this.prisma.userBranch.findMany({
@@ -313,9 +319,12 @@ export class AuthService {
           .filter((up) => up.type === 'deny')
           .map((up) => up.permission.name),
       );
-      permissions = [
-        ...new Set([...rolePermissions, ...grantPermissions]),
-      ].filter((p) => !denyPermissions.has(p) && !isRetiredPermissionName(p));
+      permissions = withDefaultPermissions(
+        [...new Set([...rolePermissions, ...grantPermissions])].filter(
+          (p) => !denyPermissions.has(p) && !isRetiredPermissionName(p),
+        ),
+        (p) => denyPermissions.has(p),
+      );
     }
 
     const branchIds = user.userBranches.map((ub) => ub.branchId);
@@ -465,16 +474,23 @@ export class AuthService {
     const permissions = new Set([...basePermKeys, ...grantKeys]);
     for (const dk of denyKeys) permissions.delete(dk);
 
+    const branchDenied = new Set<string>();
     if (scopedBranchId) {
       for (const bp of branchOverrides) {
         const key = `${bp.permission.resource}:${bp.permission.action}`;
         if (bp.granted) permissions.add(key);
-        else permissions.delete(key);
+        else {
+          permissions.delete(key);
+          branchDenied.add(key);
+        }
       }
     }
 
-    return Array.from(permissions).filter(
-      (permission) => !isRetiredPermissionName(permission),
+    return withDefaultPermissions(
+      Array.from(permissions).filter(
+        (permission) => !isRetiredPermissionName(permission),
+      ),
+      (p) => denyKeys.has(p) || branchDenied.has(p),
     );
   }
 
