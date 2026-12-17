@@ -22,6 +22,7 @@ import {
   ActiveSalesEventQueryDto,
   CreateSalesEventDto,
   SalesEventStockQueryDto,
+  InvoiceOptionsQueryDto,
   TransferOptionsQueryDto,
   UpdateSalesEventDto,
 } from './dto';
@@ -43,6 +44,13 @@ export class SalesEventsController {
   @RequirePermissions('settings:update')
   transferOptions(@Query() query: TransferOptionsQueryDto) {
     return this.service.transferOptions(query.branchId);
+  }
+
+  /** Tìm hóa đơn chưa hủy theo mã để làm hàng nguồn của sự kiện. */
+  @Get('invoice-options')
+  @RequirePermissions('settings:update')
+  invoiceOptions(@Query() query: InvoiceOptionsQueryDto) {
+    return this.service.invoiceOptions(query.search);
   }
 
   /** Trang bán hàng: sự kiện đang bật của (khách, chi nhánh). */

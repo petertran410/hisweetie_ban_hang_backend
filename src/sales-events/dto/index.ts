@@ -1,6 +1,5 @@
 import { Type } from 'class-transformer';
 import {
-  ArrayMinSize,
   IsArray,
   IsBoolean,
   IsInt,
@@ -22,10 +21,38 @@ export class CreateSalesEventDto {
   @IsInt()
   branchId!: number;
 
+  /** Phiếu chuyển cấp hàng; cần ít nhất 1 phiếu chuyển hoặc 1 hóa đơn */
+  @IsOptional()
   @IsArray()
-  @ArrayMinSize(1)
   @IsInt({ each: true })
-  transferIds!: number[];
+  transferIds?: number[];
+
+  /** Hóa đơn cấp hàng (chưa hủy) */
+  @IsOptional()
+  @IsArray()
+  @IsInt({ each: true })
+  invoiceIds?: number[];
+
+  /** TK QR nhập tay (dùng khi không chọn bankAccountId) */
+  @IsOptional()
+  @IsString()
+  @MaxLength(50)
+  qrBankCode?: string | null;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(200)
+  qrBankName?: string | null;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(50)
+  qrAccountNumber?: string | null;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(200)
+  qrAccountHolder?: string | null;
 
   @IsOptional()
   @IsInt()
@@ -58,9 +85,35 @@ export class UpdateSalesEventDto {
 
   @IsOptional()
   @IsArray()
-  @ArrayMinSize(1)
   @IsInt({ each: true })
   transferIds?: number[];
+
+  /** Hóa đơn cấp hàng (chưa hủy) */
+  @IsOptional()
+  @IsArray()
+  @IsInt({ each: true })
+  invoiceIds?: number[];
+
+  /** TK QR nhập tay (dùng khi không chọn bankAccountId) */
+  @IsOptional()
+  @IsString()
+  @MaxLength(50)
+  qrBankCode?: string | null;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(200)
+  qrBankName?: string | null;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(50)
+  qrAccountNumber?: string | null;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(200)
+  qrAccountHolder?: string | null;
 
   @IsOptional()
   @IsInt()
@@ -104,4 +157,12 @@ export class SalesEventStockQueryDto {
   @Type(() => Number)
   @IsInt()
   excludeInvoiceId?: number;
+}
+
+export class InvoiceOptionsQueryDto {
+  /** Mã hóa đơn (tìm gần đúng) */
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(50)
+  search!: string;
 }

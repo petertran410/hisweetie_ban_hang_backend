@@ -311,16 +311,32 @@ export class ProductsService {
     if (salesEventId) {
       const event = await this.prisma.salesEvent.findUnique({
         where: { id: salesEventId },
-        select: { transferIds: true },
+        select: { transferIds: true, invoiceIds: true },
       });
-      const details = event?.transferIds.length
-        ? await this.prisma.transferDetail.findMany({
-            where: { transferId: { in: event.transferIds } },
-            select: { productId: true },
-            distinct: ['productId'],
-          })
-        : [];
-      const eventIds = new Set(details.map((d) => d.productId));
+      // Hàng nguồn: phiếu chuyển + hóa đơn nguồn của sự kiện
+      const [details, invoiceDetails] = await Promise.all([
+        event?.transferIds.length
+          ? this.prisma.transferDetail.findMany({
+              where: { transferId: { in: event.transferIds } },
+              select: { productId: true },
+              distinct: ['productId'],
+            })
+          : [],
+        event?.invoiceIds.length
+          ? this.prisma.invoiceDetail.findMany({
+              where: {
+                invoiceId: { in: event.invoiceIds },
+                productId: { not: null },
+              },
+              select: { productId: true },
+              distinct: ['productId'],
+            })
+          : [],
+      ]);
+      const eventIds = new Set<number>([
+        ...details.map((d) => d.productId),
+        ...invoiceDetails.map((d) => d.productId!),
+      ]);
       const ids: number[] = where.id?.in
         ? where.id.in.filter((id: number) => eventIds.has(id))
         : [...eventIds];

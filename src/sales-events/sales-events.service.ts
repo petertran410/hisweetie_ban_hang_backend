@@ -6,6 +6,7 @@ import {
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { CreateSalesEventDto, UpdateSalesEventDto } from './dto';
+import { salesEventQrAccount } from './sales-event-qr.util';
 
 type Db = Prisma.TransactionClient | PrismaService;
 
@@ -24,7 +25,7 @@ export interface SalesEventStockRow {
   productId: number;
   productCode: string;
   productName: string;
-  /** Σ SL nhận của các phiếu chuyển */
+  /** Σ SL nguồn: SL nhận của phiếu chuyển + SL hóa đơn nguồn (đã trừ trả hàng) */
   received: number;
   /** Σ SL trên hóa đơn chưa hủy − SL khách trả đã nhập kho */
   sold: number;
@@ -50,10 +51,47 @@ export interface ApplySalesEventParams extends SalesEventStockOptions {
   branchId?: number | null;
   /** salesEventId đang lưu trên chứng từ (sửa chứng từ / tạo HĐ từ đơn) */
   existingSalesEventId?: number | null;
+  /** Đang sửa hóa đơn này: là hóa đơn nguồn của sự kiện thì không phải hàng bán của sự kiện */
+  sourceInvoiceId?: number | null;
   items: { productId: number; quantity: number | Prisma.Decimal }[];
 }
 
 const num = (v: unknown) => Number(v ?? 0) || 0;
+
+type QrFields = {
+  qrBankCode?: string | null;
+  qrBankName?: string | null;
+  qrAccountNumber?: string | null;
+  qrAccountHolder?: string | null;
+};
+
+/** TK nhập tay đã chuẩn hóa; chọn TK trong POS thì bỏ TK nhập tay. */
+const normalizeQr = (bankAccountId: number | null, f: QrFields) => {
+  const clean = (v?: string | null) => v?.trim() || null;
+  if (bankAccountId) {
+    return {
+      qrBankCode: null,
+      qrBankName: null,
+      qrAccountNumber: null,
+      qrAccountHolder: null,
+    };
+  }
+  return {
+    qrBankCode: clean(f.qrBankCode),
+    qrBankName: clean(f.qrBankName),
+    qrAccountNumber: clean(f.qrAccountNumber)?.replace(/\s+/g, '') || null,
+    qrAccountHolder: clean(f.qrAccountHolder)?.toUpperCase() || null,
+  };
+};
+
+const EVENT_SOURCE_SELECT = {
+  id: true,
+  branchId: true,
+  customerId: true,
+  transferIds: true,
+  invoiceIds: true,
+  isActive: true,
+} as const;
 
 @Injectable()
 export class SalesEventsService {
@@ -93,12 +131,55 @@ export class SalesEventsService {
         })
       : [];
     const byId = new Map(transfers.map((t) => [t.id, t]));
+    const invoiceIds = [...new Set(events.flatMap((e) => e.invoiceIds))];
+    const invoices = invoiceIds.length
+      ? await this.prisma.invoice.findMany({
+          where: { id: { in: invoiceIds } },
+          select: {
+            id: true,
+            code: true,
+            status: true,
+            purchaseDate: true,
+            customer: { select: { name: true } },
+            branch: { select: { name: true } },
+          },
+        })
+      : [];
+    const invById = new Map(invoices.map((i) => [i.id, i]));
     return events.map((e) => ({
       ...e,
       transfers: e.transferIds
         .map((id) => byId.get(id))
         .filter((t): t is NonNullable<typeof t> => !!t),
+      invoices: e.invoiceIds
+        .map((id) => invById.get(id))
+        .filter((i): i is NonNullable<typeof i> => !!i),
+      /** TK QR đang dùng (TK trong POS hoặc TK nhập tay) */
+      qrAccount: salesEventQrAccount(e),
     }));
+  }
+
+  /** Tìm hóa đơn chưa hủy theo mã — để chọn làm hàng nguồn của sự kiện. */
+  async invoiceOptions(search: string) {
+    return this.prisma.invoice.findMany({
+      where: {
+        code: { contains: search.trim(), mode: 'insensitive' },
+        status: { not: INVOICE_CANCELLED },
+        // Hóa đơn bán trong sự kiện không làm nguồn được
+        salesEventId: null,
+      },
+      orderBy: { id: 'desc' },
+      take: 20,
+      select: {
+        id: true,
+        code: true,
+        status: true,
+        purchaseDate: true,
+        customer: { select: { name: true } },
+        branch: { select: { name: true } },
+        _count: { select: { details: true } },
+      },
+    });
   }
 
   /** Phiếu chuyển Đã nhận về chi nhánh — để chọn trong cấu hình sự kiện. */
@@ -119,12 +200,15 @@ export class SalesEventsService {
   }
 
   async create(dto: CreateSalesEventDto, userId: number) {
+    const bankAccountId = dto.bankAccountId ?? null;
     const data = {
       name: dto.name.trim(),
       customerId: dto.customerId,
       branchId: dto.branchId,
-      transferIds: [...new Set(dto.transferIds)],
-      bankAccountId: dto.bankAccountId ?? null,
+      transferIds: [...new Set(dto.transferIds ?? [])],
+      invoiceIds: [...new Set(dto.invoiceIds ?? [])],
+      bankAccountId,
+      ...normalizeQr(bankAccountId, dto),
       isActive: dto.isActive ?? true,
       note: dto.note?.trim() || null,
     };
@@ -145,6 +229,10 @@ export class SalesEventsService {
         dto.transferIds !== undefined
           ? [...new Set(dto.transferIds)]
           : current.transferIds,
+      invoiceIds:
+        dto.invoiceIds !== undefined
+          ? [...new Set(dto.invoiceIds)]
+          : current.invoiceIds,
       bankAccountId:
         dto.bankAccountId !== undefined
           ? dto.bankAccountId
@@ -165,8 +253,19 @@ export class SalesEventsService {
         'Sự kiện đã có chứng từ: không đổi được khách hàng hoặc chi nhánh',
       );
     }
-    await this.validateConfig(data, id);
-    return this.prisma.salesEvent.update({ where: { id }, data });
+    const pick = <K extends keyof QrFields>(k: K) =>
+      dto[k] !== undefined ? dto[k] : current[k];
+    const full = {
+      ...data,
+      ...normalizeQr(data.bankAccountId, {
+        qrBankCode: pick('qrBankCode'),
+        qrBankName: pick('qrBankName'),
+        qrAccountNumber: pick('qrAccountNumber'),
+        qrAccountHolder: pick('qrAccountHolder'),
+      }),
+    };
+    await this.validateConfig(full, id);
+    return this.prisma.salesEvent.update({ where: { id }, data: full });
   }
 
   async remove(id: number) {
@@ -189,15 +288,18 @@ export class SalesEventsService {
       customerId: number;
       branchId: number;
       transferIds: number[];
+      invoiceIds: number[];
       bankAccountId: number | null;
       isActive: boolean;
-    },
+    } & QrFields,
     selfId: number | null,
   ) {
-    if (!data.transferIds.length) {
-      throw new BadRequestException('Chọn ít nhất 1 phiếu chuyển hàng');
+    if (!data.transferIds.length && !data.invoiceIds.length) {
+      throw new BadRequestException(
+        'Chọn ít nhất 1 phiếu chuyển hàng hoặc 1 hóa đơn làm hàng nguồn',
+      );
     }
-    const [customer, branch, transfers] = await Promise.all([
+    const [customer, branch, transfers, invoices] = await Promise.all([
       this.prisma.customer.findUnique({
         where: { id: data.customerId },
         select: { id: true },
@@ -209,6 +311,10 @@ export class SalesEventsService {
       this.prisma.transfer.findMany({
         where: { id: { in: data.transferIds } },
         select: { id: true, code: true, status: true, toBranchId: true },
+      }),
+      this.prisma.invoice.findMany({
+        where: { id: { in: data.invoiceIds } },
+        select: { id: true, code: true, status: true, salesEventId: true },
       }),
     ]);
     if (!customer) throw new BadRequestException('Khách hàng không tồn tại');
@@ -225,6 +331,36 @@ export class SalesEventsService {
           .map((t) => t.code)
           .join(', ')}`,
       );
+    }
+    if (invoices.length !== data.invoiceIds.length) {
+      throw new BadRequestException('Có hóa đơn không tồn tại');
+    }
+    const badInvoices = invoices.filter(
+      (i) => i.status === INVOICE_CANCELLED || i.salesEventId !== null,
+    );
+    if (badInvoices.length) {
+      throw new BadRequestException(
+        `Hóa đơn nguồn phải chưa hủy và không phải hóa đơn bán trong sự kiện: ${badInvoices
+          .map((i) => i.code)
+          .join(', ')}`,
+      );
+    }
+    const manual = [
+      data.qrBankCode,
+      data.qrAccountNumber,
+      data.qrAccountHolder,
+    ];
+    if (!data.bankAccountId && manual.some(Boolean)) {
+      if (!manual.every(Boolean)) {
+        throw new BadRequestException(
+          'TK nhập tay: cần đủ ngân hàng, số tài khoản và chủ tài khoản',
+        );
+      }
+      if (!/^[0-9A-Za-z]{4,30}$/.test(data.qrAccountNumber!)) {
+        throw new BadRequestException(
+          'Số tài khoản chỉ gồm chữ số / chữ cái, 4–30 ký tự',
+        );
+      }
     }
     if (data.bankAccountId) {
       const bank = await this.prisma.bankAccount.findUnique({
@@ -256,7 +392,7 @@ export class SalesEventsService {
 
   /** Sự kiện đang bật của (khách, chi nhánh) — null nếu không có. */
   async findActive(customerId: number, branchId: number) {
-    return this.prisma.salesEvent.findFirst({
+    const ev = await this.prisma.salesEvent.findFirst({
       where: { customerId, branchId, isActive: true },
       select: {
         id: true,
@@ -264,6 +400,11 @@ export class SalesEventsService {
         customerId: true,
         branchId: true,
         transferIds: true,
+        invoiceIds: true,
+        qrBankCode: true,
+        qrBankName: true,
+        qrAccountNumber: true,
+        qrAccountHolder: true,
         bankAccount: {
           select: {
             id: true,
@@ -275,6 +416,17 @@ export class SalesEventsService {
         },
       },
     });
+    if (!ev) return null;
+    return {
+      id: ev.id,
+      name: ev.name,
+      customerId: ev.customerId,
+      branchId: ev.branchId,
+      transferIds: ev.transferIds,
+      invoiceIds: ev.invoiceIds,
+      // TK QR đang dùng: TK trong POS hoặc TK nhập tay (web/app đọc field này)
+      bankAccount: salesEventQrAccount(ev),
+    };
   }
 
   async getStock(
@@ -307,7 +459,12 @@ export class SalesEventsService {
    */
   async computeStock(
     db: Db,
-    event: { id: number; branchId: number; transferIds: number[] },
+    event: {
+      id: number;
+      branchId: number;
+      transferIds: number[];
+      invoiceIds: number[];
+    },
     opts: SalesEventStockOptions,
   ): Promise<Map<number, SalesEventStockRow>> {
     const rows = new Map<number, SalesEventStockRow>();
@@ -352,10 +509,53 @@ export class SalesEventsService {
       }
     }
 
+    // 1b. Hóa đơn nguồn: SL trên hóa đơn chưa hủy − SL trả đã nhập kho của chính hóa đơn đó
+    if (event.invoiceIds.length) {
+      const srcWhere: Prisma.InvoiceWhereInput = {
+        id: { in: event.invoiceIds },
+        status: { not: INVOICE_CANCELLED },
+      };
+      const srcDetails = await db.invoiceDetail.findMany({
+        where: { productId: { not: null }, invoice: srcWhere },
+        select: {
+          productId: true,
+          productCode: true,
+          productName: true,
+          quantity: true,
+        },
+      });
+      for (const d of srcDetails) {
+        row(d.productId!, d.productCode, d.productName).received += num(
+          d.quantity,
+        );
+      }
+      const srcReturned = await db.returnOrderDetail.findMany({
+        where: {
+          returnOrder: { status: { in: RETURN_STOCKED_STATUSES } },
+          invoice: srcWhere,
+        },
+        select: {
+          productId: true,
+          productCode: true,
+          productName: true,
+          confirmedQuantity: true,
+        },
+      });
+      for (const d of srcReturned) {
+        row(d.productId, d.productCode, d.productName).received -= num(
+          d.confirmedQuantity,
+        );
+      }
+    }
+
+    // Hóa đơn nguồn không phải hàng bán của sự kiện
     const invoiceWhere: Prisma.InvoiceWhereInput = {
       salesEventId: event.id,
       status: { not: INVOICE_CANCELLED },
-      ...(opts.excludeInvoiceId ? { id: { not: opts.excludeInvoiceId } } : {}),
+      id: {
+        notIn: event.invoiceIds,
+        ...(opts.excludeInvoiceId ? { not: opts.excludeInvoiceId } : {}),
+      },
     };
 
     // 2. Đã bán trên hóa đơn
@@ -472,19 +672,14 @@ export class SalesEventsService {
       branchId: number;
       customerId: number;
       transferIds: number[];
+      invoiceIds: number[];
       isActive: boolean;
     } | null = null;
 
     if (params.existingSalesEventId) {
       event = await tx.salesEvent.findUnique({
         where: { id: params.existingSalesEventId },
-        select: {
-          id: true,
-          branchId: true,
-          customerId: true,
-          transferIds: true,
-          isActive: true,
-        },
+        select: EVENT_SOURCE_SELECT,
       });
       // Đổi khách/chi nhánh trên chứng từ → xác định lại từ đầu
       if (
@@ -505,15 +700,17 @@ export class SalesEventsService {
           branchId: params.branchId,
           isActive: true,
         },
-        select: {
-          id: true,
-          branchId: true,
-          customerId: true,
-          transferIds: true,
-          isActive: true,
-        },
+        select: EVENT_SOURCE_SELECT,
       });
       if (!event) return null;
+    }
+
+    // Sửa chính hóa đơn nguồn của sự kiện: không phải hàng bán của sự kiện
+    if (
+      params.sourceInvoiceId &&
+      event.invoiceIds.includes(params.sourceInvoiceId)
+    ) {
+      return null;
     }
 
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(${SALES_EVENT_LOCK_KEY}::integer, ${event.id}::integer)`;
@@ -550,7 +747,7 @@ export class SalesEventsService {
         select: { code: true, name: true },
       });
       messages.push(
-        `Không có trong phiếu chuyển của sự kiện: ${products
+        `Không có trong hàng nguồn của sự kiện (phiếu chuyển / hóa đơn): ${products
           .map((p) => `${p.code} ${p.name}`)
           .join(', ')}`,
       );
@@ -562,5 +759,17 @@ export class SalesEventsService {
       throw new BadRequestException(messages.join('. '));
     }
     return event.id;
+  }
+
+  /**
+   * Sửa hóa đơn nguồn tạo bản .xx mới (bản cũ bị hủy): chuyển liên kết sang bản mới để
+   * hàng nguồn của sự kiện không mất.
+   */
+  async replaceSourceInvoice(
+    tx: Prisma.TransactionClient,
+    oldInvoiceId: number,
+    newInvoiceId: number,
+  ) {
+    await tx.$executeRaw`UPDATE sales_events SET invoice_ids = array_replace(invoice_ids, ${oldInvoiceId}::integer, ${newInvoiceId}::integer) WHERE ${oldInvoiceId}::integer = ANY(invoice_ids)`;
   }
 }

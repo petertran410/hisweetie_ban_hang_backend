@@ -3,8 +3,9 @@ import { SalesEventsService } from './sales-events.service';
 
 /**
  * DB giả: trả dữ liệu dựng sẵn theo bảng (lọc where là việc của Prisma — ở đây
- * chỉ kiểm phép cộng/trừ và cách chặn). invoiceDetail có 2 truy vấn: đã bán theo
- * sự kiện, và đã ra hóa đơn theo đơn (where.invoice.orderId).
+ * chỉ kiểm phép cộng/trừ và cách chặn). invoiceDetail có 3 truy vấn: hóa đơn nguồn
+ * (where.invoice.id.in), đã bán theo sự kiện, và đã ra hóa đơn theo đơn (where.invoice.orderId).
+ * returnOrderDetail: trả hàng của hóa đơn nguồn (where.invoice.id.in) hoặc của hàng đã bán.
  */
 const makeDb = (data: {
   received?: { productId: number; receivedQuantity: number }[];
@@ -12,6 +13,8 @@ const makeDb = (data: {
   returned?: { productId: number; confirmedQuantity: number }[];
   orderItems?: { orderId: number; productId: number; quantity: number }[];
   invoicedByOrder?: { orderId: number; productId: number; quantity: number }[];
+  sourceInvoice?: { productId: number; quantity: number }[];
+  sourceReturned?: { productId: number; confirmedQuantity: number }[];
   event?: Record<string, unknown> | null;
 }) => {
   const named = (p: { productId: number }) => ({
@@ -28,18 +31,29 @@ const makeDb = (data: {
     invoiceDetail: {
       findMany: jest.fn().mockImplementation(({ where }: any) =>
         Promise.resolve(
-          where?.invoice?.orderId
-            ? (data.invoicedByOrder ?? []).map((d) => ({
-                productId: d.productId,
-                quantity: d.quantity,
-                invoice: { orderId: d.orderId },
-              }))
-            : (data.sold ?? []).map(named),
+          where?.invoice?.id?.in
+            ? (data.sourceInvoice ?? []).map(named)
+            : where?.invoice?.orderId
+              ? (data.invoicedByOrder ?? []).map((d) => ({
+                  productId: d.productId,
+                  quantity: d.quantity,
+                  invoice: { orderId: d.orderId },
+                }))
+              : (data.sold ?? []).map(named),
         ),
       ),
     },
     returnOrderDetail: {
-      findMany: jest.fn().mockResolvedValue((data.returned ?? []).map(named)),
+      findMany: jest
+        .fn()
+        .mockImplementation(({ where }: any) =>
+          Promise.resolve(
+            (where?.invoice?.id?.in
+              ? (data.sourceReturned ?? [])
+              : (data.returned ?? [])
+            ).map(named),
+          ),
+        ),
     },
     orderItem: {
       findMany: jest.fn().mockResolvedValue((data.orderItems ?? []).map(named)),
@@ -67,6 +81,7 @@ const EVENT = {
   branchId: 2,
   customerId: 100,
   transferIds: [50],
+  invoiceIds: [] as number[],
   isActive: true,
 };
 
@@ -117,6 +132,34 @@ describe('SalesEventsService.computeStock', () => {
       consumeOrder: { orderId: 70, items: [{ productId: 1, quantity: 4 }] },
     });
     expect(stock.get(1)).toMatchObject({ reserved: 2, remaining: 8 });
+  });
+
+  it('hóa đơn nguồn: cộng SL hóa đơn − trả hàng, cùng phiếu chuyển', async () => {
+    const { db } = makeDb({
+      received: [{ productId: 1, receivedQuantity: 10 }],
+      sourceInvoice: [
+        { productId: 1, quantity: 5 },
+        { productId: 3, quantity: 8 },
+      ],
+      sourceReturned: [{ productId: 3, confirmedQuantity: 2 }],
+      sold: [{ productId: 3, quantity: 1 }],
+    });
+    const stock = await service.computeStock(
+      db as any,
+      { ...EVENT, invoiceIds: [700] },
+      {},
+    );
+    expect(stock.get(1)).toMatchObject({ received: 15, remaining: 15 });
+    expect(stock.get(3)).toMatchObject({ received: 6, sold: 1, remaining: 5 });
+  });
+
+  it('hóa đơn nguồn không bị tính là đã bán của sự kiện', async () => {
+    const { db } = makeDb({ sourceInvoice: [{ productId: 1, quantity: 5 }] });
+    await service.computeStock(db as any, { ...EVENT, invoiceIds: [700] }, {});
+    const soldCall = db.invoiceDetail.findMany.mock.calls
+      .map((c: any[]) => c[0].where.invoice)
+      .find((w: any) => w.salesEventId === EVENT.id);
+    expect(soldCall.id.notIn).toEqual([700]);
   });
 });
 
@@ -170,7 +213,22 @@ describe('SalesEventsService.applyToDocument', () => {
     });
     await expect(run).rejects.toBeInstanceOf(BadRequestException);
     await expect(run).rejects.toThrow(/SP1 Bánh 1: còn 2, đang bán 3/);
-    await expect(run).rejects.toThrow(/Không có trong phiếu chuyển.*SP8/);
+    await expect(run).rejects.toThrow(/Không có trong hàng nguồn.*SP8/);
+  });
+
+  it('sửa chính hóa đơn nguồn → không gắn sự kiện, không kiểm tra', async () => {
+    const { db, executeRaw } = makeDb({
+      event: { ...EVENT, invoiceIds: [700] },
+    });
+    await expect(
+      service.applyToDocument(db as any, {
+        customerId: 100,
+        branchId: 2,
+        sourceInvoiceId: 700,
+        items: [{ productId: 1, quantity: 999 }],
+      }),
+    ).resolves.toBeNull();
+    expect(executeRaw).not.toHaveBeenCalled();
   });
 
   it('sự kiện đã tắt → giữ salesEventId cũ, không kiểm tra', async () => {
