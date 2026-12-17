@@ -103,8 +103,10 @@ export class SalesEventsService {
     const events = await this.prisma.salesEvent.findMany({
       orderBy: [{ isActive: 'desc' }, { createdAt: 'desc' }],
       include: {
-        customer: { select: { id: true, code: true, name: true } },
-        branch: { select: { id: true, name: true } },
+        customer: {
+          select: { id: true, code: true, name: true, isActive: true },
+        },
+        branch: { select: { id: true, name: true, isActive: true } },
         bankAccount: {
           select: {
             id: true,
@@ -264,7 +266,7 @@ export class SalesEventsService {
         qrAccountHolder: pick('qrAccountHolder'),
       }),
     };
-    await this.validateConfig(full, id);
+    await this.validateConfig(full, id, current);
     return this.prisma.salesEvent.update({ where: { id }, data: full });
   }
 
@@ -293,6 +295,8 @@ export class SalesEventsService {
       isActive: boolean;
     } & QrFields,
     selfId: number | null,
+    /** Sự kiện trước khi sửa: chỉ kiểm khách/chi nhánh đang hoạt động khi tạo mới hoặc đổi sang khách/chi nhánh khác */
+    prev?: { customerId: number; branchId: number },
   ) {
     if (!data.transferIds.length && !data.invoiceIds.length) {
       throw new BadRequestException(
@@ -302,11 +306,11 @@ export class SalesEventsService {
     const [customer, branch, transfers, invoices] = await Promise.all([
       this.prisma.customer.findUnique({
         where: { id: data.customerId },
-        select: { id: true },
+        select: { id: true, isActive: true },
       }),
       this.prisma.branch.findUnique({
         where: { id: data.branchId },
-        select: { id: true },
+        select: { id: true, isActive: true },
       }),
       this.prisma.transfer.findMany({
         where: { id: { in: data.transferIds } },
@@ -319,6 +323,12 @@ export class SalesEventsService {
     ]);
     if (!customer) throw new BadRequestException('Khách hàng không tồn tại');
     if (!branch) throw new BadRequestException('Chi nhánh không tồn tại');
+    if (!customer.isActive && prev?.customerId !== data.customerId) {
+      throw new BadRequestException('Khách hàng đã ngừng hoạt động');
+    }
+    if (!branch.isActive && prev?.branchId !== data.branchId) {
+      throw new BadRequestException('Chi nhánh đã ngừng hoạt động');
+    }
     if (transfers.length !== data.transferIds.length) {
       throw new BadRequestException('Có phiếu chuyển hàng không tồn tại');
     }
