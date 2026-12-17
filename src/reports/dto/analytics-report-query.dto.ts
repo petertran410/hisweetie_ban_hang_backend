@@ -145,6 +145,12 @@ export class AnalyticsBusinessQueryDto {
   @IsString({ each: true })
   categories?: string[];
 
+  /** Nguồn gốc hàng hoá (products.middle_name — danh mục cấp 2). */
+  @IsOptional()
+  @Transform(toNameList)
+  @IsString({ each: true })
+  origins?: string[];
+
   /** Mã hàng. */
   @IsOptional()
   @Transform(toNameList)

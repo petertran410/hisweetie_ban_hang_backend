@@ -166,6 +166,12 @@ export class QtQueryDto {
   @IsString({ each: true })
   categories?: string[];
 
+  /** Nguồn gốc (products.middle_name), chọn nhiều. */
+  @IsOptional()
+  @Transform(toNameList)
+  @IsString({ each: true })
+  origins?: string[];
+
   @IsOptional()
   @Transform(toNameList)
   @IsString({ each: true })

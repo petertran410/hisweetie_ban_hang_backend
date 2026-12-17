@@ -10,6 +10,7 @@ import {
   VIP_GROUP_NAME,
   analyticsSettings,
   notExcludedSeller,
+  originCond,
   rangeDaysJoin,
 } from '../analytics-reports.service';
 import { kpiTargetCond } from './analytics-kpi-rules';
@@ -297,6 +298,7 @@ export class AnalyticsKinhDoanhService {
       q.productCode ||
       q.brands?.length ||
       q.categories?.length ||
+      q.origins?.length ||
       q.productCodes?.length
     );
   }
@@ -483,6 +485,7 @@ export class AnalyticsKinhDoanhService {
       conds.push(Prisma.sql`pr.brand IN (${Prisma.join(q.brands)})`);
     if (q.categories?.length)
       conds.push(Prisma.sql`pr.category IN (${Prisma.join(q.categories)})`);
+    if (q.origins?.length) conds.push(originCond(codeExpr, q.origins));
     if (q.productCodes?.length)
       conds.push(Prisma.sql`${codeExpr} IN (${Prisma.join(q.productCodes)})`);
     const scopeProd = q.scope ? SCOPE_PRODUCT[q.scope] : undefined;
@@ -980,6 +983,7 @@ export class AnalyticsKinhDoanhService {
       types,
       brands,
       categories,
+      origins,
       products,
       parents,
       ctypes,
@@ -994,6 +998,11 @@ export class AnalyticsKinhDoanhService {
           JOIN products p ON p."tradeMarkId" = tm.id WHERE p."isActive" ORDER BY 1`,
       this.qr<{ v: string }[]>`
           SELECT DISTINCT child_name AS v FROM products WHERE child_name IS NOT NULL AND "isActive" ORDER BY 1`,
+      // Nguồn gốc (danh mục cấp 2): gộp khác hoa thường / khoảng trắng.
+      this.qr<{ v: string }[]>`
+          SELECT min(btrim(middle_name)) AS v FROM products
+          WHERE "isActive" AND btrim(COALESCE(middle_name, '')) <> ''
+          GROUP BY lower(btrim(middle_name)) ORDER BY 1`,
       this.qr<{ code: string; name: string }[]>`
           SELECT DISTINCT ON (p.code) p.code, p.name FROM products p
           WHERE p."isActive" AND EXISTS (SELECT 1 FROM invoice_details d WHERE d."productId" = p.id)
@@ -1026,6 +1035,7 @@ export class AnalyticsKinhDoanhService {
       productTypes: types.map((r) => r.v),
       brands: brands.map((r) => r.v).filter(Boolean),
       categories: categories.map((r) => r.v),
+      origins: origins.map((r) => r.v),
       products: products.map((r) => ({ code: r.code, name: r.name })),
       parents: parents.map((r) => r.v),
       customerTypes: ctypes.map((r) => r.v),
