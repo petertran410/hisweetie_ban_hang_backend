@@ -1339,22 +1339,43 @@ export class SmaxChatService {
    * Nhân viên được chọn làm người gửi đặt xe cho chi nhánh (`null` = mọi nhân sự). Lark lỗi
    * hoặc không khớp ai → `null` để không chặn việc đặt xe.
    */
-  async deliveryBookingSenders(branchId: number): Promise<{ userIds: number[] | null }> {
+  /**
+   * Người gửi đặt xe: Kho Hà Nội / Kho Sài Gòn chỉ nhân sự phòng ban Lark tương ứng, chi nhánh khác
+   * (hoặc Lark lỗi) mọi nhân sự đang hoạt động; luôn có người đang thao tác. Trả kèm tên + SĐT để
+   * người không có quyền xem danh sách người dùng vẫn chọn được người gửi.
+   */
+  async deliveryBookingSenders(
+    branchId: number,
+    currentUserId?: number,
+  ): Promise<{ userIds: number[] | null; users: { id: number; name: string; phone: string | null }[] }> {
+    const userIds = await this.deliverySenderIds(branchId);
+    const users = await this.prisma.user.findMany({
+      where: {
+        isActive: true,
+        ...(userIds ? { id: { in: currentUserId ? [...userIds, currentUserId] : userIds } } : {}),
+      },
+      select: { id: true, name: true, phone: true },
+      orderBy: { name: 'asc' },
+    });
+    return { userIds, users };
+  }
+
+  private async deliverySenderIds(branchId: number): Promise<number[] | null> {
     const branch = await this.prisma.branch.findUnique({ where: { id: branchId }, select: { name: true } });
     const scope = branch ? DELIVERY_SENDER_SCOPES[branch.name.trim()] : undefined;
-    if (!scope) return { userIds: null };
+    if (!scope) return null;
     let openIds: Set<string>;
     try {
       openIds = await this.larkDirectory.openIdsInDepartments(scope.departments);
     } catch (error) {
       this.logger.warn(`Không đọc được phòng ban Lark ${scope.departments.join(', ')}: ${(error as Error).message}`);
-      return { userIds: null };
+      return null;
     }
     const users = await this.prisma.user.findMany({
       where: { isActive: true, OR: [{ larkUserId: { in: [...openIds] } }, { name: { in: scope.users ?? [] } }] },
       select: { id: true },
     });
-    return { userIds: users.length ? users.map((u) => u.id) : null };
+    return users.length ? users.map((u) => u.id) : null;
   }
 
   /**

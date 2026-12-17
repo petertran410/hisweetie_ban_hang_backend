@@ -197,6 +197,9 @@ const INVOICE_LIST_SELECT = {
   soldBy: { select: { id: true, name: true } },
   creator: { select: { id: true, name: true } },
   order: { select: { id: true, code: true } },
+  // Giao qua chành (danh sách chọn hóa đơn đặt xe hiện nhãn "Chành")
+  deliveryMode: true,
+  deliveryCarrier: { select: { id: true, name: true } },
   delivery: {
     select: {
       id: true,
@@ -258,12 +261,150 @@ export class InvoicesService {
     @Optional() private salesEvents?: SalesEventsService,
   ) {}
 
+  // ───────── Đặt xe giao hàng (mọi người dùng, chỉ chi nhánh được phép) ─────────
+
+  private assertBookingBranch(branchId: number | null, user: any) {
+    const allowed: number[] = user?.branchIds || [];
+    const all = user?.roles?.includes('Super Admin') || allowed.length === 0;
+    if (branchId == null || (!all && !allowed.includes(branchId))) {
+      throw new ForbiddenException('Bạn không có quyền truy cập chi nhánh này');
+    }
+  }
+
+  /** Hóa đơn còn cần giao (Đang xử lý, Đóng hàng, Đang giao hàng) để chọn đặt xe. */
+  async findDeliveryBookingCandidates(
+    q: { branchId?: string; search?: string; from?: string; to?: string },
+    user: any,
+  ) {
+    const branchId = Number(q.branchId);
+    if (!branchId) throw new BadRequestException('Thiếu chi nhánh');
+    this.assertBookingBranch(branchId, user);
+    const search = q.search?.trim();
+    const date = (v?: string) => {
+      const d = v ? new Date(v) : null;
+      return d && !Number.isNaN(d.getTime()) ? d : undefined;
+    };
+    return this.prisma.invoice.findMany({
+      where: {
+        branchId,
+        status: {
+          in: [
+            INVOICE_STATUS.PROCESSING,
+            INVOICE_STATUS.PACKED,
+            INVOICE_STATUS.LOADING,
+          ],
+        },
+        // Đang tìm theo mã / tên khách → không giới hạn ngày
+        ...(search
+          ? {
+              OR: [
+                { code: { contains: search, mode: 'insensitive' as const } },
+                {
+                  customer: {
+                    name: { contains: search, mode: 'insensitive' as const },
+                  },
+                },
+              ],
+            }
+          : { purchaseDate: { gte: date(q.from), lte: date(q.to) } }),
+      },
+      orderBy: { purchaseDate: 'desc' },
+      take: 50,
+      select: {
+        id: true,
+        code: true,
+        status: true,
+        customer: { select: { name: true } },
+        deliveryMode: true,
+        deliveryCarrier: { select: { id: true, name: true } },
+        delivery: { select: { address: true, weight: true } },
+      },
+    });
+  }
+
+  /** Đủ dữ liệu soạn tin đặt xe (người nhận, chành, khối lượng), giữ thứ tự ids. */
+  async findDeliveryBookingDocs(ids: number[], user: any) {
+    const docs = await this.prisma.invoice.findMany({
+      where: { id: { in: ids } },
+      select: {
+        id: true,
+        code: true,
+        branchId: true,
+        branch: { select: { id: true, name: true } },
+        purchaseDate: true,
+        deliveryMode: true,
+        deliveryCarrierId: true,
+        deliveryCarrier: { select: CARRIER_BRIEF_SELECT },
+        customer: {
+          select: {
+            id: true,
+            name: true,
+            contactNumber: true,
+            phone: true,
+            addresses: {
+              select: {
+                isDefault: true,
+                address: true,
+                wardName: true,
+                newWardName: true,
+                districtName: true,
+                cityName: true,
+                newCityName: true,
+              },
+            },
+          },
+        },
+        delivery: {
+          select: {
+            receiver: true,
+            contactNumber: true,
+            address: true,
+            wardName: true,
+            newWardName: true,
+            locationName: true,
+            newCityName: true,
+            oldCityName: true,
+            weight: true,
+            weightUnit: true,
+          },
+        },
+        details: {
+          select: {
+            quantity: true,
+            product: {
+              select: {
+                weight: true,
+                weightUnit: true,
+                shippingWeight: true,
+                shippingWeightUnit: true,
+              },
+            },
+          },
+        },
+      },
+    });
+    if (docs.length !== new Set(ids).size) {
+      throw new NotFoundException('Không tìm thấy hóa đơn');
+    }
+    for (const d of docs) this.assertBookingBranch(d.branchId, user);
+    return ids.map((id) => docs.find((d) => d.id === id));
+  }
+
   async resolveScan(
     payload: string,
-    packingType: 'packing-slip' | 'packing-hang' | 'packing-loading',
+    packingType:
+      | 'packing-slip'
+      | 'packing-hang'
+      | 'packing-loading'
+      | 'delivery-booking',
     user: any,
   ) {
     const parsed = parseDocumentQrPayload(payload);
+    // Đặt xe giao hàng: chỉ quét hóa đơn (phiếu giao hàng), không nhận phiếu ký gửi
+    const action = packingType === 'delivery-booking' ? 'đặt xe' : 'báo đơn';
+    if (packingType === 'delivery-booking' && parsed.kind !== 'invoice') {
+      throw new BadRequestException('Chỉ đặt xe cho hóa đơn');
+    }
     const baseSelect = {
       id: true,
       code: true,
@@ -314,7 +455,7 @@ export class InvoicesService {
       const version = invoiceVersion(document.code);
       if (!version) {
         throw new BadRequestException(
-          `Hóa đơn ${document.code} đã hủy, không thể báo đơn`,
+          `Hóa đơn ${document.code} đã hủy, không thể ${action}`,
         );
       }
       const family = await this.prisma.invoice.findMany({
@@ -330,7 +471,7 @@ export class InvoicesService {
       const successor = family.find((item) => item.id === live.id);
       if (!successor) {
         throw new BadRequestException(
-          `Hóa đơn ${document.code} đã hủy, không thể báo đơn`,
+          `Hóa đơn ${document.code} đã hủy, không thể ${action}`,
         );
       }
       resolved = successor;

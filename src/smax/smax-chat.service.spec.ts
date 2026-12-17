@@ -86,7 +86,11 @@ const makeService = (env: Record<string, string> = {}) => {
             { id: 50, name: 'Kho HN', larkUserId: 'ou_hn' },
             { id: 56, name: 'Kho SG', larkUserId: 'ou_sg' },
             { id: 16, name: 'Nguyễn Huyền Trang', larkUserId: 'ou_kt' },
-          ].filter((u) => where.OR[0].larkUserId.in.includes(u.larkUserId) || where.OR[1].name.in.includes(u.name)),
+          ].filter((u) =>
+            where.OR
+              ? where.OR[0].larkUserId.in.includes(u.larkUserId) || where.OR[1].name.in.includes(u.name)
+              : !where.id || where.id.in.includes(u.id),
+          ),
         ),
       ),
     },
@@ -578,11 +582,16 @@ describe('SmaxChatService', () => {
 
   it('đặt xe giao hàng: người gửi theo phòng ban Lark của chi nhánh, chi nhánh khác/Lark lỗi → mọi nhân sự', async () => {
     const { service, lark } = makeService();
-    await expect(service.deliveryBookingSenders(6)).resolves.toEqual({ userIds: [50, 16] });
-    await expect(service.deliveryBookingSenders(1)).resolves.toEqual({ userIds: [56] });
-    await expect(service.deliveryBookingSenders(4)).resolves.toEqual({ userIds: null });
+    await expect(service.deliveryBookingSenders(6)).resolves.toMatchObject({ userIds: [50, 16] });
+    await expect(service.deliveryBookingSenders(1)).resolves.toMatchObject({ userIds: [56] });
+    await expect(service.deliveryBookingSenders(4)).resolves.toMatchObject({ userIds: null });
     lark.openIdsInDepartments.mockRejectedValueOnce(new Error('Lark down'));
-    await expect(service.deliveryBookingSenders(1)).resolves.toEqual({ userIds: null });
+    await expect(service.deliveryBookingSenders(1)).resolves.toMatchObject({ userIds: null });
+    // Trả kèm tên để chọn người gửi; người đang thao tác luôn có trong danh sách
+    const sg = await service.deliveryBookingSenders(1, 16);
+    expect(sg.users.map((u) => u.id).sort()).toEqual([16, 56]);
+    const other = await service.deliveryBookingSenders(4);
+    expect(other.users).toHaveLength(3);
   });
 
   it('safeFileName: bỏ dấu, ký tự lạ, giữ đuôi', () => {

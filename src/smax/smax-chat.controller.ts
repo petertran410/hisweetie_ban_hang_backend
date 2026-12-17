@@ -20,10 +20,7 @@ import { FilesInterceptor } from '@nestjs/platform-express';
 import { memoryStorage } from 'multer';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
-import {
-  RequireAnyPermission,
-  RequirePermissions,
-} from '../auth/decorators/permissions.decorator';
+import { RequirePermissions } from '../auth/decorators/permissions.decorator';
 import { requestHasPermission } from '../auth/request-permissions';
 import { CustomerReorderService } from '../customer-reorder/customer-reorder.service';
 import {
@@ -166,29 +163,27 @@ export class SmaxChatController {
   }
 
   // Đặt xe giao hàng: gửi tin vào nhóm Zalo đặt xe qua kênh cố định.
-  // Mở từ Hóa đơn (invoices:update) hoặc Đặt hàng (orders:update).
+  // Hóa đơn: mọi người dùng đã đăng nhập; đơn đặt hàng: cần orders:update.
   @Get('delivery-booking')
-  @RequireAnyPermission('invoices:update', 'orders:update')
   deliveryBookingTarget() {
     return this.service.deliveryBookingTarget();
   }
 
   @Get('delivery-booking/senders')
-  @RequireAnyPermission('invoices:update', 'orders:update')
-  deliveryBookingSenders(@Query('branchId', ParseIntPipe) branchId: number) {
-    return this.service.deliveryBookingSenders(branchId);
+  deliveryBookingSenders(
+    @Query('branchId', ParseIntPipe) branchId: number,
+    @Req() req: any,
+  ) {
+    return this.service.deliveryBookingSenders(branchId, req.user?.id);
   }
 
-  // Guard cho qua khi có 1 trong 2 quyền; quyền thật theo loại chứng từ:
-  // đơn đặt hàng → orders:update, hóa đơn → invoices:update
+  // Hóa đơn: mọi người dùng; đơn đặt hàng: orders:update
   @Post('delivery-booking')
-  @RequireAnyPermission('invoices:update', 'orders:update')
   bookDelivery(@Body() dto: DeliveryBookingDto, @Req() req: any) {
     const isOrder = !!(dto.orderIds?.length || dto.orderId);
-    const needed = isOrder ? 'orders:update' : 'invoices:update';
-    if (!requestHasPermission(req, needed)) {
+    if (isOrder && !requestHasPermission(req, 'orders:update')) {
       throw new ForbiddenException(
-        `Bạn không có quyền thực hiện thao tác này. Cần quyền: ${needed}`,
+        'Bạn không có quyền thực hiện thao tác này. Cần quyền: orders:update',
       );
     }
     return this.service.bookDelivery(this.actor(req), dto);
