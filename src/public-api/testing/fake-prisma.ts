@@ -13,6 +13,11 @@ export interface FakeRelation {
   /** Cột trên bảng con trỏ về `id` của bảng cha. */
   foreignKey: string;
   isList: boolean;
+  /**
+   * Quan hệ ngược (dòng này trỏ tới bảng kia, vd dòng giá → sản phẩm): khi có,
+   * lấy dòng bảng kia có `id` = cột `foreignKey` của dòng này.
+   */
+  belongsTo?: boolean;
 }
 
 export type FakeRelations = Record<string, Record<string, FakeRelation>>;
@@ -114,8 +119,10 @@ export class FakePrisma {
   private children(model: string, relationName: string, parent: Row, arg: any) {
     const relation = this.relations[model]?.[relationName];
     if (!relation) throw new Error(`fake-prisma: không có quan hệ ${model}.${relationName}`);
-    let rows = this.tables[relation.model].filter(
-      (row) => row[relation.foreignKey] === parent.id,
+    let rows = this.tables[relation.model].filter((row) =>
+      relation.belongsTo
+        ? row.id === parent[relation.foreignKey]
+        : row[relation.foreignKey] === parent.id,
     );
     if (arg && typeof arg === 'object') {
       rows = sortRows(rows.filter((row) => matches(row, arg.where)), arg.orderBy);
