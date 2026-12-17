@@ -244,3 +244,81 @@ describe('SalesEventsService.applyToDocument', () => {
     expect(executeRaw).not.toHaveBeenCalled();
   });
 });
+
+describe('SalesEventsService: khách / chi nhánh ngừng hoạt động', () => {
+  const makePrisma = (opts: {
+    customerActive: boolean;
+    branchActive: boolean;
+    current?: Record<string, unknown>;
+  }) => ({
+    customer: {
+      findUnique: jest
+        .fn()
+        .mockResolvedValue({ id: 100, isActive: opts.customerActive }),
+    },
+    branch: {
+      findUnique: jest
+        .fn()
+        .mockResolvedValue({ id: 2, isActive: opts.branchActive }),
+    },
+    transfer: {
+      findMany: jest
+        .fn()
+        .mockResolvedValue([
+          { id: 50, code: 'TRF1', status: 3, toBranchId: 2 },
+        ]),
+    },
+    invoice: {
+      findMany: jest.fn().mockResolvedValue([]),
+      count: jest.fn().mockResolvedValue(0),
+    },
+    order: { count: jest.fn().mockResolvedValue(0) },
+    bankAccount: { findUnique: jest.fn() },
+    salesEvent: {
+      findFirst: jest.fn().mockResolvedValue(null),
+      findUnique: jest.fn().mockResolvedValue(opts.current ?? null),
+      create: jest.fn().mockResolvedValue({ id: 1 }),
+      update: jest.fn().mockResolvedValue({ id: 1 }),
+    },
+  });
+  const dto = { name: 'SK', customerId: 100, branchId: 2, transferIds: [50] };
+
+  it('tạo sự kiện với khách đã ngừng hoạt động → chặn', async () => {
+    const prisma = makePrisma({ customerActive: false, branchActive: true });
+    await expect(
+      new SalesEventsService(prisma as any).create(dto, 1),
+    ).rejects.toThrow('Khách hàng đã ngừng hoạt động');
+  });
+
+  it('tạo sự kiện ở chi nhánh đã ngừng hoạt động → chặn', async () => {
+    const prisma = makePrisma({ customerActive: true, branchActive: false });
+    await expect(
+      new SalesEventsService(prisma as any).create(dto, 1),
+    ).rejects.toThrow('Chi nhánh đã ngừng hoạt động');
+  });
+
+  it('sửa sự kiện cũ, giữ nguyên khách/chi nhánh đã ngừng → vẫn lưu được (vd tắt sự kiện)', async () => {
+    const prisma = makePrisma({
+      customerActive: false,
+      branchActive: false,
+      current: {
+        id: 1,
+        name: 'SK',
+        customerId: 100,
+        branchId: 2,
+        transferIds: [50],
+        invoiceIds: [],
+        bankAccountId: null,
+        qrBankCode: null,
+        qrBankName: null,
+        qrAccountNumber: null,
+        qrAccountHolder: null,
+        isActive: true,
+        note: null,
+      },
+    });
+    await expect(
+      new SalesEventsService(prisma as any).update(1, { isActive: false }),
+    ).resolves.toEqual({ id: 1 });
+  });
+});
