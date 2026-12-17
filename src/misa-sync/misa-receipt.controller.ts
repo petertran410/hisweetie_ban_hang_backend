@@ -42,7 +42,11 @@ export class ReceiptListQueryDto {
   @IsOptional() @Matches(DATE) from?: string;
   @IsOptional() @Matches(DATE) to?: string;
   @IsOptional() @IsIn(['SEPAY', 'CASH_FLOW']) source?: 'SEPAY' | 'CASH_FLOW';
-  @IsOptional() @IsString() accountNumber?: string;
+  @IsOptional()
+  @Transform(toArray)
+  @IsArray()
+  @IsString({ each: true })
+  accountNumber?: string[];
   @IsOptional()
   @Transform(toArray)
   @IsArray()
