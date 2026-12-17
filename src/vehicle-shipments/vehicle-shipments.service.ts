@@ -19,6 +19,10 @@ import {
   VehicleShipmentQueryDto,
   CreatePurchaseOrdersFromVehicleDto,
 } from './dto';
+import {
+  CODE_LOCK_TX_OPTIONS,
+  lockDocumentCode,
+} from '../common/document-code-lock.util';
 
 /**
  * Trạng thái phiếu ghép xe (VehicleShipment):
@@ -224,6 +228,9 @@ export class VehicleShipmentsService {
   }
 
   private async generateCode(tx: any): Promise<string> {
+    // Khóa theo transaction để 2 lần tạo phiếu ghép xe cùng lúc không ra trùng
+    // mã (xem document-code-lock.util); khóa giữ tới commit/rollback.
+    await lockDocumentCode(tx, 'vehicleShipments.generateCode');
     const prefix = 'XE';
     const regex = new RegExp(`^${prefix}\\d{6}$`);
     let attempts = 0;
@@ -700,7 +707,7 @@ export class VehicleShipmentsService {
       });
 
       return shipment;
-    });
+    }, CODE_LOCK_TX_OPTIONS);
   }
 
   async update(id: number, dto: UpdateVehicleShipmentDto, userId: number) {
@@ -799,7 +806,7 @@ export class VehicleShipmentsService {
       });
 
       return updated;
-    });
+    }, CODE_LOCK_TX_OPTIONS);
   }
 
   async cancel(id: number, userId: number) {
@@ -964,6 +971,12 @@ export class VehicleShipmentsService {
     const touchedProductIds = new Set<number>();
     const result = await this.prisma.$transaction(
       async (tx) => {
+        // Có phiếu để trống mã → hệ thống tự sinh PN. Lấy khóa mã phiếu nhập ngay
+        // đầu: nếu phiếu trước tự gõ mã thì khóa sẽ bị lấy SAU khi đã ghi tồn
+        // kho của phiếu đó, dễ kẹt với lần tạo phiếu nhập khác đang giữ khóa.
+        if ((dto.sections || []).some((section) => !(section.code || '').trim())) {
+          await lockDocumentCode(tx, 'purchaseOrders.generateCode');
+        }
         const shipment = await tx.vehicleShipment.findUnique({
           where: { id },
           include: { items: true },

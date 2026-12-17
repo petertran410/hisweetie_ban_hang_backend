@@ -34,6 +34,10 @@ import {
 import { LarkProductSyncService } from '../lark-sync/services/lark-product-sync.service';
 import { USER_PUBLIC_SELECT } from '../common/user-select.util';
 import { fillMissingPricesFromCost } from '../common/fill-missing-prices.util';
+import {
+  CODE_LOCK_TX_OPTIONS,
+  lockDocumentCode,
+} from '../common/document-code-lock.util';
 
 @Injectable()
 export class DestructionsService {
@@ -339,7 +343,6 @@ export class DestructionsService {
       throw new NotFoundException(`Branch with ID ${dto.branchId} not found`);
     }
 
-    const code = await this.generateCode();
     const isDraft = dto.isDraft ?? true;
     const status = isDraft ? 1 : 2;
     const destructionDate = isDraft ? null : new Date();
@@ -358,6 +361,8 @@ export class DestructionsService {
 
     const touchedProductIds = new Set<number>();
     const destruction = await this.prisma.$transaction(async (tx) => {
+      // Sinh mã TRONG giao dịch (có khóa) để 2 phiếu lưu cùng lúc không trùng mã.
+      const code = await this.generateCode(tx);
       const created = await tx.destruction.create({
         data: {
           code,
@@ -398,7 +403,7 @@ export class DestructionsService {
       }
 
       return created;
-    });
+    }, CODE_LOCK_TX_OPTIONS);
 
     for (const productId of touchedProductIds) {
       this.larkProductSync.enqueueSync(productId);
@@ -732,10 +737,13 @@ export class DestructionsService {
     };
   }
 
-  private async generateCode(): Promise<string> {
+  private async generateCode(tx: any): Promise<string> {
+    // Khóa theo transaction để 2 lần tạo phiếu xuất hủy cùng lúc không ra trùng
+    // mã (xem document-code-lock.util); khóa giữ tới commit/rollback.
+    await lockDocumentCode(tx, 'destructions.generateCode');
     const prefix = 'XH';
 
-    const lastDestruction = await this.prisma.destruction.findFirst({
+    const lastDestruction = await tx.destruction.findFirst({
       where: { code: { startsWith: `${prefix}` } },
       orderBy: { code: 'desc' },
     });

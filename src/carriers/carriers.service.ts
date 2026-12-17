@@ -7,6 +7,10 @@ import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { CarrierGeocoder } from './carrier-geocoder';
 import type { CarrierDto, CarrierQueryDto } from './dto/carrier.dto';
+import {
+  CODE_LOCK_TX_OPTIONS,
+  lockDocumentCode,
+} from '../common/document-code-lock.util';
 
 export type CarrierRegion = 'SG' | 'HN';
 /** Đầu mã theo vùng của chi nhánh POS: Kho Sài Gòn → CXSG, Kho Hà Nội → CXHN */
@@ -102,28 +106,35 @@ export class CarriersService {
   async create(dto: CarrierDto, userId?: number) {
     const data = this.normalize(dto);
     const region = await this.regionOf(data.branchId);
-    const code =
-      clean(dto.code)?.toUpperCase() ??
-      nextCarrierCode(
-        (
-          await this.prisma.carrier.findMany({
-            where: { code: { startsWith: codePrefix(region) } },
-            select: { code: true },
-          })
-        ).map((c) => c.code),
-        region,
-      );
-    await this.assertCodeFree(code);
+    const userCode = clean(dto.code)?.toUpperCase();
+    if (userCode) await this.assertCodeFree(userCode);
     const coords = await this.geocoder.geocode(data.pickupAddress, region);
-    return this.prisma.carrier.create({
-      data: {
-        ...data,
-        code,
-        ...this.coordData(coords),
-        createdBy: userId ?? null,
-        updatedBy: userId ?? null,
-      },
-    });
+    // Mã tự sinh: tính và lưu trong 1 giao dịch có khóa theo vùng (xem
+    // document-code-lock.util) để 2 lần thêm cùng lúc không ra trùng mã.
+    return this.prisma.$transaction(async (tx) => {
+      let code = userCode;
+      if (!code) {
+        const prefix = codePrefix(region);
+        await lockDocumentCode(tx, `carriers.generateCode:${prefix}`);
+        const existing = await tx.carrier.findMany({
+          where: { code: { startsWith: prefix } },
+          select: { code: true },
+        });
+        code = nextCarrierCode(
+          existing.map((c) => c.code),
+          region,
+        );
+      }
+      return tx.carrier.create({
+        data: {
+          ...data,
+          code,
+          ...this.coordData(coords),
+          createdBy: userId ?? null,
+          updatedBy: userId ?? null,
+        },
+      });
+    }, CODE_LOCK_TX_OPTIONS);
   }
 
   async update(id: number, dto: CarrierDto, userId?: number) {

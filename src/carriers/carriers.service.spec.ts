@@ -35,7 +35,10 @@ function make(
     coords?: object | null;
   } = {},
 ) {
-  const prisma = {
+  const prisma: any = {
+    // Mã tự sinh chạy trong giao dịch có khóa: tx giả = chính prisma giả.
+    $transaction: jest.fn((cb: (tx: unknown) => unknown) => cb(prisma)),
+    $executeRaw: jest.fn().mockResolvedValue(0),
     carrier: {
       findMany: jest
         .fn()
@@ -218,6 +221,25 @@ describe('CarriersService', () => {
       'SG',
     );
     expect(prisma.carrier.create).toHaveBeenCalledTimes(1);
+  });
+
+  it('thêm: mã tự sinh tính trong giao dịch có khóa theo vùng; mã nhập tay không khóa', async () => {
+    const { prisma, svc } = make({ codes: ['CXSG0007'] });
+    await svc.create(dto(), 3);
+    const lock = prisma.$executeRaw.mock.calls[0];
+    expect((lock[0] as string[]).join('?')).toContain('pg_advisory_xact_lock(hashtext(');
+    expect(lock.slice(1)).toEqual(['carriers.generateCode:CXSG']);
+    expect(prisma.$executeRaw.mock.invocationCallOrder[0]).toBeLessThan(
+      prisma.carrier.findMany.mock.invocationCallOrder[0],
+    );
+    expect(prisma.$transaction).toHaveBeenCalledWith(expect.any(Function), {
+      timeout: 30000,
+      maxWait: 10000,
+    });
+
+    const manual = make();
+    await manual.svc.create(dto({ code: 'CX-TAY' }));
+    expect(manual.prisma.$executeRaw).not.toHaveBeenCalled();
   });
 
   it('thêm: chi nhánh Kho Hà Nội → mã CXHN, toạ độ tìm trong Hà Nội; chi nhánh ngoài SG/HN → báo lỗi', async () => {

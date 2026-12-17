@@ -41,6 +41,10 @@ import { buildColdCargoWarning } from '../common/cold-cargo.util';
 import { USER_PUBLIC_SELECT } from '../common/user-select.util';
 import { CARRIER_BRIEF_SELECT } from '../carriers/delivery-choice';
 import { TripPlannerService } from '../vehicle-tracking/planning/trip-planner.service';
+import {
+  CODE_LOCK_TX_OPTIONS,
+  lockDocumentCode,
+} from '../common/document-code-lock.util';
 
 /** Xe hiển thị trên danh sách / chi tiết phiếu loading */
 export const LOADING_VEHICLE_SELECT = {
@@ -445,7 +449,7 @@ export class PackingLoadingsService {
       }
 
       return created;
-    });
+    }, CODE_LOCK_TX_OPTIONS);
 
     for (const productId of touchedProductIds) {
       this.larkProductSync.enqueueSync(productId);
@@ -796,6 +800,10 @@ export class PackingLoadingsService {
   }
 
   private async generateCode(tx: any): Promise<string> {
+    // Mã = số của phiếu mới nhất + 1 → 2 người tạo phiếu cùng lúc sẽ ra trùng
+    // mã (code @unique → 1 bên lỗi). Khóa theo transaction để sinh mã lần
+    // lượt (xem document-code-lock.util); khóa tự nhả khi commit/rollback.
+    await lockDocumentCode(tx, 'packingLoadings.generateCode');
     const lastPackingLoading = await tx.packingLoading.findFirst({
       orderBy: { id: 'desc' },
       select: { code: true },

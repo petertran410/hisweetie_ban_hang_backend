@@ -25,6 +25,10 @@ import {
 } from '../common/supplier-debt.util';
 import { Response } from 'express';
 import * as ExcelJS from 'exceljs';
+import {
+  CODE_LOCK_TX_OPTIONS,
+  lockDocumentCode,
+} from '../common/document-code-lock.util';
 
 @Injectable()
 export class SuppliersService {
@@ -623,7 +627,7 @@ export class SuppliersService {
           },
         },
       });
-    });
+    }, CODE_LOCK_TX_OPTIONS);
   }
 
   async update(id: number, dto: UpdateSupplierDto, userId?: number) {
@@ -775,6 +779,9 @@ export class SuppliersService {
   }
 
   private async generateSafeSupplierCode(tx: any): Promise<string> {
+    // Khóa theo transaction để 2 lần tạo nhà cung cấp cùng lúc không ra trùng
+    // mã (xem document-code-lock.util); khóa giữ tới commit/rollback.
+    await lockDocumentCode(tx, 'suppliers.generateCode');
     const prefix = 'NCC';
     const regex = new RegExp(`^${prefix}\\d{6}$`);
     let attempts = 0;

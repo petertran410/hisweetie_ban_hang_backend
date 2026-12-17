@@ -769,6 +769,9 @@ describe('CashFlowsService approval cashflows', () => {
   it('preserves transfer method for an internal receipt transfer', async () => {
     const created: any[] = [];
     const tx = {
+      // Khóa + truy vấn số lớn nhất khi sinh mã phiếu (cash-flow-code.util).
+      $executeRaw: jest.fn().mockResolvedValue(0),
+      $queryRaw: jest.fn().mockResolvedValue([]),
       approvalRequest: {
         findUnique: jest.fn().mockResolvedValue({
           id: 41,
@@ -782,6 +785,7 @@ describe('CashFlowsService approval cashflows', () => {
       cashFlow: {
         findMany: jest.fn().mockResolvedValue([]),
         findFirst: jest.fn().mockResolvedValue(null),
+        findUnique: jest.fn().mockResolvedValue(null),
         create: jest.fn().mockImplementation(({ data }: any) => {
           const cashFlow = { id: created.length + 1, ...data };
           created.push(cashFlow);
@@ -840,6 +844,8 @@ describe('CashFlowsService.createCustomerPayment', () => {
       2: { id: 2, name: 'Khách con', contactNumber: null, addresses: [] },
     };
     const tx = {
+      // Khóa mã phiếu thu/chi đầu giao dịch (cash-flow-code.util).
+      $executeRaw: jest.fn().mockResolvedValue(0),
       $queryRaw: jest.fn().mockResolvedValue([]),
       customer: {
         findUnique: jest
@@ -878,6 +884,7 @@ describe('CashFlowsService.createCustomerPayment', () => {
       cashFlow: {
         findMany: jest.fn().mockResolvedValue([]),
         findFirst: jest.fn().mockResolvedValue(null),
+        findUnique: jest.fn().mockResolvedValue(null),
         create: jest
           .fn()
           .mockImplementation(

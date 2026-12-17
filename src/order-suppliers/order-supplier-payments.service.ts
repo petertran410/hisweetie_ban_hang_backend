@@ -8,6 +8,8 @@ import {
   renderAuditMessage,
 } from '../audit-logs/audit-templates';
 import { recalcSupplierDebt } from '../common/supplier-debt.util';
+import { lockSupplierPaymentCodes } from '../cashflows/cash-flow-code.util';
+import { CODE_LOCK_TX_OPTIONS } from '../common/document-code-lock.util';
 
 @Injectable()
 export class OrderSupplierPaymentsService {
@@ -186,7 +188,7 @@ export class OrderSupplierPaymentsService {
         payment,
         cashFlow,
       };
-    });
+    }, CODE_LOCK_TX_OPTIONS);
   }
 
   async findAllByOrderSupplier(
@@ -381,6 +383,9 @@ export class OrderSupplierPaymentsService {
   }
 
   private async generatePaymentCode(tx: any): Promise<string> {
+    // Khóa chung mã thanh toán NCC (PCPN/PCPDN, xem cash-flow-code.util):
+    // sinh mã lần lượt, khóa giữ tới commit/rollback.
+    await lockSupplierPaymentCodes(tx);
     const prefix = 'PCPDN';
     const regex = new RegExp(`^${prefix}\\d{6}$`);
     let attempts = 0;

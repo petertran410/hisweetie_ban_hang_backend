@@ -36,6 +36,9 @@ describe('ProductQualityLarkService (Unit)', () => {
           { id: 1, name: 'Kho Sài Gòn' },
         ]),
       },
+      // Phiếu mới sinh mã trong giao dịch có khóa: tx giả = chính prisma giả.
+      $transaction: jest.fn((cb) => cb(mockPrisma)),
+      $executeRaw: jest.fn().mockResolvedValue(0),
       productQualityTicket: {
         findFirst: jest.fn(),
         findUnique: jest.fn(),

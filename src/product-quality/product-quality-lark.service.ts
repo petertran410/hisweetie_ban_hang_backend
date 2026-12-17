@@ -4,8 +4,12 @@ import * as https from 'https';
 import { PrismaService } from '../prisma/prisma.service';
 import { UploadService } from '../upload/upload.service';
 import { AuditLogsService } from '../audit-logs/audit-logs.service';
-import { QUALITY_STATUS, CODE_PREFIX } from './product-quality.service';
+import {
+  QUALITY_STATUS,
+  nextProductQualityCode,
+} from './product-quality.service';
 import { LarkImportDto } from './dto/lark-import.dto';
+import { CODE_LOCK_TX_OPTIONS } from '../common/document-code-lock.util';
 
 interface LarkAttachmentItem {
   file_token: string;
@@ -376,18 +380,6 @@ export class ProductQualityLarkService {
       branchByName.set(b.name.trim().toLowerCase(), b);
     }
 
-    // Lấy số thứ tự phiếu tiếp theo
-    const last = await this.prisma.productQualityTicket.findFirst({
-      where: { code: { startsWith: CODE_PREFIX } },
-      orderBy: { id: 'desc' },
-      select: { code: true },
-    });
-    let nextNum = 1;
-    if (last) {
-      const parsed = parseInt(last.code.replace(CODE_PREFIX, ''), 10);
-      if (!isNaN(parsed)) nextNum = parsed + 1;
-    }
-
     let matchedCustomers = 0;
     let matchedProducts = 0;
     let matchedInvoices = 0;
@@ -597,46 +589,50 @@ export class ProductQualityLarkService {
             updatedCount++;
           } else {
             // Tạo mới ticket
-            const ticketCode = `${CODE_PREFIX}${String(nextNum++).padStart(6, '0')}`;
-            const created = await this.prisma.productQualityTicket.create({
-              data: {
-                code: ticketCode,
-                legacyCode: item.legacyCode,
-                sourceRecordId: item.sourceRecordId,
-                branchId: item.branchId,
-                branchName: item.branchName,
-                customerId: item.customerId,
-                customerCode: item.customerCode,
-                customerName: item.customerName,
-                productId: item.productId,
-                productCode: item.productCode,
-                productName: item.productName,
-                unit: item.unit,
-                sourceType: item.sourceType,
-                quantity: item.quantity,
-                expiryDate: item.expiryDate,
-                reason: item.reason,
-                initialClassification: item.initialClassification,
-                feedbackType: item.feedbackType,
-                severity: item.severity,
-                responsibilities: item.responsibilities,
-                factoryName: item.factoryName,
-                note: item.note,
-                invoiceId: item.invoiceId,
-                invoiceCode: item.invoiceCode,
-                decisionMakerId: item.decisionMakerId,
-                decisionMakerName: item.decisionMakerName,
-                handlingDirection: item.handlingDirection,
-                assignedDepartments: item.assignedDepartments,
-                status: item.status || QUALITY_STATUS.NEW,
-                isCompleted: item.isCompleted,
-                handledAt: item.handledAt,
-                dueAt: item.dueAt,
-                completedAt: item.completedAt,
-                createdById: userId,
-                createdAt: item.createdAt,
-              },
-            });
+            // Sinh mã trong giao dịch (có khóa) → không trùng với phiếu tạo tay /
+            // nhập file đang chạy cùng lúc.
+            const created = await this.prisma.$transaction(async (tx) => {
+              const ticketCode = await nextProductQualityCode(tx);
+              return tx.productQualityTicket.create({
+                data: {
+                  code: ticketCode,
+                  legacyCode: item.legacyCode,
+                  sourceRecordId: item.sourceRecordId,
+                  branchId: item.branchId,
+                  branchName: item.branchName,
+                  customerId: item.customerId,
+                  customerCode: item.customerCode,
+                  customerName: item.customerName,
+                  productId: item.productId,
+                  productCode: item.productCode,
+                  productName: item.productName,
+                  unit: item.unit,
+                  sourceType: item.sourceType,
+                  quantity: item.quantity,
+                  expiryDate: item.expiryDate,
+                  reason: item.reason,
+                  initialClassification: item.initialClassification,
+                  feedbackType: item.feedbackType,
+                  severity: item.severity,
+                  responsibilities: item.responsibilities,
+                  factoryName: item.factoryName,
+                  note: item.note,
+                  invoiceId: item.invoiceId,
+                  invoiceCode: item.invoiceCode,
+                  decisionMakerId: item.decisionMakerId,
+                  decisionMakerName: item.decisionMakerName,
+                  handlingDirection: item.handlingDirection,
+                  assignedDepartments: item.assignedDepartments,
+                  status: item.status || QUALITY_STATUS.NEW,
+                  isCompleted: item.isCompleted,
+                  handledAt: item.handledAt,
+                  dueAt: item.dueAt,
+                  completedAt: item.completedAt,
+                  createdById: userId,
+                  createdAt: item.createdAt,
+                },
+              });
+            }, CODE_LOCK_TX_OPTIONS);
             savedTicketId = created.id;
             importedCount++;
           }

@@ -53,6 +53,10 @@ import { buildDeliveryPushes } from '../push/delivery-push.util';
 import { LarkLoadingPackagesNotificationService } from '../lark-sync/services/lark-loading-packages-notification.service';
 import { TripTrackerService } from '../vehicle-tracking/tracker/trip-tracker.service';
 import type { PackingSlipForNotify } from '../n8n-notify/n8n-notify.service';
+import {
+  CODE_LOCK_TX_OPTIONS,
+  lockDocumentCode,
+} from '../common/document-code-lock.util';
 
 /**
  * Dòng chứng từ của báo đơn (hoá đơn + phiếu ký gửi) kèm số kiện từng chứng từ.
@@ -449,7 +453,7 @@ export class PackingSlipsService {
       );
 
       return created;
-    });
+    }, CODE_LOCK_TX_OPTIONS);
 
     // Tracking: đánh dấu điểm dừng của chuyến đã giao (không chờ, không ném lỗi)
     void this.tripTracker.onDelivered(
@@ -1081,6 +1085,10 @@ export class PackingSlipsService {
   }
 
   private async generateCode(tx: any): Promise<string> {
+    // Mã = số của phiếu mới nhất + 1 → 2 người tạo phiếu cùng lúc sẽ ra trùng
+    // mã (code @unique → 1 bên lỗi). Khóa theo transaction để sinh mã lần
+    // lượt (xem document-code-lock.util); khóa tự nhả khi commit/rollback.
+    await lockDocumentCode(tx, 'packingSlips.generateCode');
     const lastPackingSlip = await tx.packingSlip.findFirst({
       orderBy: { id: 'desc' },
       select: { code: true },

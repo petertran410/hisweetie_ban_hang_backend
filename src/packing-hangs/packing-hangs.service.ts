@@ -33,6 +33,10 @@ import { assertCanDeliverForCustomers } from '../common/debt-delivery.util';
 import { resolveActivePackingInvoiceIds } from '../common/packing-invoice-target.util';
 import { buildColdCargoWarning } from '../common/cold-cargo.util';
 import { USER_PUBLIC_SELECT } from '../common/user-select.util';
+import {
+  CODE_LOCK_TX_OPTIONS,
+  lockDocumentCode,
+} from '../common/document-code-lock.util';
 
 @Injectable()
 export class PackingHangsService {
@@ -358,7 +362,7 @@ export class PackingHangsService {
       });
 
       return created;
-    });
+    }, CODE_LOCK_TX_OPTIONS);
 
     for (const productId of touchedProductIds) {
       this.larkProductSync.enqueueSync(productId);
@@ -547,6 +551,10 @@ export class PackingHangsService {
   }
 
   private async generateCode(tx: any): Promise<string> {
+    // Mã = số của phiếu mới nhất + 1 → 2 người tạo phiếu cùng lúc sẽ ra trùng
+    // mã (code @unique → 1 bên lỗi). Khóa theo transaction để sinh mã lần
+    // lượt (xem document-code-lock.util); khóa tự nhả khi commit/rollback.
+    await lockDocumentCode(tx, 'packingHangs.generateCode');
     const lastPackingHang = await tx.packingHang.findFirst({
       orderBy: { id: 'desc' },
       select: { code: true },

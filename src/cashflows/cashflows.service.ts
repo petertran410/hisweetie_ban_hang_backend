@@ -30,6 +30,14 @@ import { SUPPLIER_DEBT_PO_WHERE } from 'src/common/supplier-debt.util';
 import { Response } from 'express';
 import * as ExcelJS from 'exceljs';
 import { PayablesService } from '../manufacturers/payables.service';
+import {
+  firstFreeCashFlowCode,
+  latestCashFlowCodeNumber,
+  lockCashFlowCodes,
+  lockSupplierPaymentCodes,
+  maxCashFlowCodeNumber,
+} from './cash-flow-code.util';
+import { CODE_LOCK_TX_OPTIONS } from '../common/document-code-lock.util';
 
 const CASH_FLOW_LIST_SELECT = {
   id: true,
@@ -626,7 +634,7 @@ export class CashFlowsService {
         collectionBranchName: cashFlow.collectionBranch?.name,
         creatorName: cashFlow.creator?.name,
       };
-    });
+    }, CODE_LOCK_TX_OPTIONS);
   }
 
   async createApprovalCashFlow(
@@ -642,6 +650,9 @@ export class CashFlowsService {
     userId: number,
   ) {
     return this.prisma.$transaction(async (tx) => {
+      // Khóa mã phiếu thu/chi TRƯỚC mọi khóa/ghi khác trong giao dịch này
+      // (xem cash-flow-code.util) để không có 2 giao dịch chờ nhau.
+      await lockCashFlowCodes(tx);
       const request = await tx.approvalRequest.findUnique({
         where: { id: params.approvalRequestId },
         select: {
@@ -720,7 +731,7 @@ export class CashFlowsService {
         });
         throw error;
       }
-    });
+    }, CODE_LOCK_TX_OPTIONS);
   }
 
   async createApprovalTransferCashFlows(
@@ -736,6 +747,9 @@ export class CashFlowsService {
     userId: number,
   ) {
     return this.prisma.$transaction(async (tx) => {
+      // Khóa mã phiếu thu/chi TRƯỚC mọi khóa/ghi khác trong giao dịch này
+      // (xem cash-flow-code.util) để không có 2 giao dịch chờ nhau.
+      await lockCashFlowCodes(tx);
       const request = await tx.approvalRequest.findUnique({
         where: { id: params.approvalRequestId },
         select: {
@@ -841,7 +855,7 @@ export class CashFlowsService {
         });
         throw error;
       }
-    });
+    }, CODE_LOCK_TX_OPTIONS);
   }
 
   async createInternalFinanceCashFlow(
@@ -857,8 +871,10 @@ export class CashFlowsService {
     },
     userId: number,
   ) {
-    return this.prisma.$transaction((tx) =>
-      this.createInternalFinanceCashFlowInTransaction(tx, params, userId),
+    return this.prisma.$transaction(
+      (tx) =>
+        this.createInternalFinanceCashFlowInTransaction(tx, params, userId),
+      CODE_LOCK_TX_OPTIONS,
     );
   }
 
@@ -876,6 +892,9 @@ export class CashFlowsService {
     },
     userId: number,
   ) {
+    // Khóa mã phiếu thu/chi trước khi "giữ chỗ" phiếu tài chính bên dưới
+    // (xem cash-flow-code.util) để không có 2 giao dịch chờ nhau.
+    await lockCashFlowCodes(tx);
     const entry = await tx.internalFinanceEntry.findUnique({
       where: { id: params.entryId },
       include: {
@@ -2393,7 +2412,7 @@ export class CashFlowsService {
         },
       });
       return { cashFlow };
-    });
+    }, CODE_LOCK_TX_OPTIONS);
   }
 
   private async generateManualCode(
@@ -2425,53 +2444,17 @@ export class CashFlowsService {
       }
     }
 
-    const regex = new RegExp(`^${prefix}\\d{6}$`);
-    let attempts = 0;
-    const maxAttempts = 10;
-
-    while (attempts < maxAttempts) {
-      const allCashFlows = await tx.cashFlow.findMany({
-        where: {
-          code: {
-            startsWith: prefix,
-          },
-          isReceipt,
-        },
-        select: {
-          code: true,
-        },
-        orderBy: {
-          id: 'desc',
-        },
-      });
-
-      const validCodes = allCashFlows
-        .map((cf: any) => cf.code)
-        .filter((code: string) => regex.test(code));
-
-      let nextNumber = 1;
-      if (validCodes.length > 0) {
-        const lastCode = validCodes[0];
-        const match = lastCode.match(/\d+$/);
-        if (match) {
-          nextNumber = parseInt(match[0]) + 1;
-        }
-      }
-
-      const code = `${prefix}${String(nextNumber).padStart(6, '0')}`;
-
-      const exists = await tx.cashFlow.findFirst({
-        where: { code },
-      });
-
-      if (!exists) {
-        return code;
-      }
-
-      attempts++;
-    }
-
-    throw new Error('Không thể tạo mã phiếu thu/chi duy nhất');
+    // Khóa chung mọi mã phiếu thu/chi (xem cash-flow-code.util) rồi lấy số
+    // của phiếu mới tạo nhất + 1 — giữ cách đánh số cũ, nhưng bằng 1 truy vấn
+    // thay vì tải mọi mã về JS.
+    await lockCashFlowCodes(tx);
+    const latest = await latestCashFlowCodeNumber(tx, prefix, isReceipt);
+    return firstFreeCashFlowCode(
+      tx,
+      prefix,
+      latest + 1,
+      'Không thể tạo mã phiếu thu/chi duy nhất',
+    );
   }
 
   async getOpeningBalance(filters: any) {
@@ -2535,6 +2518,9 @@ export class CashFlowsService {
 
   async createCustomerPayment(dto: CreateCustomerPaymentDto, userId: number) {
     return this.prisma.$transaction(async (tx) => {
+      // Khóa mã phiếu thu/chi TRƯỚC mọi khóa/ghi khác trong giao dịch này
+      // (xem cash-flow-code.util) để không có 2 giao dịch chờ nhau.
+      await lockCashFlowCodes(tx);
       const customer = await tx.customer.findUnique({
         where: { id: dto.customerId },
         select: {
@@ -3010,7 +2996,7 @@ export class CashFlowsService {
         cashFlow: cashFlows[0] || null,
         invoicePayments,
       };
-    });
+    }, CODE_LOCK_TX_OPTIONS);
   }
 
   /**
@@ -3040,6 +3026,12 @@ export class CashFlowsService {
       }, userId);
     }
     return this.prisma.$transaction(async (tx) => {
+      // Khóa mã phiếu thu/chi TRƯỚC mọi khóa/ghi khác trong giao dịch này
+      // (xem cash-flow-code.util) để không có 2 giao dịch chờ nhau.
+      await lockCashFlowCodes(tx);
+      // Mã PCPN (generatePCPNCodeBulk) sinh sau khi khóa dòng NCC → lấy khóa
+      // mã thanh toán NCC ngay đây, đúng thứ tự trong cash-flow-code.util.
+      await lockSupplierPaymentCodes(tx);
       await tx.$queryRaw`SELECT id FROM suppliers WHERE id = ${dto.supplierId} FOR UPDATE`;
       if (dto.debtOffsets?.length) {
         const available = (await this.payables!.summary(tx, 'S', dto.supplierId)).availableCredit;
@@ -3530,7 +3522,7 @@ export class CashFlowsService {
       }
 
       return { cashFlow, paymentCount: createdPaymentIds.length };
-    });
+    }, CODE_LOCK_TX_OPTIONS);
   }
 
   /**
@@ -3539,6 +3531,9 @@ export class CashFlowsService {
    * cashflows.service để tránh circular import.
    */
   private async generatePCPNCodeBulk(tx: any): Promise<string> {
+    // Khóa chung mã thanh toán NCC (PCPN/PCPDN, xem cash-flow-code.util):
+    // sinh mã lần lượt, khóa giữ tới commit/rollback.
+    await lockSupplierPaymentCodes(tx);
     const prefix = 'PCPN';
     const regex = new RegExp(`^${prefix}\\d{6}$`);
     let attempts = 0;
@@ -3615,32 +3610,15 @@ export class CashFlowsService {
     tx: any,
   ): Promise<string> {
     const prefix = isReceipt ? 'TT' : 'PC';
-    const regex = new RegExp(`^${prefix}\\d{6}$`);
-
-    const allCashFlows = await tx.cashFlow.findMany({
-      where: {
-        code: { startsWith: prefix },
-        isReceipt,
-      },
-      select: { code: true },
-    });
-
-    const numbers = allCashFlows
-      .map((cf: any) => cf.code)
-      .filter((code: string) => regex.test(code))
-      .map((code: string) => parseInt(code.replace(prefix, ''), 10));
-
-    const maxNumber = numbers.length > 0 ? Math.max(...numbers) : 0;
-    const nextNumber = maxNumber + 1;
-    const code = `${prefix}${String(nextNumber).padStart(6, '0')}`;
-
-    // Safety check
-    const exists = await tx.cashFlow.findFirst({ where: { code } });
-    if (exists) {
-      throw new Error('Không thể tạo mã phiếu thu/chi duy nhất');
-    }
-
-    return code;
+    // Khóa chung mọi mã phiếu thu/chi; số lớn nhất + 1 như trước.
+    await lockCashFlowCodes(tx);
+    const maxNumber = await maxCashFlowCodeNumber(tx, prefix, isReceipt);
+    return firstFreeCashFlowCode(
+      tx,
+      prefix,
+      maxNumber + 1,
+      'Không thể tạo mã phiếu thu/chi duy nhất',
+    );
   }
 
   private buildCashFlowSnapshot(cashFlow: any) {

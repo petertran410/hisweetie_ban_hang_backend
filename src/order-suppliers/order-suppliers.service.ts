@@ -23,6 +23,11 @@ import {
 import { recalcSupplierDebt } from '../common/supplier-debt.util';
 import { buildChanges, buildItemChanges } from '../audit-logs/audit-diff.utils';
 import { USER_PUBLIC_SELECT } from '../common/user-select.util';
+import { lockSupplierPaymentCodes } from '../cashflows/cash-flow-code.util';
+import {
+  CODE_LOCK_TX_OPTIONS,
+  lockDocumentCode,
+} from '../common/document-code-lock.util';
 
 /**
  * Bảng nhãn status của OrderSupplier (PDN). Đối xứng `getStatusLabel` của
@@ -1117,6 +1122,11 @@ export class OrderSuppliersService {
 
   async create(dto: CreateOrderSupplierDto, userId: number) {
     return this.prisma.$transaction(async (tx) => {
+      // Có thanh toán → lấy khóa mã thanh toán NCC ngay đầu, trước khi ghi
+      // phiếu/khóa dòng NCC (thứ tự trong cash-flow-code.util).
+      if (dto.paymentAmount && dto.paymentAmount > 0) {
+        await lockSupplierPaymentCodes(tx);
+      }
       await this.assertFactoriesBelongToSupplier(tx, dto.supplierId, dto.items);
       // Cho phép user tự điền mã (đối xứng `productions.service.ts:141`).
       // Trim + check duplicate; nếu trống/không hợp lệ thì auto-generate.
@@ -1367,11 +1377,16 @@ export class OrderSuppliersService {
       });
 
       return orderSupplier;
-    });
+    }, CODE_LOCK_TX_OPTIONS);
   }
 
   async update(id: number, dto: UpdateOrderSupplierDto, userId: number) {
     return this.prisma.$transaction(async (tx) => {
+      // Có thanh toán → lấy khóa mã thanh toán NCC ngay đầu, trước khi ghi
+      // phiếu/khóa dòng NCC (thứ tự trong cash-flow-code.util).
+      if (dto.paymentAmount && dto.paymentAmount > 0) {
+        await lockSupplierPaymentCodes(tx);
+      }
       const existing = await tx.orderSupplier.findUnique({
         where: { id },
         include: {
@@ -1784,7 +1799,7 @@ export class OrderSuppliersService {
       });
 
       return updatedOrderSupplier;
-    });
+    }, CODE_LOCK_TX_OPTIONS);
   }
 
   /**
@@ -2350,6 +2365,9 @@ export class OrderSuppliersService {
   }
 
   private async generateSafeOrderSupplierCode(tx?: any): Promise<string> {
+    // Khóa theo transaction để 2 lần tạo phiếu đặt hàng nhập cùng lúc không ra
+    // trùng mã (xem document-code-lock.util); khóa giữ tới commit/rollback.
+    if (tx) await lockDocumentCode(tx, 'orderSuppliers.generateCode');
     const prefix = 'PDN';
     const regex = new RegExp(`^${prefix}\\d{6}$`);
     let attempts = 0;
@@ -2398,6 +2416,9 @@ export class OrderSuppliersService {
   }
 
   private async generatePaymentCode(tx: any): Promise<string> {
+    // Khóa chung mã thanh toán NCC (PCPN/PCPDN, xem cash-flow-code.util):
+    // sinh mã lần lượt, khóa giữ tới commit/rollback.
+    await lockSupplierPaymentCodes(tx);
     const prefix = 'PCPDN';
     const regex = new RegExp(`^${prefix}\\d{6}$`);
     let attempts = 0;

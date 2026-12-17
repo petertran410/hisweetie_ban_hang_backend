@@ -40,6 +40,11 @@ import {
   buildInventoryLogBase,
 } from 'src/common/inventory-log.util';
 import { fillMissingPricesFromCost } from '../common/fill-missing-prices.util';
+import { lockSupplierPaymentCodes } from '../cashflows/cash-flow-code.util';
+import {
+  CODE_LOCK_TX_OPTIONS,
+  lockDocumentCode,
+} from '../common/document-code-lock.util';
 
 @Injectable()
 export class PurchaseOrdersService {
@@ -53,6 +58,7 @@ export class PurchaseOrdersService {
     const touchedProductIds = new Set<number>();
     const result = await this.prisma.$transaction((tx) =>
       this.createTx(tx, dto, userId, touchedProductIds),
+      CODE_LOCK_TX_OPTIONS,
     );
     this.enqueueLarkSync(touchedProductIds);
     return result;
@@ -76,6 +82,11 @@ export class PurchaseOrdersService {
     userId: number,
     touchedProductIds: Set<number> = new Set<number>(),
   ) {
+    // Có thanh toán (PCPN) → lấy khóa mã thanh toán NCC ngay đầu, trước khi
+    // ghi phiếu nhập tham chiếu NCC (thứ tự trong cash-flow-code.util).
+    if (Number(dto.paidAmount || 0) > 0 && !dto.isDraft) {
+      await lockSupplierPaymentCodes(tx);
+    }
     // PN nhận thành phẩm từ phiếu Gửi sản xuất: đúng NCC, kho, 1 dòng.
     if (dto.productionId) {
       if (dto.orderSupplierId) {
@@ -476,6 +487,7 @@ export class PurchaseOrdersService {
         undefined,
         touchedProductIds,
       ),
+      CODE_LOCK_TX_OPTIONS,
     );
 
     for (const productId of touchedProductIds) {
@@ -501,6 +513,14 @@ export class PurchaseOrdersService {
     vehicleShipmentId?: number,
     touchedProductIds?: Set<number>,
   ) {
+    // Có thanh toán thêm (PCPN) → lấy khóa mã thanh toán NCC ngay đầu, trước
+    // khi ghi phiếu nhập tham chiếu NCC (thứ tự trong cash-flow-code.util).
+    const paysNow =
+      Number(dto.additionalPayment || 0) > 0 ||
+      (dto.payments || []).some((p: any) => Number(p.amount || 0) > 0);
+    if (paysNow && !dto.isDraft) {
+      await lockSupplierPaymentCodes(tx);
+    }
     const orderSupplier = await tx.orderSupplier.findUnique({
       where: { id: orderSupplierId },
       include: {
@@ -1404,6 +1424,12 @@ export class PurchaseOrdersService {
   async update(id: number, dto: UpdatePurchaseOrderDto, userId: number) {
     const touchedProductIds = new Set<number>();
     const result = await this.prisma.$transaction(async (tx) => {
+      // Xóa trống mã → tự sinh lại PN (resolvePurchaseOrderCode): lấy khóa mã
+      // trước khi khóa dòng NCC, vì phiếu nhập mới (đang giữ khóa mã) cũng cần
+      // tham chiếu dòng NCC đó.
+      if (dto.code !== undefined && !String(dto.code).trim()) {
+        await lockDocumentCode(tx, 'purchaseOrders.generateCode');
+      }
       await lockPurchaseOrderAccount(tx, id);
       await assertNoManagedPayable(tx, 'purchase_order', id);
       const existing = await tx.purchaseOrder.findUnique({
@@ -2088,7 +2114,7 @@ export class PurchaseOrdersService {
           surcharges: true,
         },
       });
-    });
+    }, CODE_LOCK_TX_OPTIONS);
 
     for (const productId of touchedProductIds) {
       this.larkProductSync.enqueueSync(productId);
@@ -2756,6 +2782,9 @@ export class PurchaseOrdersService {
    * khi PO được tạo với paidAmount > 0. Mirror với purchase-order-payments.service.
    */
   private async generatePCPNCode(tx: any): Promise<string> {
+    // Khóa chung mã thanh toán NCC (PCPN/PCPDN, xem cash-flow-code.util):
+    // sinh mã lần lượt, khóa giữ tới commit/rollback.
+    await lockSupplierPaymentCodes(tx);
     const prefix = 'PCPN';
     const regex = new RegExp(`^${prefix}\\d{6}$`);
     let attempts = 0;
@@ -2835,6 +2864,9 @@ export class PurchaseOrdersService {
   }
 
   private async generateSafePurchaseOrderCode(tx: any): Promise<string> {
+    // Khóa theo transaction để 2 lần tạo phiếu nhập cùng lúc không ra trùng
+    // mã (xem document-code-lock.util); khóa giữ tới commit/rollback.
+    await lockDocumentCode(tx, 'purchaseOrders.generateCode');
     const prefix = 'PN';
     const regex = new RegExp(`^${prefix}\\d{6}$`);
     let attempts = 0;

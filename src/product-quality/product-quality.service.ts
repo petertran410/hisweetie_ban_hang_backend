@@ -30,6 +30,10 @@ import {
   LarkImportDto,
 } from './dto';
 import { Prisma } from '@prisma/client';
+import {
+  CODE_LOCK_TX_OPTIONS,
+  lockDocumentCode,
+} from '../common/document-code-lock.util';
 
 export const QUALITY_STATUS = {
   NEW: 'NEW',
@@ -55,6 +59,25 @@ export const QUALITY_DEPARTMENTS = [
 ] as const;
 
 export const CODE_PREFIX = 'CLSP';
+
+/**
+ * Mã phiếu chất lượng: số của phiếu CLSP mới nhất (theo id) + 1, có khóa theo
+ * transaction (xem document-code-lock.util). Dùng chung cho tạo tay, nhập file
+ * và đồng bộ Lark để các luồng chạy cùng lúc không ra trùng mã.
+ */
+export async function nextProductQualityCode(tx: any): Promise<string> {
+  await lockDocumentCode(tx, 'productQuality.generateCode');
+  const last = await tx.productQualityTicket.findFirst({
+    where: { code: { startsWith: CODE_PREFIX } },
+    orderBy: { id: 'desc' },
+    select: { code: true },
+  });
+
+  if (!last) return `${CODE_PREFIX}000001`;
+  const numericPart = parseInt(last.code.replace(CODE_PREFIX, ''), 10);
+  const next = isNaN(numericPart) ? 1 : numericPart + 1;
+  return `${CODE_PREFIX}${next.toString().padStart(6, '0')}`;
+}
 
 const INCLUDE_FULL = {
   branch: { select: { id: true, name: true, code: true } },
@@ -98,17 +121,8 @@ export class ProductQualityService {
   /**
    * Sinh mã phiếu theo quy tắc CLSP000001
    */
-  async generateCode(): Promise<string> {
-    const last = await this.prisma.productQualityTicket.findFirst({
-      where: { code: { startsWith: CODE_PREFIX } },
-      orderBy: { id: 'desc' },
-      select: { code: true },
-    });
-
-    if (!last) return `${CODE_PREFIX}000001`;
-    const numericPart = parseInt(last.code.replace(CODE_PREFIX, ''), 10);
-    const next = isNaN(numericPart) ? 1 : numericPart + 1;
-    return `${CODE_PREFIX}${next.toString().padStart(6, '0')}`;
+  async generateCode(tx: any): Promise<string> {
+    return nextProductQualityCode(tx);
   }
 
   /**
@@ -410,7 +424,6 @@ export class ProductQualityService {
   }
 
   async create(dto: CreateProductQualityTicketDto, userId: number, branchIdFromReq?: number) {
-    const code = await this.generateCode();
     const branchId = dto.branchId || branchIdFromReq;
 
     let branchName: string | undefined;
@@ -496,6 +509,8 @@ export class ProductQualityService {
 
     // Tạo ticket cùng các task và attachments ban đầu
     const ticket = await this.prisma.$transaction(async (tx) => {
+      // Sinh mã TRONG giao dịch (có khóa) để 2 phiếu lưu cùng lúc không trùng mã.
+      const code = await this.generateCode(tx);
       const created = await tx.productQualityTicket.create({
         data: {
           code,
@@ -565,7 +580,7 @@ export class ProductQualityService {
       }
 
       return created;
-    });
+    }, CODE_LOCK_TX_OPTIONS);
 
     // Lưu liên kết nhiều-nhiều hóa đơn bán hàng (chịu lỗi nếu bảng chưa được tạo).
     if (relatedInvoices.length > 0) {

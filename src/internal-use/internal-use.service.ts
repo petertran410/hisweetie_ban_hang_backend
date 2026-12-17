@@ -36,6 +36,10 @@ import {
 } from '../common/inventory-log.util';
 import { LarkProductSyncService } from '../lark-sync/services/lark-product-sync.service';
 import { USER_PUBLIC_SELECT } from '../common/user-select.util';
+import {
+  CODE_LOCK_TX_OPTIONS,
+  lockDocumentCode,
+} from '../common/document-code-lock.util';
 
 const SUPER_ADMIN_ROLE = 'Super Admin';
 const COMPLETE_PERMISSION = 'internal-use:complete';
@@ -471,7 +475,6 @@ export class InternalUseService {
       });
     }
 
-    const code = await this.resolveCode(dto.code);
     const status = isDraft ? 1 : 2;
     const transDate = isDraft ? null : new Date();
 
@@ -490,6 +493,8 @@ export class InternalUseService {
     const touchedProductIds = new Set<number>();
 
     const internalUse = await this.prisma.$transaction(async (tx) => {
+      // Sinh mã TRONG giao dịch (có khóa) để 2 phiếu lưu cùng lúc không trùng mã.
+      const code = await this.resolveCode(tx, dto.code);
       const created = await tx.internalUse.create({
         data: {
           code,
@@ -531,7 +536,7 @@ export class InternalUseService {
       }
 
       return created;
-    });
+    }, CODE_LOCK_TX_OPTIONS);
 
     for (const productId of touchedProductIds) {
       this.larkProductSync.enqueueSync(productId);
@@ -1074,10 +1079,13 @@ export class InternalUseService {
     );
   }
 
-  private async resolveCode(inputCode?: string): Promise<string> {
+  private async resolveCode(
+    tx: any,
+    inputCode?: string,
+  ): Promise<string> {
     const code = inputCode?.trim();
     if (code) {
-      const existing = await this.prisma.internalUse.findUnique({
+      const existing = await tx.internalUse.findUnique({
         where: { code },
       });
       if (existing) {
@@ -1085,13 +1093,16 @@ export class InternalUseService {
       }
       return code;
     }
-    return this.generateCode();
+    return this.generateCode(tx);
   }
 
-  private async generateCode(): Promise<string> {
+  private async generateCode(tx: any): Promise<string> {
+    // Khóa theo transaction để 2 lần tạo phiếu xuất dùng nội bộ cùng lúc không ra trùng
+    // mã (xem document-code-lock.util); khóa giữ tới commit/rollback.
+    await lockDocumentCode(tx, 'internalUses.generateCode');
     const prefix = 'XDNB';
 
-    const last = await this.prisma.internalUse.findFirst({
+    const last = await tx.internalUse.findFirst({
       where: { code: { startsWith: `${prefix}` } },
       orderBy: { code: 'desc' },
     });

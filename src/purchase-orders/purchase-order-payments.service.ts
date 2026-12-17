@@ -8,6 +8,8 @@ import {
 import { AuditLogsService } from '../audit-logs/audit-logs.service';
 import { recalcSupplierDebt } from '../common/supplier-debt.util';
 import { lockPurchaseOrderAccount } from '../common/payable-guard.util';
+import { lockSupplierPaymentCodes } from '../cashflows/cash-flow-code.util';
+import { CODE_LOCK_TX_OPTIONS } from '../common/document-code-lock.util';
 
 export class CreatePurchaseOrderPaymentDto {
   purchaseOrderId: number;
@@ -29,6 +31,9 @@ export class PurchaseOrderPaymentsService {
 
   async create(dto: CreatePurchaseOrderPaymentDto, userId: number) {
     return this.prisma.$transaction(async (tx) => {
+      // Mã PCPN sinh sau khi khóa dòng NCC → lấy khóa mã thanh toán NCC trước
+      // (thứ tự trong cash-flow-code.util).
+      await lockSupplierPaymentCodes(tx);
       await lockPurchaseOrderAccount(tx, dto.purchaseOrderId);
       const purchaseOrder = await tx.purchaseOrder.findUnique({
         where: { id: dto.purchaseOrderId },
@@ -196,7 +201,7 @@ export class PurchaseOrderPaymentsService {
         payment,
         cashFlow,
       };
-    });
+    }, CODE_LOCK_TX_OPTIONS);
   }
 
   async findAllByPurchaseOrder(
@@ -362,6 +367,9 @@ export class PurchaseOrderPaymentsService {
   }
 
   private async generatePaymentCode(tx: any): Promise<string> {
+    // Khóa chung mã thanh toán NCC (PCPN/PCPDN, xem cash-flow-code.util):
+    // sinh mã lần lượt, khóa giữ tới commit/rollback.
+    await lockSupplierPaymentCodes(tx);
     const prefix = 'PCPN';
     const regex = new RegExp(`^${prefix}\\d{6}$`);
     let attempts = 0;

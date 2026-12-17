@@ -40,6 +40,10 @@ import {
   computeWeightedAverageCost,
   productionFeeInVnd,
 } from '../common/production-factory.util';
+import {
+  CODE_LOCK_TX_OPTIONS,
+  lockDocumentCode,
+} from '../common/document-code-lock.util';
 
 // Quan hệ đọc kèm phiếu để hiển thị nhà máy / NCC / phiếu nhập nhận hàng
 // của phiếu Gửi sản xuất.
@@ -461,8 +465,6 @@ export class ProductionsService {
       ? await this.resolveExternalFields(this.prisma, dto)
       : null;
 
-    const code =
-      dto.code || (await this.nextProductionCode(external ? 'GSX' : 'SX'));
     const totalCost = this.calculateTotalCost(
       product.comboComponents,
       dto.sourceBranchId,
@@ -470,6 +472,10 @@ export class ProductionsService {
     );
 
     return await this.prisma.$transaction(async (tx) => {
+      // Sinh mã TRONG giao dịch (có khóa) để 2 phiếu lưu cùng lúc không trùng mã.
+      const code =
+        dto.code ||
+        (await this.nextProductionCode(tx, external ? 'GSX' : 'SX'));
       const production = await tx.production.create({
         data: {
           code,
@@ -567,7 +573,7 @@ export class ProductionsService {
       });
 
       return production;
-    });
+    }, CODE_LOCK_TX_OPTIONS);
   }
 
   async update(id: number, dto: UpdateProductionDto, userId?: number) {
@@ -1831,8 +1837,14 @@ export class ProductionsService {
    * dạng `<tiền tố><số>` — không lấy phiếu mới nhất, vì phiếu gửi NSX có mã
    * ngẫu nhiên (GSX7762846F) và mã nhập tay không theo dãy số.
    */
-  private async nextProductionCode(prefix: 'SX' | 'GSX'): Promise<string> {
-    const [row] = await this.prisma.$queryRaw<{ max: number | null }[]>`
+  private async nextProductionCode(
+    tx: any,
+    prefix: 'SX' | 'GSX',
+  ): Promise<string> {
+    // Khóa theo transaction để 2 lần tạo phiếu sản xuất cùng lúc không ra trùng
+    // mã (xem document-code-lock.util); khóa giữ tới commit/rollback.
+    await lockDocumentCode(tx, `productions.generateCode:${prefix}`);
+    const [row] = await tx.$queryRaw<{ max: number | null }[]>`
       SELECT MAX(CAST(SUBSTRING(code FROM ${prefix.length + 1}::int) AS BIGINT))::int AS max
       FROM productions
       WHERE code ~ ${`^${prefix}[0-9]+$`}

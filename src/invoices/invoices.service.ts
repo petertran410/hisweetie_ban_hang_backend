@@ -6309,61 +6309,35 @@ export class InvoicesService {
     return `${basePart}.${String(nextSuffix).padStart(2, '0')}`;
   }
 
+  /**
+   * Mã hóa đơn kế tiếp = `<prefix>` + 6 số (HD000123, HDKG000045). Phải gọi
+   * trong $transaction.
+   *
+   * Khóa advisory theo transaction (mỗi prefix 1 khóa, giống
+   * orders.generateCode): 2 lần lưu cùng lúc sinh mã lần lượt thay vì cùng ra
+   * 1 mã (code @unique → lần sau lỗi 409, cả giao dịch bị hủy). Khóa giữ tới
+   * commit/rollback nên lần sau chỉ đọc số lớn nhất SAU khi lần trước đã ghi.
+   *
+   * Số lớn nhất lấy bằng 1 truy vấn SQL (trước đây tải mọi mã HD… về rồi sort
+   * trong JS). Chỉ tính mã đúng dạng `<prefix>` + 6 số: bỏ HD000123.01, và bỏ
+   * HDKG… khi prefix = HD. Số lớn nhất + 1 chắc chắn chưa có nên không cần
+   * kiểm tra trùng lại.
+   */
   private async generateSafeInvoiceCode(
     tx: any,
     prefix = 'HD',
   ): Promise<string> {
-    const regex = new RegExp(`^${prefix}\\d{6}$`);
-    let attempts = 0;
-    const maxAttempts = 10;
+    const lockKey = `invoices.generateCode:${prefix}`;
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${lockKey}::text))`;
 
-    while (attempts < maxAttempts) {
-      const allInvoices = await tx.invoice.findMany({
-        where: {
-          code: {
-            startsWith: prefix,
-          },
-        },
-        select: {
-          code: true,
-        },
-        orderBy: {
-          id: 'desc',
-        },
-      });
-
-      const validCodes = allInvoices
-        .map((inv: any) => inv.code)
-        .filter((code: string) => regex.test(code))
-        .sort((a, b) => {
-          const numA = parseInt(a.replace(prefix, ''));
-          const numB = parseInt(b.replace(prefix, ''));
-          return numB - numA;
-        });
-
-      let nextNumber = 1;
-      if (validCodes.length > 0) {
-        const lastCode = validCodes[0];
-        const match = lastCode.match(/\d+$/);
-        if (match) {
-          nextNumber = parseInt(match[0]) + 1;
-        }
-      }
-
-      const code = `${prefix}${String(nextNumber).padStart(6, '0')}`;
-
-      const exists = await tx.invoice.findFirst({
-        where: { code },
-      });
-
-      if (!exists) {
-        return code;
-      }
-
-      attempts++;
-    }
-
-    throw new Error('Không thể tạo mã hóa đơn duy nhất');
+    const pattern = `^${prefix}([0-9]{6})$`;
+    const rows: Array<{ maxNumber: number | null }> = await tx.$queryRaw`
+      SELECT max(substring(code from ${pattern}::text)::int) AS "maxNumber"
+      FROM invoices
+      WHERE code LIKE ${`${prefix}%`}::text
+    `;
+    const nextNumber = Number(rows[0]?.maxNumber ?? 0) + 1;
+    return `${prefix}${String(nextNumber).padStart(6, '0')}`;
   }
 
   async findUnpaidByPartner(partnerId: number, partnerType: string) {

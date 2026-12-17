@@ -50,6 +50,8 @@ describe('ProductQualityImportService (Unit)', () => {
         update: jest.fn(),
       },
       $transaction: jest.fn((cb) => cb(mockPrisma)),
+      // Khóa sinh mã (pg_advisory_xact_lock) trong giao dịch tạo phiếu.
+      $executeRaw: jest.fn().mockResolvedValue(0),
     };
 
     mockNotifications = {

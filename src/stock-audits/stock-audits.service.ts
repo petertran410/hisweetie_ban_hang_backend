@@ -20,6 +20,11 @@ import {
   getCategoryFromActionCode,
   getSeverityFromActionCode,
 } from '../audit-logs/audit-templates';
+import {
+  CODE_LOCK_TX_OPTIONS,
+  lockDocumentCode,
+  STOCK_AUDIT_CODE_LOCK_KEY,
+} from '../common/document-code-lock.util';
 
 const STOCK_AUDIT_STATUS = {
   DRAFT: 1,
@@ -243,8 +248,10 @@ export class StockAuditsService {
   }
 
   // ─── Generate code KK000001 ─────────────────────────────────────
-  private async generateCode(): Promise<string> {
-    const last = await this.prisma.stockAudit.findFirst({
+  private async generateCode(tx: any): Promise<string> {
+    // Khóa chung dãy KK (cả sửa tồn ở trang Hàng hóa) — xem document-code-lock.util.
+    await lockDocumentCode(tx, STOCK_AUDIT_CODE_LOCK_KEY);
+    const last = await tx.stockAudit.findFirst({
       orderBy: { id: 'desc' },
       select: { code: true },
     });
@@ -601,7 +608,6 @@ export class StockAuditsService {
     });
     const invMap = new Map(inventories.map((inv) => [inv.productId, inv]));
 
-    const code = await this.generateCode();
     const checkDate = dto.checkDate ? new Date(dto.checkDate) : new Date();
 
     // Tồn tại thời điểm kiểm cho từng sản phẩm (neo ngược từ onHand hiện tại).
@@ -614,6 +620,8 @@ export class StockAuditsService {
     }
 
     return this.prisma.$transaction(async (tx) => {
+      // Sinh mã TRONG giao dịch (có khóa) để 2 phiếu lưu cùng lúc không trùng mã.
+      const code = await this.generateCode(tx);
       const audit = await tx.stockAudit.create({
         data: {
           code,
@@ -677,7 +685,7 @@ export class StockAuditsService {
       });
 
       return full;
-    });
+    }, CODE_LOCK_TX_OPTIONS);
   }
 
   // ─── Update (chỉ DRAFT) ────────────────────────────────────────
