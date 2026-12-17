@@ -1,4 +1,9 @@
-import type { ChatMessage, ToolDefinition } from './llm/openai-chat-client';
+import type {
+  ChatDocument,
+  ChatImage,
+  ChatMessage,
+  ToolDefinition,
+} from './llm/openai-chat-client';
 
 /**
  * Phần AG-UI dành cho client ngoài web POS (app Salo trên Mac): client khai báo khả năng trong
@@ -270,6 +275,10 @@ export type PendingRun = {
   used: string[];
   model: string;
   expiresAt: string;
+  /** Ảnh gửi kèm câu hỏi: lượt sau dựng lại tin câu hỏi kèm ảnh (lịch sử chỉ lưu chữ). */
+  images?: ChatImage[];
+  /** Tài liệu gửi kèm câu hỏi, như ảnh. */
+  documents?: ChatDocument[];
 };
 
 export const PENDING_ROLE = 'pending';

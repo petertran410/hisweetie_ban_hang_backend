@@ -115,6 +115,21 @@ export function toAnthropicMessages(
       continue;
     }
     const blocks: ContentBlockParam[] = [
+      // Tài liệu và ảnh trước chữ (Claude đọc tốt hơn khi tài liệu đứng trước câu hỏi)
+      ...(message.documents ?? []).map(
+        (doc): ContentBlockParam => ({
+          type: 'document',
+          title: doc.name,
+          source:
+            doc.kind === 'pdf'
+              ? {
+                  type: 'base64',
+                  media_type: 'application/pdf',
+                  data: doc.data,
+                }
+              : { type: 'text', media_type: 'text/plain', data: doc.text },
+        }),
+      ),
       // Ảnh trước chữ (Claude đọc ảnh tốt hơn khi ảnh đứng trước câu hỏi)
       ...(message.images ?? []).map(
         (image): ContentBlockParam => ({

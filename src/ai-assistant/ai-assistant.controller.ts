@@ -35,6 +35,7 @@ import {
   clientToolResults,
   resumeAnswers,
 } from './agent-client';
+import type { ChatDocument, ChatImage } from './llm/openai-chat-client';
 
 // `@ag-ui/core/schemas` chỉ khai báo qua "exports" — TS (moduleResolution node) không đọc được
 // subpath này, nên lấy kiểu từ file dist và require lúc chạy.
@@ -60,6 +61,120 @@ export function lastUserText(
         : '';
     })
     .join('');
+}
+
+/** Số ảnh tối đa đọc từ một câu hỏi. */
+export const MAX_QUESTION_IMAGES = 4;
+/** Base64 tối đa của một ảnh (~3,75 MB ảnh). */
+const MAX_IMAGE_BASE64 = 5_000_000;
+const IMAGE_TYPES = new Set([
+  'image/jpeg',
+  'image/png',
+  'image/gif',
+  'image/webp',
+]);
+/** Số tài liệu tối đa đọc từ một câu hỏi. */
+export const MAX_QUESTION_DOCUMENTS = 3;
+/** Base64 tối đa của một PDF (~10 MB tệp; thân request tối đa 20 MB). */
+const MAX_PDF_BASE64 = 14_000_000;
+/** Base64 tối đa của chữ lấy từ tài liệu; chữ dài hơn {@link MAX_DOCUMENT_TEXT} thì cắt. */
+const MAX_TEXT_BASE64 = 2_000_000;
+export const MAX_DOCUMENT_TEXT = 150_000;
+const BASE64 = /^[A-Za-z0-9+/]+={0,2}$/;
+
+type DataPart = { value: string; mimeType: string; metadata: unknown };
+
+/** Các phần `{type, source: {type: "data", value, mimeType}}` loại `type` của tin user cuối. */
+function lastUserDataParts(
+  messages: ReadonlyArray<{ role: string; content?: unknown }>,
+  type: 'image' | 'document',
+): DataPart[] {
+  const message = [...messages].reverse().find((item) => item.role === 'user');
+  if (!message || !Array.isArray(message.content)) return [];
+  const out: DataPart[] = [];
+  for (const part of message.content as unknown[]) {
+    const p = part as {
+      type?: unknown;
+      source?: Record<string, unknown>;
+      metadata?: unknown;
+    } | null;
+    if (!p || typeof p !== 'object' || p.type !== type || !p.source) continue;
+    const { type: sourceType, value, mimeType } = p.source;
+    if (
+      sourceType === 'data' &&
+      typeof value === 'string' &&
+      typeof mimeType === 'string' &&
+      value.length > 0 &&
+      BASE64.test(value)
+    )
+      out.push({ value, mimeType, metadata: p.metadata });
+  }
+  return out;
+}
+
+/**
+ * Ảnh của tin user cuối (phần AG-UI `{type: "image", source: {type: "data", value, mimeType}}`):
+ * chỉ JPEG / PNG / GIF / WebP base64, tối đa {@link MAX_QUESTION_IMAGES} ảnh, ảnh sai dạng hay quá lớn thì bỏ.
+ */
+export function lastUserImages(
+  messages: ReadonlyArray<{ role: string; content?: unknown }>,
+): ChatImage[] {
+  return lastUserDataParts(messages, 'image')
+    .filter(
+      (part) =>
+        IMAGE_TYPES.has(part.mimeType) && part.value.length <= MAX_IMAGE_BASE64,
+    )
+    .slice(0, MAX_QUESTION_IMAGES)
+    .map((part) => ({ mediaType: part.mimeType, data: part.value }));
+}
+
+/** Tên tệp từ `metadata.name`: một dòng, bỏ dấu nháy, tối đa 120 ký tự. */
+function documentName(metadata: unknown, index: number): string {
+  const raw =
+    metadata && typeof metadata === 'object'
+      ? (metadata as { name?: unknown }).name
+      : undefined;
+  const name =
+    typeof raw === 'string'
+      ? raw
+          .replace(/[\s"<>]+/g, ' ')
+          .trim()
+          .slice(0, 120)
+      : '';
+  return name || `Tài liệu ${index + 1}`;
+}
+
+/**
+ * Tài liệu của tin user cuối (phần AG-UI `{type: "document", source: {type: "data", value,
+ * mimeType}, metadata: {name}}`), tối đa {@link MAX_QUESTION_DOCUMENTS}:
+ * - `application/pdf`: PDF nguyên tệp, tối đa ~10 MB.
+ * - `text/*`: chữ UTF-8 app đã lấy ra từ Word / Excel / PowerPoint / CSV…, dài quá thì cắt.
+ * Loại khác, quá lớn hay rỗng thì bỏ.
+ */
+export function lastUserDocuments(
+  messages: ReadonlyArray<{ role: string; content?: unknown }>,
+): ChatDocument[] {
+  const out: ChatDocument[] = [];
+  for (const part of lastUserDataParts(messages, 'document')) {
+    if (out.length >= MAX_QUESTION_DOCUMENTS) break;
+    const name = documentName(part.metadata, out.length);
+    if (part.mimeType === 'application/pdf') {
+      if (part.value.length <= MAX_PDF_BASE64)
+        out.push({ name, kind: 'pdf', data: part.value });
+    } else if (
+      part.mimeType.startsWith('text/') &&
+      part.value.length <= MAX_TEXT_BASE64
+    ) {
+      const full = Buffer.from(part.value, 'base64').toString('utf8').trim();
+      if (!full) continue;
+      const text =
+        full.length > MAX_DOCUMENT_TEXT
+          ? `${full.slice(0, MAX_DOCUMENT_TEXT)}\n… (tài liệu dài, phần sau đã bị cắt)`
+          : full;
+      out.push({ name, kind: 'text', text });
+    }
+  }
+  return out;
 }
 
 /** `forwardedProps`: trang đang mở và khách đang chat — cắt gọn, sai dạng thì bỏ. */
@@ -327,6 +442,8 @@ export class AiAssistantController {
           runId: input.runId,
           conversationId,
           question: lastUserText(input.messages),
+          images: lastUserImages(input.messages),
+          documents: lastUserDocuments(input.messages),
           page,
           chatCustomerId,
           client,

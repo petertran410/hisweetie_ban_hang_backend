@@ -20,7 +20,15 @@ import {
 import type { AiTool } from './tools/common';
 import { MAX_RESULT_CHARS, runTool } from './tools/run-tool';
 import { limiter } from './tools/tool-helpers';
-import { forwardedContext, lastUserText } from './ai-assistant.controller';
+import {
+  forwardedContext,
+  lastUserDocuments,
+  lastUserImages,
+  lastUserText,
+  MAX_DOCUMENT_TEXT,
+  MAX_QUESTION_DOCUMENTS,
+  MAX_QUESTION_IMAGES,
+} from './ai-assistant.controller';
 
 const CONFIG: AiChatConfig = {
   enabled: true,
@@ -742,6 +750,86 @@ describe('prompt và input AG-UI', () => {
       ]),
     ).toBe('Doanh thu?');
     expect(lastUserText([])).toBe('');
+  });
+
+  it('lastUserImages lấy ảnh base64 đúng dạng của tin user cuối, tối đa 4', () => {
+    const image = (mimeType: string, value = 'QUJD') => ({
+      type: 'image',
+      source: { type: 'data', value, mimeType },
+    });
+    expect(
+      lastUserImages([
+        { role: 'user', content: [image('image/png')] },
+        { role: 'assistant', content: 'đáp' },
+        {
+          role: 'user',
+          content: [
+            { type: 'text', text: 'Ảnh này là gì?' },
+            image('image/jpeg'),
+            image('image/svg+xml'),
+            image('image/png', 'không phải base64!'),
+            {
+              type: 'image',
+              source: { type: 'url', value: 'https://x/y.png' },
+            },
+          ],
+        },
+      ]),
+    ).toEqual([{ mediaType: 'image/jpeg', data: 'QUJD' }]);
+    expect(
+      lastUserImages([
+        {
+          role: 'user',
+          content: Array.from({ length: 6 }, () => image('image/webp')),
+        },
+      ]),
+    ).toHaveLength(MAX_QUESTION_IMAGES);
+    expect(lastUserImages([{ role: 'user', content: 'chữ' }])).toEqual([]);
+  });
+
+  it('lastUserDocuments: PDF giữ base64, chữ giải mã UTF-8, tên tệp làm sạch, tối đa 3', () => {
+    const b64 = (text: string) => Buffer.from(text, 'utf8').toString('base64');
+    const doc = (mimeType: string, value: string, name?: unknown) => ({
+      type: 'document',
+      source: { type: 'data', value, mimeType },
+      ...(name === undefined ? {} : { metadata: { name } }),
+    });
+    expect(
+      lastUserDocuments([
+        {
+          role: 'user',
+          content: [
+            { type: 'text', text: 'Tóm tắt' },
+            doc('application/pdf', 'JVBERi0x', 'báo "giá"\n.pdf'),
+            doc('text/plain', b64('Mã\tSL\nTS01\t2'), 'đơn.xlsx'),
+            doc('text/plain', b64('   ')),
+            doc('application/zip', 'UEsD', 'x.zip'),
+            doc('application/pdf', 'không phải base64!'),
+          ],
+        },
+      ]),
+    ).toEqual([
+      { name: 'báo giá .pdf', kind: 'pdf', data: 'JVBERi0x' },
+      { name: 'đơn.xlsx', kind: 'text', text: 'Mã\tSL\nTS01\t2' },
+    ]);
+    const long = lastUserDocuments([
+      {
+        role: 'user',
+        content: [doc('text/csv', b64('a'.repeat(MAX_DOCUMENT_TEXT + 10)))],
+      },
+    ]);
+    expect(long[0]).toMatchObject({ name: 'Tài liệu 1', kind: 'text' });
+    expect((long[0] as { text: string }).text).toMatch(/phần sau đã bị cắt\)$/);
+    expect(
+      lastUserDocuments([
+        {
+          role: 'user',
+          content: Array.from({ length: 5 }, () =>
+            doc('application/pdf', 'JVBE'),
+          ),
+        },
+      ]),
+    ).toHaveLength(MAX_QUESTION_DOCUMENTS);
   });
 
   it('forwardedContext bỏ đường dẫn lạ và id khách sai', () => {
