@@ -68,7 +68,7 @@ export interface ResourceDef {
   sortable: readonly string[];
 }
 
-/** Bộ lọc danh sách giá trị (phân tách dấu phẩy, tối đa 100) của nhóm Smax. */
+/** Bộ lọc danh sách giá trị riêng từng resource (phân tách dấu phẩy, tối đa 100). */
 export const EXTRA_FILTERS = [
   'pagePids',
   'tids',
@@ -76,6 +76,7 @@ export const EXTRA_FILTERS = [
   'leadIds',
   'formIds',
   'userIds',
+  'priceBookIds',
 ] as const;
 export type ExtraFilter = (typeof EXTRA_FILTERS)[number];
 /** Bộ lọc nhận số nguyên dương. */
@@ -83,6 +84,7 @@ export const INT_FILTERS: ReadonlySet<ExtraFilter> = new Set([
   'leadIds',
   'formIds',
   'userIds',
+  'priceBookIds',
 ]);
 
 export const changeFieldOf = (def: ResourceDef) => def.changeField ?? 'updatedAt';
@@ -338,6 +340,21 @@ export const RESOURCES: Record<PublicResource, ResourceDef> = {
     activeField: 'isActive',
     productFilter: { include: 'details' },
     sortable: [...BASE_SORT, 'name'],
+  },
+  /**
+   * Từng dòng giá của bảng giá — để đồng bộ/webhook bắt được lúc giá đổi: sửa giá
+   * chỉ ghi vào dòng giá, bảng giá (`price-books`) không đổi `updatedAt`.
+   */
+  'price-book-details': {
+    resource: 'price-book-details',
+    model: 'priceBookDetail',
+    fields: F.PRICE_BOOK_DETAIL,
+    includes: { product: one('product', F.PRICE_BOOK_DETAIL_PRODUCT) },
+    webhookIncludes: ['product'],
+    activeField: 'isActive',
+    productFilter: {},
+    filters: { priceBookIds: 'priceBookId' },
+    sortable: [...BASE_SORT],
   },
   'purchase-orders': {
     resource: 'purchase-orders',

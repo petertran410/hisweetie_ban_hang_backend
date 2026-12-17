@@ -150,6 +150,11 @@ export class PublicApiListQueryDto {
   @IsString()
   userIds?: string;
 
+  /** `price-book-details`: chỉ dòng giá của các bảng giá này (`priceBookId`). */
+  @IsOptional()
+  @IsString()
+  priceBookIds?: string;
+
   /** Lọc theo ngày nghiệp vụ (ngày bán, ngày đặt, ngày thu chi…), không phải `updatedAt`. */
   @IsOptional()
   @IsDateString()

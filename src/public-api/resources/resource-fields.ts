@@ -123,6 +123,9 @@ export const PRICE_BOOK_DETAIL = [
   'updatedAt',
 ] as const;
 
+/** Sản phẩm kèm theo dòng giá (`price-book-details?include=product`). */
+export const PRICE_BOOK_DETAIL_PRODUCT = ['id', 'code', 'name', 'unit'] as const;
+
 // ── Danh mục ──────────────────────────────────────────────────────────────
 
 export const BRANCH = [
