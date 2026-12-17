@@ -7950,9 +7950,11 @@ export class InvoicesService {
           weightGram = inv.delivery.weightUnit === 'kg' ? w * 1000 : w;
         }
 
-        const codAmount = inv.usingCod
-          ? Number(inv.delivery?.priceCodPayment ?? 0)
-          : Number(inv.debtAmount);
+        // POS không lưu tiền COD riêng (priceCodPayment luôn trống, kể cả HĐ
+        // KiotViet): bật COD thì số còn nợ của HĐ chính là số shipper phải thu.
+        const codAmount = Number(
+          inv.delivery?.priceCodPayment ?? inv.debtAmount,
+        );
 
         const invData: Record<string, any> = {
           branchName: inv.branch?.name ?? '',
