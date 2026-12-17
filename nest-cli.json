@@ -15,6 +15,24 @@
         "outDir": "dist/src",
         "watchAssets": true
       }
+    ],
+    "plugins": [
+      {
+        "name": "@nestjs/swagger",
+        "options": {
+          "dtoFileNameSuffix": [
+            "public-api-list-query.dto.ts",
+            "public-price-query.dto.ts",
+            "public-customer-ledger-query.dto.ts",
+            "public-customer.dto.ts",
+            "public-sale.dto.ts",
+            "public-webhook.dto.ts"
+          ],
+          "controllerFileNameSuffix": [],
+          "classValidatorShim": true,
+          "introspectComments": true
+        }
+      }
     ]
   }
 }
