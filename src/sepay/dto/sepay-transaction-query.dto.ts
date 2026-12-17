@@ -1,4 +1,11 @@
-import { IsOptional, IsString, IsIn, IsNumberString } from 'class-validator';
+import { Transform } from 'class-transformer';
+import {
+  IsArray,
+  IsOptional,
+  IsString,
+  IsIn,
+  IsNumberString,
+} from 'class-validator';
 
 /**
  * Query filter cho danh sách giao dịch Sepay (GET /sepay/transactions).
@@ -13,15 +20,31 @@ export class SepayTransactionQueryDto {
   @IsNumberString()
   limit?: string;
 
-  /** Tìm trong nội dung giao dịch + mã tham chiếu */
+  /** Tìm trong nội dung giao dịch, mã tham chiếu và khách hàng đã gắn */
   @IsOptional()
   @IsString()
   search?: string;
 
-  /** Lọc theo số tài khoản ngân hàng nhận */
+  /**
+   * Lọc theo số tài khoản ngân hàng nhận — một hoặc nhiều tài khoản
+   * (`?accountNumber=a&accountNumber=b` hoặc `?accountNumber=a,b`).
+   */
   @IsOptional()
-  @IsString()
-  accountNumber?: string;
+  @IsArray()
+  @IsString({ each: true })
+  @Transform(({ value }: { value: unknown }) => {
+    if (value === undefined || value === null) return undefined;
+    const list: unknown[] = Array.isArray(value)
+      ? value
+      : typeof value === 'string'
+        ? value.split(',')
+        : [];
+    return list
+      .filter((v): v is string => typeof v === 'string')
+      .map((v) => v.trim())
+      .filter(Boolean);
+  })
+  accountNumber?: string[];
 
   /** Lọc theo loại: 'in' (tiền vào) | 'out' (tiền ra) */
   @IsOptional()

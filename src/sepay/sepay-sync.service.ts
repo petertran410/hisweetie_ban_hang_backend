@@ -5,6 +5,7 @@ import { firstValueFrom } from 'rxjs';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { AuthService } from '../auth/auth.service';
+import { searchCustomerIds } from '../common/customer-search.util';
 import { SepayTransactionQueryDto } from './dto/sepay-transaction-query.dto';
 import { SepayMatchService } from './sepay-match.service';
 import { isSepaySpecialAccount } from './utils/sepay-special-account';
@@ -34,6 +35,11 @@ interface SepayApiTransaction {
   sub_account?: string | null;
   bank_account_id?: string | null;
 }
+
+// Số giao dịch tối đa lấy theo khách đã gắn (mới nhất trước). Từ khóa ngắn có
+// thể khớp hàng nghìn khách; chặn lại để `{ id: { in } }` không vượt giới hạn
+// bind variable của Postgres (32767).
+const CUSTOMER_TX_LIMIT = 10000;
 
 interface SepayListResponse {
   status: number;
@@ -480,15 +486,25 @@ export class SepaySyncService {
     const where: Prisma.SepayTransactionWhereInput = {};
     const andClauses: Prisma.SepayTransactionWhereInput[] = [];
 
-    if (query.search) {
+    const search = query.search?.trim();
+    if (search) {
+      // Ngoài nội dung CK / mã tham chiếu, tìm cả khách đã gắn vào giao dịch:
+      // cùng quy tắc tìm khách (tên / mã / SĐT) với trang Khách hàng.
+      const customerTxIds = await this.findTxIdsByCustomers(
+        await searchCustomerIds(this.prisma, search),
+      );
       where.OR = [
-        { transactionContent: { contains: query.search, mode: 'insensitive' } },
-        { referenceNumber: { contains: query.search, mode: 'insensitive' } },
+        { transactionContent: { contains: search, mode: 'insensitive' } },
+        { referenceNumber: { contains: search, mode: 'insensitive' } },
+        ...(customerTxIds.length > 0 ? [{ id: { in: customerTxIds } }] : []),
       ];
     }
 
-    if (query.accountNumber) {
-      andClauses.push(this.buildAccountMatchClause(query.accountNumber));
+    // Chọn nhiều tài khoản: giao dịch thuộc BẤT KỲ tài khoản nào đã chọn.
+    if (query.accountNumber?.length) {
+      andClauses.push({
+        OR: query.accountNumber.map((n) => this.buildAccountMatchClause(n)),
+      });
     }
 
     // ── Phân quyền theo tài khoản (Settings.sepayFilterByAccount) ──
@@ -604,6 +620,47 @@ export class SepaySyncService {
 
     const withMatch = await this.attachMatch(rows);
     return { data: withMatch, total, page, limit };
+  }
+
+  /**
+   * Id giao dịch (tiền vào) có gắn một trong các khách `customerIds`, đã lập
+   * phiếu thu hay chưa. Khớp đúng những khách cột "Khách hàng" đang hiện
+   * (SepayMatchService.buildMatchInfo):
+   *   - Sale gắn khách (sepay_allocations): chưa có phiếu thu hoặc phiếu còn
+   *     hiệu lực. Phiếu đã hủy thì khách bị gỡ khỏi giao dịch → không tính.
+   *   - Webhook thanh toán hóa đơn / đơn hàng chưa hủy → khách của chứng từ.
+   */
+  private async findTxIdsByCustomers(customerIds: number[]): Promise<number[]> {
+    if (customerIds.length === 0) return [];
+    const rows = await this.prisma.$queryRaw<{ id: number }[]>`
+      SELECT st.id
+      FROM sepay_transactions st
+      WHERE st.amount_in > 0
+        AND st.id IN (
+          SELECT sa.sepay_transaction_id
+          FROM sepay_allocations sa
+          LEFT JOIN cash_flows cf ON cf.id = sa.cash_flow_id
+          WHERE sa.customer_id = ANY(${customerIds}::int[])
+            AND (sa.cash_flow_id IS NULL OR cf.status <> 2)
+          UNION
+          SELECT s.id
+          FROM invoice_payments ip
+          JOIN invoices i ON i.id = ip."invoiceId"
+          JOIN sepay_transactions s ON s.sepay_id = ip.sepay_transaction_id
+          WHERE ip.status <> 2
+            AND i."customerId" = ANY(${customerIds}::int[])
+          UNION
+          SELECT s.id
+          FROM order_payments op
+          JOIN orders o ON o.id = op."orderId"
+          JOIN sepay_transactions s ON s.sepay_id = op.sepay_transaction_id
+          WHERE op.status <> 2
+            AND o."customerId" = ANY(${customerIds}::int[])
+        )
+      ORDER BY st.transaction_date DESC NULLS LAST, st.id DESC
+      LIMIT ${CUSTOMER_TX_LIMIT}
+    `;
+    return rows.map((r) => r.id);
   }
 
   /** Ẩn 1 giao dịch khỏi danh sách (ẩn chung toàn hệ thống). */
