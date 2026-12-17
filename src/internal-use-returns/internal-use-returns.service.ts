@@ -27,6 +27,10 @@ import {
   InternalUseReturnQueryDto,
   UpdateInternalUseReturnDto,
 } from './dto';
+import {
+  CODE_LOCK_TX_OPTIONS,
+  lockDocumentCode,
+} from '../common/document-code-lock.util';
 
 @Injectable()
 export class InternalUseReturnsService {
@@ -37,6 +41,9 @@ export class InternalUseReturnsService {
   ) {}
 
   private async generateCode(tx: any): Promise<string> {
+    // Khóa theo transaction để 2 lần tạo phiếu trả xuất dùng nội bộ cùng lúc không ra trùng
+    // mã (xem document-code-lock.util); khóa giữ tới commit/rollback.
+    await lockDocumentCode(tx, 'internalUseReturns.generateCode');
     const last = await tx.internalUseReturn.findFirst({
       where: { code: { startsWith: 'THXDNB' } },
       orderBy: { code: 'desc' },
@@ -354,7 +361,7 @@ export class InternalUseReturnsService {
         },
         include: { details: true },
       });
-    });
+    }, CODE_LOCK_TX_OPTIONS);
 
     await this.audit(
       'INTERNAL_USE_RETURN_CREATE',

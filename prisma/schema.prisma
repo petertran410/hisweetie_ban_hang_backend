@@ -5527,6 +5527,17 @@ model PublicApiClient {
   isActive        Boolean                   @default(true) @map("is_active")
   accessTokenTtl  Int                       @default(3600) @map("access_token_ttl")
   tokenVersion    Int                       @default(1) @map("token_version")
+  /// Quyền của client: `<resource>:read`, `<resource>:write`, `webhooks:manage`, `inventory-cost:read`.
+  /// Rỗng = không gọi được endpoint nào ngoài lấy token.
+  scopes           String[]                 @default([])
+  /// Chỉ thấy/ghi dữ liệu các chi nhánh này. Rỗng = mọi chi nhánh.
+  allowedBranchIds Int[]                    @default([]) @map("allowed_branch_ids")
+  /// IP hoặc CIDR được phép gọi. Rỗng = mọi IP.
+  ipAllowlist      String[]                 @default([]) @map("ip_allowlist")
+  rateLimitPerHour Int                      @default(5000) @map("rate_limit_per_hour")
+  /// User POS đứng tên các thao tác ghi của client. Null = PUBLIC_API_ACTING_USER_ID.
+  actingUserId     Int?                     @map("acting_user_id")
+  lastUsedAt       DateTime?                @map("last_used_at")
   createdAt       DateTime                  @default(now()) @map("created_at")
   updatedAt       DateTime                  @updatedAt @map("updated_at")
   auditLogs       PublicApiAuditLog[]
@@ -5545,6 +5556,9 @@ model PublicApiAuditLog {
   query      Json?
   statusCode Int             @map("status_code")
   ipAddress  String?         @map("ip_address")
+  requestId  String?         @map("request_id") @db.VarChar(64)
+  durationMs Int?            @map("duration_ms")
+  userAgent  String?         @map("user_agent") @db.VarChar(255)
   createdAt  DateTime        @default(now()) @map("created_at")
   client     PublicApiClient @relation(fields: [clientId], references: [id], onDelete: Cascade)
 
@@ -5572,6 +5586,13 @@ model PublicApiWebhook {
   lastError     String?                    @map("last_error")
   lastSuccessAt DateTime?                  @map("last_success_at")
   failureCount  Int                        @default(0) @map("failure_count")
+  /// Lọc sự kiện, vd `invoices.created`. Rỗng = mọi sự kiện của resource.
+  events        String[]                   @default([])
+  /// Lần gửi kế tiếp sau lỗi (backoff mũ). Null = gửi ngay ở chu kỳ tới.
+  nextAttemptAt DateTime?                  @map("next_attempt_at")
+  /// Tạm dừng do lỗi kéo dài hoặc do quản trị viên. Null = đang chạy.
+  pausedAt      DateTime?                  @map("paused_at")
+  pausedReason  String?                    @map("paused_reason")
   createdAt     DateTime                   @default(now()) @map("created_at")
   updatedAt     DateTime                   @updatedAt @map("updated_at")
   deliveries    PublicApiWebhookDelivery[]

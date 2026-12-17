@@ -31,6 +31,10 @@ import {
   CARRIER_BRIEF_SELECT,
   resolveDeliveryChoice,
 } from '../carriers/delivery-choice';
+import {
+  CODE_LOCK_TX_OPTIONS,
+  lockDocumentCode,
+} from '../common/document-code-lock.util';
 
 /**
  * Phiếu ký gửi.
@@ -106,7 +110,7 @@ export class ConsignmentsService {
             })
           : null;
 
-      const code = await this.generateCode();
+      const code = await this.generateCode(tx);
 
       // Snapshot địa chỉ cũ (3 cấp) + mới (2 cấp) từ customer_addresses để shipper xem cả hai.
       const consignAddrSnapshot = await resolveDeliveryAddress(
@@ -171,7 +175,7 @@ export class ConsignmentsService {
         where: { id: consignment.id },
         include: { items: true },
       });
-    });
+    }, CODE_LOCK_TX_OPTIONS);
 
     // Ghi audit log sau khi nghiệp vụ đã commit (truy vết ai tạo phiếu ký gửi).
     if (result) {
@@ -697,8 +701,11 @@ export class ConsignmentsService {
     });
   }
 
-  private async generateCode(): Promise<string> {
-    const last = await this.prisma.consignment.findFirst({
+  private async generateCode(tx: any): Promise<string> {
+    // Khóa theo transaction để 2 lần tạo phiếu ký gửi cùng lúc không ra trùng
+    // mã (xem document-code-lock.util); khóa giữ tới commit/rollback.
+    await lockDocumentCode(tx, 'consignments.generateCode');
+    const last = await tx.consignment.findFirst({
       orderBy: { id: 'desc' },
     });
     const nextId = last ? last.id + 1 : 1;

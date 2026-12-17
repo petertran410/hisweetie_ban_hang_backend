@@ -94,9 +94,10 @@ describe('ProductionsService — chọn công thức', () => {
   });
   it('mã phiếu kế tiếp lấy số SX lớn nhất, bỏ qua mã GSX ngẫu nhiên', async () => {
     const { service, prisma } = makeService(null);
+    (prisma as any).$executeRaw = jest.fn().mockResolvedValue(0);
     (prisma as any).$queryRaw = jest.fn().mockResolvedValue([{ max: 372 }]);
-    await expect(service.nextProductionCode('SX')).resolves.toBe('SX000373');
+    await expect(service.nextProductionCode(prisma, 'SX')).resolves.toBe('SX000373');
     (prisma as any).$queryRaw = jest.fn().mockResolvedValue([{ max: null }]);
-    await expect(service.nextProductionCode('SX')).resolves.toBe('SX000001');
+    await expect(service.nextProductionCode(prisma, 'SX')).resolves.toBe('SX000001');
   });
 });

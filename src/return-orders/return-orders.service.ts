@@ -34,6 +34,12 @@ import {
   buildInventoryLogBase,
 } from '../common/inventory-log.util';
 import { LarkProductSyncService } from '../lark-sync/services/lark-product-sync.service';
+import {
+  firstFreeCashFlowCode,
+  lockCashFlowCodes,
+  maxCashFlowCodeNumber,
+} from '../cashflows/cash-flow-code.util';
+import { CODE_LOCK_TX_OPTIONS } from '../common/document-code-lock.util';
 
 @Injectable()
 export class ReturnOrdersService {
@@ -44,6 +50,10 @@ export class ReturnOrdersService {
   ) {}
 
   private async generateCode(tx: any): Promise<string> {
+    // Mã = id lớn nhất + 1 → 2 phiếu trả lưu cùng lúc sẽ ra trùng mã (code là
+    // @unique nên 1 bên lỗi). Khóa advisory theo transaction (giống
+    // orders.generateCode) để sinh mã lần lượt; khóa tự nhả khi commit/rollback.
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('returnOrders.generateCode'))`;
     const lastReturn = await tx.returnOrder.findFirst({
       orderBy: { id: 'desc' },
       select: { id: true },
@@ -1192,6 +1202,9 @@ export class ReturnOrdersService {
 
   async confirmRefund(id: number, dto: ConfirmRefundDto, userId: number) {
     return this.prisma.$transaction(async (tx) => {
+      // Khóa mã phiếu thu/chi TRƯỚC mọi khóa/ghi khác trong giao dịch này
+      // (xem cash-flow-code.util) để không có 2 giao dịch chờ nhau.
+      await lockCashFlowCodes(tx);
       const returnOrder = await tx.returnOrder.findUnique({
         where: { id },
         include: {
@@ -1385,7 +1398,7 @@ export class ReturnOrdersService {
       });
 
       return this.findOne(id);
-    });
+    }, CODE_LOCK_TX_OPTIONS);
   }
 
   async cancel(id: number, userId: number, roles: string[] = []) {
@@ -1722,24 +1735,15 @@ export class ReturnOrdersService {
 
   private async generateSafePCCode(tx: any): Promise<string> {
     const prefix = 'PC';
-    const regex = new RegExp(`^${prefix}\\d{6}$`);
-
-    const allCashFlows = await tx.cashFlow.findMany({
-      where: { code: { startsWith: prefix }, isReceipt: false },
-      select: { code: true },
-    });
-
-    const numbers = allCashFlows
-      .map((cf: any) => cf.code)
-      .filter((code: string) => regex.test(code))
-      .map((code: string) => parseInt(code.replace(prefix, ''), 10));
-
-    const maxNumber = numbers.length > 0 ? Math.max(...numbers) : 0;
-    const code = `${prefix}${String(maxNumber + 1).padStart(6, '0')}`;
-
-    const exists = await tx.cashFlow.findFirst({ where: { code } });
-    if (exists) throw new Error('Không thể tạo mã phiếu chi duy nhất');
-
-    return code;
+    // Khóa chung mọi mã phiếu thu/chi (xem cash-flow-code.util); số lớn nhất
+    // + 1 như trước.
+    await lockCashFlowCodes(tx);
+    const maxNumber = await maxCashFlowCodeNumber(tx, prefix, false);
+    return firstFreeCashFlowCode(
+      tx,
+      prefix,
+      maxNumber + 1,
+      'Không thể tạo mã phiếu chi duy nhất',
+    );
   }
 }

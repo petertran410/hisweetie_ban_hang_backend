@@ -68,6 +68,8 @@ describe('ProductQualityService (Unit)', () => {
         findMany: jest.fn(),
       },
       $transaction: jest.fn((cb) => cb(mockPrisma)),
+      // Khóa sinh mã (pg_advisory_xact_lock) trong giao dịch tạo phiếu.
+      $executeRaw: jest.fn().mockResolvedValue(0),
     };
 
     mockNotifications = {
@@ -109,13 +111,13 @@ describe('ProductQualityService (Unit)', () => {
   describe('generateCode', () => {
     it('starts with CLSP000001 when no existing ticket', async () => {
       mockPrisma.productQualityTicket.findFirst.mockResolvedValue(null);
-      const code = await service.generateCode();
+      const code = await service.generateCode(mockPrisma);
       expect(code).toBe('CLSP000001');
     });
 
     it('increments from last code', async () => {
       mockPrisma.productQualityTicket.findFirst.mockResolvedValue({ code: 'CLSP000042' });
-      const code = await service.generateCode();
+      const code = await service.generateCode(mockPrisma);
       expect(code).toBe('CLSP000043');
     });
   });

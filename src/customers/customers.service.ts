@@ -23,6 +23,7 @@ import {
 } from '../audit-logs/audit-templates';
 import { buildChanges } from '../audit-logs/audit-diff.utils';
 import { searchCustomerIds } from '../common/customer-search.util';
+import { lockDocumentCode } from '../common/document-code-lock.util';
 import { buildCustomerWhereForPriceBook } from '../price-books/price-book-customer-scope';
 import { ImportBalanceAdjustmentsDto } from './dto/import-balance-adjustment.dto';
 import { Response } from 'express';
@@ -1065,14 +1066,9 @@ export class CustomersService {
       await this.checkDuplicateNameAndCode(dto.name, dto.code);
     }
 
-    let code: string;
-    if (dto.code) {
-      code = dto.code;
-    } else if (dto.parentId) {
-      code = await this.generateChildCode(dto.parentId);
-    } else {
-      code = await this.generateCode();
-    }
+    // Không nhập mã → mã tự sinh (KH… hoặc mã khách con KH….N) được lấy trong
+    // transaction bên dưới, dưới khóa của generateCode / generateChildCode.
+    const code: string | undefined = dto.code || undefined;
 
     if (dto.parentId) {
       const parentCustomer = await this.prisma.customer.findUnique({
@@ -1100,6 +1096,12 @@ export class CustomersService {
     const normalizedAddresses = this.normalizeAddresses(addresses);
 
     const customer = await this.prisma.$transaction(async (tx) => {
+      const finalCode =
+        code ??
+        (dto.parentId
+          ? await this.generateChildCode(tx, dto.parentId)
+          : await this.generateCode(tx));
+
       if (salePicId !== undefined) {
         const salePic = await tx.user.findFirst({
           where: { id: salePicId, isActive: true },
@@ -1115,7 +1117,7 @@ export class CustomersService {
       const newCustomer = await tx.customer.create({
         data: {
           ...customerData,
-          code,
+          code: finalCode,
           birthDate: birthDate ? new Date(birthDate) : undefined,
           addresses: {
             create: normalizedAddresses.map(({ id: _, ...a }) => a),
@@ -1656,9 +1658,30 @@ export class CustomersService {
     };
   }
 
-  private async generateCode(): Promise<string> {
-    const count = await this.prisma.customer.count();
-    return `KH${String(count + 1).padStart(6, '0')}`;
+  /**
+   * Mã KH tự sinh = KH + (số khách hiện có + 1), 6 số. Phải gọi TRONG
+   * $transaction tạo khách.
+   *
+   * Khóa advisory theo transaction (giống orders.generateCode): 2 lần tạo khách
+   * cùng lúc không cùng đếm ra 1 số (code @unique → lần sau lỗi 409). Khóa giữ
+   * tới commit nên lần sau đếm SAU khi lần trước đã ghi xong.
+   * Nếu số đó đã có khách dùng (mã nhập tay/import trùng số) thì lấy số kế tiếp
+   * còn trống thay vì lỗi — cách đánh số vẫn là "số khách + 1".
+   */
+  private async generateCode(tx: Prisma.TransactionClient): Promise<string> {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('customers.generateCode'))`;
+    const count = await tx.customer.count();
+    for (let n = count + 1; n <= count + 50; n++) {
+      const code = `KH${String(n).padStart(6, '0')}`;
+      const taken = await tx.customer.findUnique({
+        where: { code },
+        select: { id: true },
+      });
+      if (!taken) return code;
+    }
+    throw new ConflictException(
+      'Không tạo được mã khách hàng mới, vui lòng nhập mã thủ công',
+    );
   }
 
   async getDebtTimeline(customerId: number, includeChildren = false) {
@@ -2152,9 +2175,9 @@ export class CustomersService {
           }
         } else {
           // ── CREATE ──
-          const newCode = code || (await this.generateCode());
+          // Không có mã → importCreateCustomer tự sinh KH… trong transaction.
           const newCustomer = await this.importCreateCustomer(
-            newCode,
+            code,
             row,
             gender,
             birthDate,
@@ -2212,7 +2235,7 @@ export class CustomersService {
   // ── Private helpers cho import ──
 
   private async importCreateCustomer(
-    code: string,
+    code: string | undefined,
     row: any,
     gender: boolean | undefined,
     birthDate: Date | undefined,
@@ -2224,9 +2247,10 @@ export class CustomersService {
     createdAt?: Date,
   ) {
     return this.prisma.$transaction(async (tx) => {
+      const finalCode = code || (await this.generateCode(tx));
       const customer = await tx.customer.create({
         data: {
-          code,
+          code: finalCode,
           name: row.name.trim(),
           contactNumber: row.contactNumber?.trim() || undefined,
           phone: row.phone?.trim() || undefined,
@@ -2437,8 +2461,17 @@ export class CustomersService {
     return this.parseImportDate(value);
   }
 
-  private async generateChildCode(parentId: number): Promise<string> {
-    const parent = await this.prisma.customer.findUnique({
+  /**
+   * Mã khách con = mã cha + "." + (số con lớn nhất + 1). Phải gọi TRONG
+   * $transaction tạo khách: khóa theo từng khách cha (giữ tới commit) để 2
+   * người tạo khách con của cùng 1 khách cùng lúc không ra trùng mã.
+   */
+  private async generateChildCode(
+    tx: Prisma.TransactionClient,
+    parentId: number,
+  ): Promise<string> {
+    await lockDocumentCode(tx, `customers.generateChildCode:${parentId}`);
+    const parent = await tx.customer.findUnique({
       where: { id: parentId },
       select: { code: true },
     });
@@ -2448,7 +2481,7 @@ export class CustomersService {
     }
 
     // Tìm code con lớn nhất hiện tại: KH000001.1, KH000001.2...
-    const existingChildren = await this.prisma.customer.findMany({
+    const existingChildren = await tx.customer.findMany({
       where: { parentId },
       select: { code: true },
       orderBy: { code: 'desc' },

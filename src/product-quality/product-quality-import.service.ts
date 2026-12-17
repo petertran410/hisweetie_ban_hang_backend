@@ -4,7 +4,11 @@ import * as XLSX from 'xlsx';
 import { PrismaService } from '../prisma/prisma.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { AuditLogsService } from '../audit-logs/audit-logs.service';
-import { QUALITY_STATUS, CODE_PREFIX } from './product-quality.service';
+import {
+  QUALITY_STATUS,
+  nextProductQualityCode,
+} from './product-quality.service';
+import { CODE_LOCK_TX_OPTIONS } from '../common/document-code-lock.util';
 
 function norm(str: unknown): string {
   if (str == null) return '';
@@ -772,18 +776,6 @@ export class ProductQualityImportService {
       throw new BadRequestException('File không có bản ghi hợp lệ nào để import.');
     }
 
-    // Lấy số thứ tự mã phiếu tiếp theo
-    const last = await this.prisma.productQualityTicket.findFirst({
-      where: { code: { startsWith: CODE_PREFIX } },
-      orderBy: { id: 'desc' },
-      select: { code: true },
-    });
-    let nextNum = 1;
-    if (last) {
-      const parsed = parseInt(last.code.replace(CODE_PREFIX, ''), 10);
-      if (!isNaN(parsed)) nextNum = parsed + 1;
-    }
-
     let importedCount = 0;
     let updatedCount = 0;
 
@@ -882,9 +874,10 @@ export class ProductQualityImportService {
         updatedCount++;
       } else {
         // Tạo mới ticket
-        const code = `${CODE_PREFIX}${String(nextNum++).padStart(6, '0')}`;
-
         await this.prisma.$transaction(async (tx) => {
+          // Sinh mã trong giao dịch (có khóa) → không trùng với phiếu tạo tay /
+          // đồng bộ Lark đang chạy cùng lúc.
+          const code = await nextProductQualityCode(tx);
           const created = await tx.productQualityTicket.create({
             data: {
               code,
@@ -941,7 +934,7 @@ export class ProductQualityImportService {
               },
             });
           }
-        });
+        }, CODE_LOCK_TX_OPTIONS);
 
         importedCount++;
       }

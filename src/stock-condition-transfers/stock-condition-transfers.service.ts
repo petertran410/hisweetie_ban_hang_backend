@@ -24,6 +24,10 @@ import {
   BUCKET_DAMAGED,
 } from '../common/stock-condition-onhand.util';
 import { getActiveLogKeys, isLogActive } from '../common/inventory-onhand.util';
+import {
+  CODE_LOCK_TX_OPTIONS,
+  lockDocumentCode,
+} from '../common/document-code-lock.util';
 
 // Trạng thái phiếu: 1=Chờ duyệt, 2=Đã duyệt, 3=Đã hủy
 export const CLT_STATUS = {
@@ -388,12 +392,13 @@ export class StockConditionTransfersService {
       }
     }
 
-    const code = await this.generateCode();
     const transferDate = dto.transferDate
       ? new Date(dto.transferDate)
       : new Date();
 
     const created = await this.prisma.$transaction(async (tx) => {
+      // Sinh mã TRONG giao dịch (có khóa) để 2 phiếu lưu cùng lúc không trùng mã.
+      const code = await this.generateCode(tx);
       const transfer = await tx.stockConditionTransfer.create({
         data: {
           code,
@@ -434,7 +439,7 @@ export class StockConditionTransfersService {
         where: { id: transfer.id },
         include: INCLUDE_FULL,
       });
-    });
+    }, CODE_LOCK_TX_OPTIONS);
 
     if (created) {
       await this.auditLogsService.create({
@@ -1251,9 +1256,12 @@ export class StockConditionTransfersService {
     await workbook.commit();
   }
 
-  private async generateCode(): Promise<string> {
+  private async generateCode(tx: any): Promise<string> {
+    // Khóa theo transaction để 2 lần tạo phiếu chuyển loại tồn cùng lúc không ra trùng
+    // mã (xem document-code-lock.util); khóa giữ tới commit/rollback.
+    await lockDocumentCode(tx, 'stockConditionTransfers.generateCode');
     const prefix = 'CLT';
-    const last = await this.prisma.stockConditionTransfer.findFirst({
+    const last = await tx.stockConditionTransfer.findFirst({
       where: { code: { startsWith: prefix } },
       orderBy: { code: 'desc' },
       select: { code: true },
@@ -1262,7 +1270,7 @@ export class StockConditionTransfersService {
     let code = `${prefix}${String(nextId).padStart(6, '0')}`;
     // Đảm bảo không đụng mã đã tồn tại (an toàn trước dữ liệu lệch).
     while (
-      await this.prisma.stockConditionTransfer.findUnique({ where: { code } })
+      await tx.stockConditionTransfer.findUnique({ where: { code } })
     ) {
       nextId += 1;
       code = `${prefix}${String(nextId).padStart(6, '0')}`;

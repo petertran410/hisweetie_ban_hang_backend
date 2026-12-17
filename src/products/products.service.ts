@@ -53,6 +53,11 @@ import {
   replaceDefaultFormulaComponents,
   saveProductFormulas,
 } from './product-formulas.util';
+import {
+  CODE_LOCK_TX_OPTIONS,
+  lockDocumentCode,
+  STOCK_AUDIT_CODE_LOCK_KEY,
+} from '../common/document-code-lock.util';
 
 @Injectable()
 export class ProductsService {
@@ -1479,7 +1484,7 @@ export class ProductsService {
         },
       });
       return this.normalizeProductAttributes(created);
-    });
+    }, CODE_LOCK_TX_OPTIONS);
   }
 
   async update(id: number, dto: UpdateProductDto, userId?: number) {
@@ -1598,6 +1603,12 @@ export class ProductsService {
     }
 
     return this.prisma.$transaction(async (tx) => {
+      // Sửa tồn có thể tự tạo phiếu kiểm kho KK (chung dãy số với Kiểm kho).
+      // Lấy khóa mã KK ngay đầu, trước khi ghi SP/tồn: phiếu Kiểm kho đang
+      // giữ khóa này sẽ ghi tồn các SP của nó → lấy sau dễ kẹt chéo.
+      if (safeStockQuantity !== undefined && branchId) {
+        await lockDocumentCode(tx, STOCK_AUDIT_CODE_LOCK_KEY);
+      }
       const product = await tx.product.update({
         where: { id },
         data: {
@@ -1964,7 +1975,9 @@ export class ProductsService {
         const sumLogs = await computeOnHandFromLogs(tx, id, branchId);
         const delta = Number(onHand) - sumLogs;
         if (delta !== 0) {
-          // Sinh mã KK tiếp theo (chung sequence với StockAudit)
+          // Sinh mã KK tiếp theo (chung sequence với StockAudit) — khóa đã lấy
+          // ở đầu giao dịch; gọi lại cho chắc (khóa đang giữ thì trả về ngay).
+          await lockDocumentCode(tx, STOCK_AUDIT_CODE_LOCK_KEY);
           const lastAudit = await tx.stockAudit.findFirst({
             orderBy: { id: 'desc' },
             select: { code: true },
@@ -2163,7 +2176,7 @@ export class ProductsService {
         },
       });
       return this.normalizeProductAttributes(updated);
-    });
+    }, CODE_LOCK_TX_OPTIONS);
   }
 
   async remove(id: number, userId?: number) {
@@ -2605,6 +2618,9 @@ export class ProductsService {
    * transaction với create, tránh trùng mã do race condition.
    */
   async generateSafeProductCode(tx: any): Promise<string> {
+    // Khóa theo transaction để 2 lần tạo hàng hóa cùng lúc không ra trùng
+    // mã (xem document-code-lock.util); khóa giữ tới commit/rollback.
+    await lockDocumentCode(tx, 'products.generateCode');
     const prefix = 'SP';
     const regex = new RegExp(`^${prefix}\\d{6}$`);
     let attempts = 0;

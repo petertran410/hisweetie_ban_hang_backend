@@ -5,6 +5,7 @@ import { NestExpressApplication } from '@nestjs/platform-express';
 import { join } from 'path';
 import { existsSync, mkdirSync } from 'fs';
 import helmet from 'helmet';
+import { setupPublicApiDocs } from './public-api/docs/public-api-docs';
 import * as compression from 'compression';
 import * as cookieParser from 'cookie-parser';
 import { PrismaService } from './prisma/prisma.service';
@@ -147,6 +148,8 @@ async function bootstrap() {
   });
 
   app.setGlobalPrefix('api');
+  // Tài liệu Public API cho đối tác (Swagger UI + openapi.json). Lỗi chỉ log cảnh báo.
+  setupPublicApiDocs(app);
 
   const port = process.env.PORT || 3060;
   const server = await app.listen(port);

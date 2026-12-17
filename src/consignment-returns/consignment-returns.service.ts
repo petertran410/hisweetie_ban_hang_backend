@@ -27,6 +27,10 @@ import {
   getSeverityFromActionCode,
   renderAuditMessage,
 } from '../audit-logs/audit-templates';
+import {
+  CODE_LOCK_TX_OPTIONS,
+  lockDocumentCode,
+} from '../common/document-code-lock.util';
 
 @Injectable()
 export class ConsignmentReturnsService {
@@ -38,6 +42,9 @@ export class ConsignmentReturnsService {
   ) {}
 
   private async generateCode(tx: any): Promise<string> {
+    // Khóa theo transaction để 2 lần tạo phiếu hoàn ký gửi cùng lúc không ra trùng
+    // mã (xem document-code-lock.util); khóa giữ tới commit/rollback.
+    await lockDocumentCode(tx, 'consignmentReturns.generateCode');
     const last = await tx.consignmentReturn.findFirst({
       orderBy: { id: 'desc' },
     });
@@ -220,7 +227,7 @@ export class ConsignmentReturnsService {
       });
 
       return created;
-    });
+    }, CODE_LOCK_TX_OPTIONS);
 
     // Ghi audit log sau khi nghiệp vụ đã commit (truy vết ai tạo phiếu hoàn ký gửi).
     if (result) {

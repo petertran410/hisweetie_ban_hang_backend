@@ -19,6 +19,15 @@ import {
   SUPPLIER_RETURN_STATUS_LABELS,
 } from './dto';
 import { recalcSupplierDebt } from '../common/supplier-debt.util';
+import {
+  firstFreeCashFlowCode,
+  lockCashFlowCodes,
+  maxCashFlowCodeNumber,
+} from '../cashflows/cash-flow-code.util';
+import {
+  CODE_LOCK_TX_OPTIONS,
+  lockDocumentCode,
+} from '../common/document-code-lock.util';
 import { recalcOnHandForPairs } from '../common/inventory-onhand.util';
 import {
   recalcConditionBucketsForPairs,
@@ -43,6 +52,9 @@ export class SupplierReturnsService {
   // ─── Helpers ─────────────────────────────────────────────────────────────────
 
   private async generateCode(tx: any): Promise<string> {
+    // Khóa theo transaction để 2 lần tạo phiếu trả hàng nhập cùng lúc không ra trùng
+    // mã (xem document-code-lock.util); khóa giữ tới commit/rollback.
+    await lockDocumentCode(tx, 'supplierReturns.generateCode');
     const last = await tx.supplierReturn.findFirst({
       orderBy: { id: 'desc' },
       select: { id: true },
@@ -56,20 +68,16 @@ export class SupplierReturnsService {
     tx: any,
   ): Promise<string> {
     const prefix = isReceipt ? 'TT' : 'PC';
-    const regex = new RegExp(`^${prefix}\\d{6}$`);
-
-    const allCF = await tx.cashFlow.findMany({
-      where: { code: { startsWith: prefix }, isReceipt },
-      select: { code: true },
-    });
-
-    const numbers = allCF
-      .map((cf: any) => cf.code)
-      .filter((code: string) => regex.test(code))
-      .map((code: string) => parseInt(code.replace(prefix, ''), 10));
-
-    const maxNumber = numbers.length > 0 ? Math.max(...numbers) : 0;
-    return `${prefix}${String(maxNumber + 1).padStart(6, '0')}`;
+    // Khóa chung mọi mã phiếu thu/chi (xem cash-flow-code.util); số lớn nhất
+    // + 1 như trước.
+    await lockCashFlowCodes(tx);
+    const maxNumber = await maxCashFlowCodeNumber(tx, prefix, isReceipt);
+    return firstFreeCashFlowCode(
+      tx,
+      prefix,
+      maxNumber + 1,
+      'Không thể tạo mã phiếu thu/chi duy nhất',
+    );
   }
 
   /**
@@ -683,7 +691,7 @@ export class SupplierReturnsService {
       });
 
       return supplierReturn;
-    });
+    }, CODE_LOCK_TX_OPTIONS);
   }
 
   async updateStep1(id: number, dto: UpdateStep1Dto, userId: number) {
@@ -1134,6 +1142,9 @@ export class SupplierReturnsService {
 
   async confirmRefund(id: number, dto: ConfirmRefundDto, userId: number) {
     return this.prisma.$transaction(async (tx) => {
+      // Khóa mã phiếu thu/chi TRƯỚC mọi khóa/ghi khác trong giao dịch này
+      // (xem cash-flow-code.util) để không có 2 giao dịch chờ nhau.
+      await lockCashFlowCodes(tx);
       const supplierReturn = await tx.supplierReturn.findUnique({
         where: { id },
         include: {
@@ -1304,7 +1315,7 @@ export class SupplierReturnsService {
       });
 
       return this.findOne(id);
-    });
+    }, CODE_LOCK_TX_OPTIONS);
   }
 
   // ─── cancel ──────────────────────────────────────────────────────────────────
