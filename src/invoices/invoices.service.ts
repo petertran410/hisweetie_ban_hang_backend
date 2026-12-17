@@ -3869,6 +3869,7 @@ export class InvoicesService {
             customerId: updateCustomerId,
             branchId: dto.branchId ?? currentInvoice.branchId,
             existingSalesEventId: currentInvoice.salesEventId,
+            sourceInvoiceId: currentInvoice.id,
             items: effectiveItems,
             consumeOrder: currentInvoice.orderId
               ? { orderId: currentInvoice.orderId, items: effectiveItems }
@@ -4003,6 +4004,13 @@ export class InvoicesService {
             priceBook: true,
           },
         });
+
+        // Hóa đơn nguồn của sự kiện bán hàng: chuyển liên kết sang bản .xx mới
+        await this.salesEvents?.replaceSourceInvoice(
+          tx,
+          currentInvoice.id,
+          newInvoice.id,
+        );
 
         // Repoint các phiếu báo đơn (giao hàng / đóng hàng / loading) đang trỏ
         // tới hóa đơn cũ (vừa bị hủy) sang hóa đơn mới (.01). Vì newInvoice.id là

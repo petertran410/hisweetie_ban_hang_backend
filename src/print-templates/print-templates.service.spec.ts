@@ -409,7 +409,13 @@ describe('PrintTemplatesService', () => {
       ['items removed after full payment', 80, 30, 130, 0],
     ])(
       'encodes the remaining amount when %s',
-      async (_scenario, totalAmount, shippingFee, paidAmount, expectedAmount) => {
+      async (
+        _scenario,
+        totalAmount,
+        shippingFee,
+        paidAmount,
+        expectedAmount,
+      ) => {
         const grandTotal = totalAmount + shippingFee;
         const debtAmount = grandTotal - paidAmount;
         const entity = {
@@ -470,6 +476,29 @@ describe('PrintTemplatesService', () => {
       expect(url.searchParams.get('accountName')).toBe('EVENT ACCOUNT');
       expect(data.So_Tai_Khoan_QR).toBe('64508888');
       expect(data.Chu_Tai_Khoan_QR).toBe('EVENT ACCOUNT');
+    });
+
+    it('sự kiện dùng TK nhập tay (không có trong POS) → QR theo TK đó', async () => {
+      const data = await (createService() as any)[mapper]({
+        code: 'HDSK003',
+        soldBy: { bankAccountMapping: { bankAccount: bank } },
+        salesEvent: {
+          bankAccount: null,
+          qrBankCode: 'VCB',
+          qrBankName: 'Vietcombank',
+          qrAccountNumber: '0071000123456',
+          qrAccountHolder: 'NGUYEN VAN SU KIEN',
+        },
+        debtAmount: 50,
+      });
+      const src = String(data.Ma_QR_Code)
+        .match(/src="([^"]+)"/)?.[1]
+        ?.replace(/&amp;/g, '&');
+      expect(new URL(src!).pathname).toBe(
+        '/image/VCB-0071000123456-qr_only.png',
+      );
+      expect(data.Chu_Tai_Khoan_QR).toBe('NGUYEN VAN SU KIEN');
+      expect(data.Ten_Ngan_Hang_QR).toBe('Vietcombank');
     });
 
     it('sự kiện không chọn TK → vẫn dùng TK của người bán', async () => {
@@ -555,7 +584,11 @@ describe('PrintTemplatesService', () => {
       expect(
         vars(
           { deliveryMode: 'direct' },
-          { address: '12 Lê Lợi', wardName: 'Phường Bến Thành', locationName: 'TP HCM' },
+          {
+            address: '12 Lê Lợi',
+            wardName: 'Phường Bến Thành',
+            locationName: 'TP HCM',
+          },
         ),
       ).toBe('Giao trực tiếp: 12 Lê Lợi, Phường Bến Thành, TP HCM');
       expect(vars({ deliveryMode: null })).toBe('');

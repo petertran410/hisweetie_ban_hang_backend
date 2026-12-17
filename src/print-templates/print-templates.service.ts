@@ -5,6 +5,7 @@ import {
 } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { createDocumentQrPayload } from '../common/document-qr.util';
+import { salesEventQrAccount } from '../sales-events/sales-event-qr.util';
 import { pickCustomerAddress } from '../common/address-resolver.util';
 import { INVOICE_STATUS } from '../invoices/dto/invoice-status.constants';
 import * as QRCode from 'qrcode';
@@ -553,7 +554,15 @@ export class PrintTemplatesService {
           },
         },
         // Bán hàng sự kiện: QR dùng TK cố định của sự kiện
-        salesEvent: { select: { bankAccount: true } },
+        salesEvent: {
+          select: {
+            bankAccount: true,
+            qrBankCode: true,
+            qrBankName: true,
+            qrAccountNumber: true,
+            qrAccountHolder: true,
+          },
+        },
         creator: { select: USER_PUBLIC_SELECT },
         branch: true,
         delivery: true,
@@ -630,7 +639,15 @@ export class PrintTemplatesService {
           },
         },
         // Bán hàng sự kiện: QR dùng TK cố định của sự kiện
-        salesEvent: { select: { bankAccount: true } },
+        salesEvent: {
+          select: {
+            bankAccount: true,
+            qrBankCode: true,
+            qrBankName: true,
+            qrAccountNumber: true,
+            qrAccountHolder: true,
+          },
+        },
         creator: { select: USER_PUBLIC_SELECT },
         branch: true,
         delivery: true,
@@ -1051,7 +1068,7 @@ export class PrintTemplatesService {
         Math.max(0, Number(inv.debtAmount || 0)),
         inv.code,
         true,
-        inv.salesEvent?.bankAccount,
+        salesEventQrAccount(inv.salesEvent),
       ),
       ...(await this.documentQrVars('invoice', inv.code)),
       Ma_Hoa_Don: inv.code || '',
@@ -1137,7 +1154,7 @@ export class PrintTemplatesService {
         Math.max(0, Number(o.debtAmount || 0)),
         o.code,
         true,
-        o.salesEvent?.bankAccount,
+        salesEventQrAccount(o.salesEvent),
       ),
       Ma_Don_Hang: o.code || '',
       Ghi_Chu: o.description || '',

@@ -2741,8 +2741,9 @@ model Settings {
 }
 
 /// Bán hàng sự kiện (/cai-dat/su-kien): 1 khách chung cho mọi chứng từ tại sự kiện; khi bán cho khách này
-/// ở chi nhánh branchId thì chỉ bán được SP trong các phiếu chuyển transferIds, tồn = SL nhận − đã bán;
-/// QR thanh toán trên mẫu in dùng bankAccountId thay TK của người bán.
+/// ở chi nhánh branchId thì chỉ bán được SP trong hàng nguồn (phiếu chuyển transferIds + hóa đơn invoiceIds),
+/// tồn = SL nguồn − đã bán; QR thanh toán trên mẫu in dùng TK của sự kiện (bankAccountId hoặc TK nhập tay qr*)
+/// thay TK của người bán.
 model SalesEvent {
   id            Int          @id @default(autoincrement())
   name          String
@@ -2751,8 +2752,15 @@ model SalesEvent {
   branchId      Int          @map("branch_id")
   /// Phiếu chuyển cấp hàng (Đã nhận, cùng chi nhánh nhận). Nhiều phiếu = bổ sung hàng giữa sự kiện.
   transferIds   Int[]        @default([]) @map("transfer_ids")
-  /// TK ngân hàng cho QR thanh toán trên mẫu in đơn/hóa đơn của sự kiện
+  /// Hóa đơn cấp hàng (chưa hủy): SL trên hóa đơn − SL trả đã nhập kho; không tính là "đã bán" của sự kiện.
+  invoiceIds    Int[]        @default([]) @map("invoice_ids")
+  /// TK ngân hàng trong POS cho QR thanh toán trên mẫu in đơn/hóa đơn của sự kiện
   bankAccountId Int?         @map("bank_account_id")
+  /// TK QR nhập tay (không cần có trong POS), dùng khi bankAccountId trống. bankCode theo VietQR.
+  qrBankCode      String?    @map("qr_bank_code")
+  qrBankName      String?    @map("qr_bank_name")
+  qrAccountNumber String?    @map("qr_account_number")
+  qrAccountHolder String?    @map("qr_account_holder")
   isActive      Boolean      @default(true) @map("is_active")
   note          String?
   createdById   Int          @map("created_by_id")
