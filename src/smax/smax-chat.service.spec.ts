@@ -62,14 +62,27 @@ const makeService = (env: Record<string, string> = {}) => {
     invoice: {
       findMany: jest.fn(({ where }) =>
         Promise.resolve(
-          (where.id.in as number[]).filter((id) => id === 7 || id === 8).map((id) => ({ id, code: `HD00000${id}` })),
+          [7, 8]
+            .map((id) => ({ id, code: `HD00000${id}` }))
+            .filter((d) => (where.id ? (where.id.in as number[]).includes(d.id) : (where.code.in as string[]).includes(d.code))),
         ),
       ),
     },
     order: {
       findMany: jest.fn(({ where }) =>
         Promise.resolve(
-          (where.id.in as number[]).filter((id) => id === 7 || id === 8).map((id) => ({ id, code: `DH00000${id}` })),
+          [7, 8]
+            .map((id) => ({ id, code: `DH00000${id}` }))
+            .filter((d) => (where.id ? (where.id.in as number[]).includes(d.id) : (where.code.in as string[]).includes(d.code))),
+        ),
+      ),
+    },
+    consignment: {
+      findMany: jest.fn(({ where }) =>
+        Promise.resolve(
+          [3]
+            .map((id) => ({ id, code: `KG00000${id}` }))
+            .filter((d) => (where.id ? (where.id.in as number[]).includes(d.id) : (where.code.in as string[]).includes(d.code))),
         ),
       ),
     },
@@ -166,6 +179,7 @@ const makeService = (env: Record<string, string> = {}) => {
     api,
     audit,
     lark,
+    prisma,
   };
 };
 
@@ -592,6 +606,189 @@ describe('SmaxChatService', () => {
     expect(sg.users.map((u) => u.id).sort()).toEqual([16, 56]);
     const other = await service.deliveryBookingSenders(4);
     expect(other.users).toHaveLength(3);
+  });
+
+  describe('lịch sử / thu hồi / gửi lại tin đặt xe', () => {
+    const TEXT = '🚚 ĐẶT XE GIAO HÀNG\nHD000007, HD000008';
+    const sentAt = new Date(Date.now() - 60 * 60_000);
+    const booking = (id: number, invoiceId: number, extra: Record<string, unknown> = {}, at = sentAt) => ({
+      id,
+      actionCode: 'SMAX_DELIVERY_BOOKING',
+      createdAt: at,
+      userId: 3,
+      userName: 'Kho',
+      entityType: 'invoices',
+      entityId: String(invoiceId),
+      entityCode: `HD00000${invoiceId}`,
+      metadata: { text: TEXT, invoiceCodes: ['HD000007', 'HD000008'], ...extra },
+    });
+    const setup = (logs: any[]) => {
+      const ctx = makeService();
+      const auditLog = ctx.prisma.auditLog as any;
+      auditLog.findUnique = jest.fn(({ where }) => Promise.resolve(logs.find((l) => l.id === where.id) ?? null));
+      auditLog.findFirst = jest.fn().mockResolvedValue(null);
+      auditLog.findMany = jest.fn(({ where }) =>
+        Promise.resolve(
+          logs.filter(
+            (l) =>
+              (where.actionCode?.in ?? [where.actionCode]).includes(l.actionCode) &&
+              (!where.entityId || l.entityId === where.entityId),
+          ),
+        ),
+      );
+      return ctx;
+    };
+
+    it('gửi: lưu batchId (+ pid nếu Smax trả) cho từng hóa đơn của tin', async () => {
+      const { service, api, audit } = makeService();
+      api.sendZaloweb.mockResolvedValueOnce({ pid: 'zlw8611234968211' });
+      await service.bookDelivery(actor, { invoiceIds: [7, 8], text: 'Đặt xe', confirmed: true });
+      const metas = audit.create.mock.calls.map(([a]: any[]) => a.metadata);
+      expect(metas).toHaveLength(2);
+      expect(metas[0].batchId).toMatch(/^[0-9a-f]{16}$/);
+      expect(metas[1].batchId).toBe(metas[0].batchId);
+      expect(metas[0].msgPid).toBe('zlw8611234968211');
+    });
+
+    it('lịch sử: tin mới nhất trước, đánh dấu tin đã thu hồi, chỉ cho thu hồi trong 24 giờ', async () => {
+      const old = booking(1, 7, {}, new Date(Date.now() - 30 * 60 * 60_000));
+      const recent = booking(5, 7, { resendOf: 1 });
+      const recall = {
+        id: 6,
+        actionCode: 'SMAX_DELIVERY_BOOKING_RECALL',
+        createdAt: new Date(),
+        userName: 'Admin',
+        entityId: '7',
+        metadata: { bookingLogId: 5 },
+      };
+      const { service } = setup([recall, recent, old]);
+      const rows = await service.deliveryBookingHistory({ invoiceId: 7 });
+      expect(rows.map((r) => r.id)).toEqual([5, 1]);
+      expect(rows[0]).toMatchObject({
+        resendOf: 1,
+        recalledBy: 'Admin',
+        canRecall: false,
+        codes: ['HD000007', 'HD000008'],
+        docs: [
+          { id: 7, code: 'HD000007', entityType: 'invoices' },
+          { id: 8, code: 'HD000008', entityType: 'invoices' },
+        ],
+      });
+      expect(rows[1]).toMatchObject({ recalledAt: null, canRecall: false, text: TEXT });
+    });
+
+    it('thu hồi: nhật ký cũ chưa có pid → tìm tin theo nội dung + giờ gửi, ghi thu hồi cho mọi hóa đơn của tin', async () => {
+      const { service, api, audit } = setup([booking(1, 7), booking(2, 8)]);
+      api.getMessages.mockResolvedValue([
+        { pid: 'zlwOTHER', sender_pid: 'zlwX', message: TEXT, created_at: sentAt.toISOString() },
+        { pid: 'zlwFAR', sender_pid: PAGE, message: TEXT, created_at: new Date(sentAt.getTime() - 20 * 60_000).toISOString() },
+        { pid: 'zlw8611234968211', sender_pid: PAGE, message: `${TEXT}\r\n`, created_at: new Date(sentAt.getTime() + 800).toISOString() },
+      ]);
+      await service.recallDeliveryBooking(actor, 2, { confirmed: true, canOrders: false });
+      expect(api.messageAction).toHaveBeenCalledWith(PAGE, 'zlw612515329498631054', 'zlw8611234968211', 'recall');
+      const recalls = audit.create.mock.calls.map(([a]: any[]) => a);
+      expect(recalls.map((a: any) => [a.actionCode, a.entityId, a.metadata.bookingLogId])).toEqual([
+        ['SMAX_DELIVERY_BOOKING_RECALL', '7', 1],
+        ['SMAX_DELIVERY_BOOKING_RECALL', '8', 2],
+      ]);
+    });
+
+    it('thu hồi: quá 24 giờ / đã thu hồi / không tìm thấy tin → báo lỗi, không gọi Smax', async () => {
+      const tooOld = booking(1, 7, { msgPid: 'zlw1' }, new Date(Date.now() - 25 * 60 * 60_000));
+      const { service, api, prisma } = setup([tooOld, booking(2, 7, { batchId: 'b2' }), booking(3, 7, { batchId: 'b3' })]);
+      await expect(service.recallDeliveryBooking(actor, 1, { confirmed: true, canOrders: true })).rejects.toBeInstanceOf(
+        BadRequestException,
+      );
+      (prisma.auditLog as any).findFirst.mockResolvedValueOnce({ id: 9 });
+      await expect(service.recallDeliveryBooking(actor, 2, { confirmed: true, canOrders: true })).rejects.toBeInstanceOf(
+        ConflictException,
+      );
+      api.getMessages.mockResolvedValue([]);
+      await expect(service.recallDeliveryBooking(actor, 3, { confirmed: true, canOrders: true })).rejects.toBeInstanceOf(
+        NotFoundException,
+      );
+      await expect(service.recallDeliveryBooking(actor, 99, { confirmed: true, canOrders: true })).rejects.toBeInstanceOf(
+        NotFoundException,
+      );
+      expect(api.messageAction).not.toHaveBeenCalled();
+    });
+
+    it('gộp hóa đơn + phiếu ký gửi 1 tin: nhật ký từng chứng từ đúng loại; không gộp với đơn đặt hàng', async () => {
+      const { service, api, audit } = makeService();
+      await expect(
+        service.bookDelivery(actor, { consignmentIds: [3], orderIds: [7], text: 'Đặt xe', confirmed: true }),
+      ).rejects.toBeInstanceOf(BadRequestException);
+      await expect(
+        service.bookDelivery(actor, { consignmentIds: [99], text: 'Đặt xe', confirmed: true }),
+      ).rejects.toThrow('Không tìm thấy phiếu ký gửi');
+      await service.bookDelivery(actor, { invoiceIds: [7], consignmentIds: [3], text: 'Đặt xe', confirmed: true });
+      expect(api.sendZaloweb).toHaveBeenCalledTimes(1);
+      const created = audit.create.mock.calls.map(([a]: any[]) => a);
+      expect(created.map((a: any) => [a.entityType, a.entityCode])).toEqual([
+        ['invoices', 'HD000007'],
+        ['consignments', 'KG000003'],
+      ]);
+      expect(created[1].message).toContain('phiếu ký gửi KG000003 (gộp chung chuyến với HD000007)');
+      expect(created[1].metadata.codes).toEqual(['HD000007', 'KG000003']);
+    });
+
+    it('sửa tin: thu hồi tin cũ rồi gửi tin mới (ghi editOf)', async () => {
+      const { service, api, audit } = setup([booking(1, 7, { msgPid: 'zlwOLD', batchId: 'b1' })]);
+      await service.editDeliveryBooking(actor, 1, { invoiceId: 7, text: 'Tin mới', confirmed: true }, { canOrders: false });
+      expect(api.messageAction).toHaveBeenCalledWith(PAGE, 'zlw612515329498631054', 'zlwOLD', 'recall');
+      expect(api.sendZaloweb).toHaveBeenCalledWith(PAGE, { grid: '612515329498631054' }, { message: 'Tin mới' });
+      expect(api.messageAction.mock.invocationCallOrder[0]).toBeLessThan(api.sendZaloweb.mock.invocationCallOrder[0]);
+      const created = audit.create.mock.calls.map(([a]: any[]) => a);
+      expect(created.map((a: any) => a.actionCode)).toEqual(['SMAX_DELIVERY_BOOKING_RECALL', 'SMAX_DELIVERY_BOOKING']);
+      expect(created[1]).toMatchObject({ entityId: '7', metadata: expect.objectContaining({ editOf: 1, text: 'Tin mới' }) });
+      expect(created[1].message).toContain('Sửa tin đặt xe');
+    });
+
+    it('sửa tin: thu hồi lỗi → báo lỗi rõ, KHÔNG gửi tin mới; gửi lỗi sau khi thu hồi → báo tin cũ đã thu hồi', async () => {
+      const { service, api, audit } = setup([booking(1, 7, { msgPid: 'zlwOLD', batchId: 'b1' })]);
+      api.messageAction.mockRejectedValueOnce(new Error('Smax 500'));
+      await expect(
+        service.editDeliveryBooking(actor, 1, { invoiceId: 7, text: 'Tin mới', confirmed: true }, { canOrders: false }),
+      ).rejects.toThrow(/Không thu hồi được tin trong nhóm Zalo: Smax 500 — chưa gửi tin mới/);
+      expect(api.sendZaloweb).not.toHaveBeenCalled();
+      expect(audit.create).not.toHaveBeenCalled();
+
+      api.sendZaloweb.mockRejectedValueOnce(new Error('timeout'));
+      await expect(
+        service.editDeliveryBooking(actor, 1, { invoiceId: 7, text: 'Tin mới', confirmed: true }, { canOrders: false }),
+      ).rejects.toThrow(/Đã thu hồi tin cũ nhưng gửi tin mới lỗi: timeout/);
+      // Tin cũ đã thu hồi → vẫn ghi nhật ký thu hồi để bỏ trạng thái Đã đặt xe
+      expect(audit.create).toHaveBeenCalledWith(expect.objectContaining({ actionCode: 'SMAX_DELIVERY_BOOKING_RECALL' }));
+    });
+
+    it('sửa tin: nội dung trống / quá 24 giờ → báo lỗi trước khi thu hồi', async () => {
+      const old = booking(1, 7, { msgPid: 'zlwOLD' }, new Date(Date.now() - 25 * 60 * 60_000));
+      const { service, api } = setup([old]);
+      await expect(
+        service.editDeliveryBooking(actor, 1, { invoiceId: 7, text: '  ', confirmed: true }, { canOrders: false }),
+      ).rejects.toBeInstanceOf(BadRequestException);
+      await expect(
+        service.editDeliveryBooking(actor, 1, { invoiceId: 7, text: 'Tin mới', confirmed: true }, { canOrders: false }),
+      ).rejects.toThrow(/24 giờ — chưa gửi tin mới/);
+      expect(api.messageAction).not.toHaveBeenCalled();
+      expect(api.sendZaloweb).not.toHaveBeenCalled();
+    });
+
+    it('gửi lại: cùng nội dung cho mọi hóa đơn của tin, ghi resendOf; tin đơn đặt hàng cần orders:update', async () => {
+      const order = { ...booking(4, 7), entityType: 'orders', entityCode: 'DH000007' };
+      const { service, api, audit } = setup([booking(1, 7, { batchId: 'b1' }), booking(2, 8, { batchId: 'b1' }), order]);
+      await service.resendDeliveryBooking(actor, 2, { confirmed: true, canOrders: false });
+      expect(api.sendZaloweb).toHaveBeenCalledWith(PAGE, { grid: '612515329498631054' }, { message: TEXT });
+      const created = audit.create.mock.calls.map(([a]: any[]) => a);
+      expect(created.map((a: any) => [a.entityCode, a.metadata.resendOf])).toEqual([
+        ['HD000007', 2],
+        ['HD000008', 2],
+      ]);
+      expect(created[0].message).toContain('Gửi lại tin đặt xe');
+      await expect(service.resendDeliveryBooking(actor, 4, { confirmed: true, canOrders: false })).rejects.toBeInstanceOf(
+        ForbiddenException,
+      );
+    });
   });
 
   it('safeFileName: bỏ dấu, ký tự lạ, giữ đuôi', () => {

@@ -85,7 +85,7 @@ export class InvoicesController {
 
   // Đặt xe giao hàng: mọi người dùng đã đăng nhập, chỉ hóa đơn thuộc chi nhánh được phép
   @Get('delivery-booking/candidates')
-  @ApiOperation({ summary: 'Hóa đơn còn cần giao để chọn đặt xe' })
+  @ApiOperation({ summary: 'Hóa đơn, phiếu ký gửi còn cần giao để chọn đặt xe' })
   deliveryBookingCandidates(
     @Query('branchId') branchId: string,
     @Query('search') search: string,
@@ -100,20 +100,28 @@ export class InvoicesController {
   }
 
   @Get('delivery-booking/docs')
-  @ApiOperation({ summary: 'Dữ liệu soạn tin đặt xe của các hóa đơn' })
-  deliveryBookingDocs(@Query('ids') ids: string, @CurrentUser() user: any) {
-    const list = String(ids || '')
-      .split(',')
-      .map(Number)
-      .filter((n) => Number.isInteger(n) && n > 0);
-    if (!list.length || list.length > 30) {
-      throw new BadRequestException('Chọn từ 1 đến 30 hóa đơn');
+  @ApiOperation({ summary: 'Dữ liệu soạn tin đặt xe của hóa đơn / phiếu ký gửi' })
+  deliveryBookingDocs(
+    @Query('ids') ids: string,
+    @Query('consignmentIds') consignmentIds: string,
+    @CurrentUser() user: any,
+  ) {
+    const parse = (v: string) =>
+      String(v || '')
+        .split(',')
+        .map(Number)
+        .filter((n) => Number.isInteger(n) && n > 0);
+    const list = parse(ids);
+    const consignments = parse(consignmentIds);
+    const total = list.length + consignments.length;
+    if (!total || total > 30) {
+      throw new BadRequestException('Chọn từ 1 đến 30 hóa đơn / phiếu ký gửi');
     }
-    return this.invoicesService.findDeliveryBookingDocs(list, user);
+    return this.invoicesService.findDeliveryBookingDocs(list, user, consignments);
   }
 
   @Post('delivery-booking/scan-resolve')
-  @ApiOperation({ summary: 'Tra cứu hóa đơn từ QR phiếu giao hàng để đặt xe' })
+  @ApiOperation({ summary: 'Tra cứu hóa đơn / phiếu ký gửi từ QR để đặt xe' })
   resolveBookingScan(
     @Body() dto: ResolveBookingScanDto,
     @CurrentUser() user: any,

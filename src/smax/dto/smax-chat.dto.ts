@@ -473,6 +473,14 @@ export class DeliveryBookingDto {
   @IsInt({ each: true })
   invoiceIds?: number[];
 
+  // Phiếu ký gửi: gộp được chung tin với hóa đơn
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(10)
+  @Type(() => Number)
+  @IsInt({ each: true })
+  consignmentIds?: number[];
+
   // Đặt xe từ đơn đặt hàng (không gộp chung với hóa đơn trong 1 tin)
   @IsOptional()
   @Type(() => Number)
@@ -491,6 +499,31 @@ export class DeliveryBookingDto {
   @MaxLength(2000)
   text: string;
 
+  @IsOptional()
+  @IsBoolean()
+  confirmed?: boolean;
+}
+
+/** Lịch sử tin đặt xe của 1 hóa đơn hoặc 1 đơn đặt hàng. */
+export class DeliveryBookingHistoryQueryDto {
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  invoiceId?: number;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  consignmentId?: number;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  orderId?: number;
+}
+
+/** Thu hồi / gửi lại 1 tin đặt xe đã gửi. */
+export class DeliveryBookingActionDto {
   @IsOptional()
   @IsBoolean()
   confirmed?: boolean;

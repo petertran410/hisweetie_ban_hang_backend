@@ -14,6 +14,13 @@ import { existsSync } from 'fs';
 import { mkdir, writeFile } from 'fs/promises';
 import { randomBytes } from 'crypto';
 import { join } from 'path';
+import type { Prisma } from '@prisma/client';
+import {
+  DELIVERY_BOOKING_CODE,
+  DELIVERY_RECALL_CODE,
+  DELIVERY_RECALL_WINDOW_MS,
+  bookingMeta,
+} from '../common/delivery-booking-status.util';
 import { PrismaService } from '../prisma/prisma.service';
 import { AuditLogsService } from '../audit-logs/audit-logs.service';
 import { UploadService } from '../upload/upload.service';
@@ -239,6 +246,46 @@ export interface ChatAttachmentInput {
 }
 // Kênh Zalo cá nhân: tid / pid hội thoại = "zlw" + ID Zalo (đã kiểm chứng 26/10).
 const ZALOWEB_PREFIX = 'zlw';
+
+export type BookingEntity = 'invoices' | 'consignments' | 'orders';
+/** 1 chứng từ của tin đặt xe (nhật ký ghi theo entityType). */
+export interface BookingDoc {
+  id: number;
+  code: string;
+  entityType: BookingEntity;
+}
+const DOC_LABEL: Record<BookingEntity, string> = {
+  invoices: 'hóa đơn',
+  consignments: 'phiếu ký gửi',
+  orders: 'đơn đặt hàng',
+};
+
+/** 1 tin đặt xe: hóa đơn + phiếu ký gửi (gộp được), hoặc đơn đặt hàng (đi riêng). */
+interface DeliveryBookingInput {
+  invoiceId?: number;
+  invoiceIds?: number[];
+  consignmentIds?: number[];
+  orderId?: number;
+  orderIds?: number[];
+  text: string;
+  confirmed?: boolean;
+}
+
+/** Mã các chứng từ gộp trong 1 tin đặt xe (theo thứ tự người nhận). */
+const bookingCodes = (metadata: Prisma.JsonValue): string[] => {
+  const meta = bookingMeta(metadata);
+  const codes = meta.codes ?? meta.invoiceCodes ?? meta.orderCodes;
+  return Array.isArray(codes) ? codes.filter((c): c is string => typeof c === 'string') : [];
+};
+
+const normalizeMessageText = (text: string) => text.replace(/\r\n?/g, '\n').trim();
+
+/** pid tin vừa gửi nếu Smax trả kèm (dạng "zlw" + số); không có → tìm lại khi cần. */
+const sentMessagePid = (res: unknown): string | null => {
+  const body = res as { pid?: unknown; data?: { pid?: unknown } } | null;
+  const pid = body?.pid ?? body?.data?.pid;
+  return typeof pid === 'string' && /^zlw\d{3,25}$/.test(pid) ? pid : null;
+};
 // tid mọi kênh: tiền tố nền tảng + id (zlw…, zl…, fb…, ig…, sp…, ttw…, ctm…)
 const THREAD_TID = /^[a-z]{2,4}[A-Za-z0-9_-]{3,64}$/;
 
@@ -1383,70 +1430,132 @@ export class SmaxChatService {
    * vào nhóm đặt xe qua kênh cố định — không cần kênh liên kết với người bấm (quyền invoices:update
    * cho hóa đơn, orders:update cho đơn đặt hàng — controller kiểm tra), ghi nhật ký theo từng chứng từ.
    */
-  async bookDelivery(
-    actor: ChatActor,
-    dto: {
-      invoiceId?: number;
-      invoiceIds?: number[];
-      orderId?: number;
-      orderIds?: number[];
-      text: string;
-      confirmed?: boolean;
-    },
-  ) {
+  async bookDelivery(actor: ChatActor, dto: DeliveryBookingInput) {
+    const next = await this.prepareDeliveryBooking(dto);
+    return this.sendDeliveryBooking(actor, { docs: next.docs, text: next.text, confirmed: dto.confirmed });
+  }
+
+  /** Kiểm tra nội dung + chứng từ của 1 tin đặt xe (chưa gửi gì). */
+  private async prepareDeliveryBooking(dto: DeliveryBookingInput) {
     const text = dto.text.trim();
     if (!text) throw new BadRequestException('Nội dung tin nhắn trống');
     const pickIds = (many?: number[], one?: number) => [
       ...new Set(many?.length ? many : one ? [one] : []),
     ];
     const invoiceIds = pickIds(dto.invoiceIds, dto.invoiceId);
+    const consignmentIds = pickIds(dto.consignmentIds);
     const orderIds = pickIds(dto.orderIds, dto.orderId);
-    if (invoiceIds.length && orderIds.length) {
+    // Hóa đơn + phiếu ký gửi gộp được 1 tin (như Báo đơn); đơn đặt hàng thì đi riêng
+    if (orderIds.length && (invoiceIds.length || consignmentIds.length)) {
       throw new BadRequestException(
-        'Không gộp hóa đơn và đơn đặt hàng trong cùng 1 tin đặt xe',
+        'Không gộp đơn đặt hàng với hóa đơn / phiếu ký gửi trong cùng 1 tin đặt xe',
       );
     }
-    const isOrder = orderIds.length > 0;
-    const ids = isOrder ? orderIds : invoiceIds;
-    if (!ids.length) {
-      throw new BadRequestException('Chưa chọn hóa đơn hoặc đơn đặt hàng');
+    if (!invoiceIds.length && !consignmentIds.length && !orderIds.length) {
+      throw new BadRequestException('Chưa chọn hóa đơn, phiếu ký gửi hoặc đơn đặt hàng');
     }
-    const docs = isOrder
-      ? await this.prisma.order.findMany({
-          where: { id: { in: ids } },
-          select: { id: true, code: true },
-        })
-      : await this.prisma.invoice.findMany({
-          where: { id: { in: ids } },
-          select: { id: true, code: true },
-        });
-    const docLabel = isOrder ? 'đơn đặt hàng' : 'hóa đơn';
-    if (docs.length !== ids.length) {
-      throw new NotFoundException(`Không tìm thấy ${docLabel}`);
+    const select = { id: true, code: true };
+    const [invoices, consignments, orders] = await Promise.all([
+      invoiceIds.length ? this.prisma.invoice.findMany({ where: { id: { in: invoiceIds } }, select }) : [],
+      consignmentIds.length
+        ? this.prisma.consignment.findMany({ where: { id: { in: consignmentIds } }, select })
+        : [],
+      orderIds.length ? this.prisma.order.findMany({ where: { id: { in: orderIds } }, select }) : [],
+    ]);
+    if (invoices.length !== invoiceIds.length) throw new NotFoundException('Không tìm thấy hóa đơn');
+    if (consignments.length !== consignmentIds.length) throw new NotFoundException('Không tìm thấy phiếu ký gửi');
+    if (orders.length !== orderIds.length) throw new NotFoundException('Không tìm thấy đơn đặt hàng');
+    const docs: BookingDoc[] = [
+      ...invoices.map((d) => ({ ...d, entityType: 'invoices' as const })),
+      ...consignments.map((d) => ({ ...d, entityType: 'consignments' as const })),
+      ...orders.map((d) => ({ ...d, entityType: 'orders' as const })),
+    ];
+    return { docs, isOrder: orders.length > 0, text };
+  }
+
+  /**
+   * Sửa tin đặt xe = thu hồi tin cũ rồi gửi tin mới. Thu hồi lỗi → báo lỗi, KHÔNG gửi tin mới
+   * (nhóm không có 2 tin cùng lúc). Thu hồi xong mà gửi lỗi → báo rõ tin cũ đã thu hồi.
+   */
+  async editDeliveryBooking(
+    actor: ChatActor,
+    logId: number,
+    dto: DeliveryBookingInput,
+    opts: { canOrders: boolean },
+  ) {
+    const next = await this.prepareDeliveryBooking(dto);
+    const log = await this.deliveryBookingLog(logId, opts.canOrders);
+    if (next.isOrder !== (log.entityType === 'orders')) {
+      throw new BadRequestException('Tin mới phải cùng loại chứng từ với tin cũ (đơn đặt hàng đi riêng)');
     }
+    try {
+      await this.recallDeliveryBooking(actor, logId, { confirmed: dto.confirmed, canOrders: opts.canOrders });
+    } catch (e) {
+      if (e instanceof HttpException) {
+        throw new HttpException(`${e.message} — chưa gửi tin mới, tin cũ vẫn giữ nguyên.`, e.getStatus());
+      }
+      throw e;
+    }
+    try {
+      return await this.sendDeliveryBooking(actor, {
+        docs: next.docs,
+        text: next.text,
+        confirmed: dto.confirmed,
+        editOf: logId,
+      });
+    } catch (e) {
+      throw new BadGatewayException(
+        `Đã thu hồi tin cũ nhưng gửi tin mới lỗi: ${(e as Error).message}. ` +
+          `Hiện chưa có tin đặt xe trong nhóm — hãy gửi lại tin đặt xe.`,
+      );
+    }
+  }
+
+  /**
+   * Gửi 1 tin đặt xe vào nhóm cố định rồi ghi nhật ký từng chứng từ (cùng `batchId` để thu hồi /
+   * gửi lại cả tin). `resendOf` = id nhật ký của tin gốc khi gửi lại.
+   */
+  private async sendDeliveryBooking(
+    actor: ChatActor,
+    input: {
+      docs: BookingDoc[];
+      text: string;
+      confirmed?: boolean;
+      resendOf?: number;
+      editOf?: number;
+    },
+  ) {
+    const { docs, text } = input;
     const channel = await this.deliveryBookingChannel();
     if (channel.connectionError) {
       throw new ConflictException(
         `Kênh "${channel.name}" đang mất kết nối — làm mới kết nối trên Smax trước khi gửi`,
       );
     }
-    if (this.confirmBeforeSend && !dto.confirmed) {
+    if (this.confirmBeforeSend && !input.confirmed) {
       throw new BadRequestException('Môi trường thử nghiệm: cần xác nhận trước khi gửi tin');
     }
     this.checkRateLimit(actor.id);
 
     const { tid } = this.deliveryBooking;
-    await this.smaxApi.sendZaloweb(channel.pid, { grid: tid.slice(ZALOWEB_PREFIX.length) }, { message: text });
+    const sent: unknown = await this.smaxApi.sendZaloweb(
+      channel.pid,
+      { grid: tid.slice(ZALOWEB_PREFIX.length) },
+      { message: text },
+    );
+    const msgPid = sentMessagePid(sent);
+    const batchId = randomBytes(8).toString('hex');
     const codes = docs.map((d) => d.code);
+    const verb = input.editOf ? 'Sửa tin đặt xe' : input.resendOf ? 'Gửi lại tin đặt xe' : 'Đặt xe giao hàng';
     for (const doc of docs) {
       const others = codes.filter((c) => c !== doc.code);
       await this.auditLogs.create({
         actionType: 'POST',
-        actionCode: 'SMAX_DELIVERY_BOOKING',
-        entityType: isOrder ? 'orders' : 'invoices',
+        actionCode: DELIVERY_BOOKING_CODE,
+        entityType: doc.entityType,
         entityId: String(doc.id),
         entityCode: doc.code,
-        message: `Đặt xe giao hàng ${docLabel} ${doc.code}${
+        message: `${verb} ${DOC_LABEL[doc.entityType]} ${doc.code}${
           others.length ? ` (gộp chung chuyến với ${others.join(', ')})` : ''
         }: gửi tin Zalo qua kênh "${channel.name}" vào nhóm đặt xe`,
         userId: actor.id,
@@ -1455,11 +1564,244 @@ export class SmaxChatService {
           pagePid: channel.pid,
           tid,
           text,
-          ...(isOrder ? { orderCodes: codes } : { invoiceCodes: codes }),
+          batchId,
+          ...(msgPid ? { msgPid } : {}),
+          ...(input.resendOf ? { resendOf: input.resendOf } : {}),
+          ...(input.editOf ? { editOf: input.editOf } : {}),
+          codes,
+          ...(docs[0].entityType === 'orders' ? { orderCodes: codes } : { invoiceCodes: codes }),
         },
       });
     }
     return { ok: true };
+  }
+
+  /** Các tin đặt xe đã gửi của 1 hóa đơn / phiếu ký gửi / đơn đặt hàng (mới nhất trước) + trạng thái thu hồi. */
+  async deliveryBookingHistory(ref: { invoiceId?: number; orderId?: number; consignmentId?: number }) {
+    const entityType: BookingEntity = ref.orderId ? 'orders' : ref.consignmentId ? 'consignments' : 'invoices';
+    const id = ref.orderId ?? ref.consignmentId ?? ref.invoiceId;
+    if (!id) throw new BadRequestException('Chưa chọn chứng từ');
+    const logs = await this.prisma.auditLog.findMany({
+      where: {
+        actionCode: { in: [DELIVERY_BOOKING_CODE, DELIVERY_RECALL_CODE] },
+        entityType,
+        entityId: String(id),
+      },
+      orderBy: { createdAt: 'desc' },
+      take: 200,
+      select: { id: true, actionCode: true, createdAt: true, userName: true, metadata: true },
+    });
+    const recalls = new Map<number, { at: Date; by: string }>();
+    for (const l of logs) {
+      const bookingLogId = Number(bookingMeta(l.metadata).bookingLogId);
+      if (l.actionCode === DELIVERY_RECALL_CODE && bookingLogId) {
+        recalls.set(bookingLogId, { at: l.createdAt, by: l.userName });
+      }
+    }
+    // Mã chứng từ của từng tin → loại + id (để sửa tin gộp nhiều chứng từ)
+    const allCodes = [...new Set(logs.flatMap((l) => bookingCodes(l.metadata)))];
+    const docOf = await this.bookingDocsByCode(allCodes, entityType === 'orders');
+    const now = Date.now();
+    return logs
+      .filter((l) => l.actionCode === DELIVERY_BOOKING_CODE)
+      .map((l) => {
+        const meta = bookingMeta(l.metadata);
+        const recalled = recalls.get(l.id) ?? null;
+        const codes = bookingCodes(l.metadata);
+        return {
+          id: l.id,
+          sentAt: l.createdAt,
+          userName: l.userName,
+          text: typeof meta.text === 'string' ? meta.text : '',
+          codes,
+          docs: codes.map((c) => docOf.get(c)).filter((d): d is BookingDoc => !!d),
+          resendOf: typeof meta.resendOf === 'number' ? meta.resendOf : null,
+          editOf: typeof meta.editOf === 'number' ? meta.editOf : null,
+          recalledAt: recalled?.at ?? null,
+          recalledBy: recalled?.by ?? null,
+          canRecall: !recalled && now - l.createdAt.getTime() < DELIVERY_RECALL_WINDOW_MS,
+        };
+      });
+  }
+
+  /**
+   * Thu hồi tin đặt xe trong nhóm (cả 2 phía, trong 24 giờ). Tin gộp nhiều chứng từ: thu hồi 1 lần,
+   * ghi nhật ký cho mọi chứng từ của tin. Nhật ký cũ chưa lưu pid → tìm tin theo nội dung + giờ gửi.
+   */
+  async recallDeliveryBooking(
+    actor: ChatActor,
+    logId: number,
+    opts: { confirmed?: boolean; canOrders: boolean },
+  ) {
+    const log = await this.deliveryBookingLog(logId, opts.canOrders);
+    if (Date.now() - log.createdAt.getTime() >= DELIVERY_RECALL_WINDOW_MS) {
+      throw new BadRequestException('Chỉ thu hồi được tin đặt xe gửi trong vòng 24 giờ');
+    }
+    const already = await this.prisma.auditLog.findFirst({
+      where: {
+        actionCode: DELIVERY_RECALL_CODE,
+        entityType: log.entityType,
+        entityId: log.entityId,
+        metadata: { path: ['bookingLogId'], equals: log.id },
+      },
+      select: { id: true },
+    });
+    if (already) throw new ConflictException('Tin đặt xe này đã được thu hồi');
+
+    const channel = await this.deliveryBookingChannel();
+    if (channel.connectionError) {
+      throw new ConflictException(`Kênh "${channel.name}" đang mất kết nối — làm mới kết nối trên Smax trước`);
+    }
+    if (this.confirmBeforeSend && !opts.confirmed) {
+      throw new BadRequestException('Môi trường thử nghiệm: cần xác nhận trước khi thu hồi tin');
+    }
+    this.checkRateLimit(actor.id);
+
+    const meta = bookingMeta(log.metadata);
+    const { tid } = this.deliveryBooking;
+    const msgPid =
+      (typeof meta.msgPid === 'string' && meta.msgPid) ||
+      (await this.findDeliveryMessage(channel.pid, String(meta.text ?? ''), log.createdAt));
+    if (!msgPid) {
+      throw new NotFoundException(
+        'Không tìm thấy tin này trong nhóm đặt xe (có thể đã bị thu hồi hoặc xoá trên Zalo)',
+      );
+    }
+    try {
+      await this.smaxApi.messageAction(channel.pid, tid, msgPid, 'recall');
+    } catch (e) {
+      throw new BadGatewayException(`Không thu hồi được tin trong nhóm Zalo: ${(e as Error).message}`);
+    }
+
+    for (const sibling of await this.deliveryBookingBatch(log)) {
+      await this.auditLogs.create({
+        actionType: 'POST',
+        actionCode: DELIVERY_RECALL_CODE,
+        entityType: sibling.entityType,
+        entityId: sibling.entityId ?? undefined,
+        entityCode: sibling.entityCode ?? undefined,
+        message: `Thu hồi tin đặt xe ${sibling.entityCode ?? ''} trong nhóm đặt xe (kênh "${channel.name}")`,
+        userId: actor.id,
+        userName: actor.name,
+        metadata: { pagePid: channel.pid, tid, msgPid, bookingLogId: sibling.id },
+      });
+    }
+    return { ok: true };
+  }
+
+  /** Gửi lại đúng nội dung 1 tin đặt xe (cho mọi chứng từ của tin) thành tin mới. */
+  async resendDeliveryBooking(
+    actor: ChatActor,
+    logId: number,
+    opts: { confirmed?: boolean; canOrders: boolean },
+  ) {
+    const log = await this.deliveryBookingLog(logId, opts.canOrders);
+    const text = String(bookingMeta(log.metadata).text ?? '').trim();
+    if (!text) throw new BadRequestException('Tin đặt xe này không còn nội dung để gửi lại');
+    // Chứng từ của tin theo thứ tự trong tin, bỏ chứng từ đã bị xoá
+    const batch = await this.deliveryBookingBatch(log);
+    const docOf = await this.bookingDocsByCode(
+      batch.map((l) => l.entityCode ?? '').filter(Boolean),
+      log.entityType === 'orders',
+    );
+    const docs = batch
+      .map((l) => docOf.get(l.entityCode ?? ''))
+      .filter((d): d is BookingDoc => !!d && batch.some((l) => l.entityType === d.entityType && Number(l.entityId) === d.id));
+    if (!docs.length) throw new NotFoundException('Không còn chứng từ nào của tin này');
+    return this.sendDeliveryBooking(actor, { docs, text, confirmed: opts.confirmed, resendOf: log.id });
+  }
+
+  /** Mã chứng từ → loại + id (hóa đơn & phiếu ký gửi, hoặc đơn đặt hàng). */
+  private async bookingDocsByCode(codes: string[], orders: boolean): Promise<Map<string, BookingDoc>> {
+    const out = new Map<string, BookingDoc>();
+    if (!codes.length) return out;
+    const where = { code: { in: codes } };
+    const select = { id: true, code: true };
+    if (orders) {
+      for (const d of await this.prisma.order.findMany({ where, select })) out.set(d.code, { ...d, entityType: 'orders' });
+      return out;
+    }
+    const [invoices, consignments] = await Promise.all([
+      this.prisma.invoice.findMany({ where, select }),
+      this.prisma.consignment.findMany({ where, select }),
+    ]);
+    for (const d of invoices) out.set(d.code, { ...d, entityType: 'invoices' });
+    for (const d of consignments) out.set(d.code, { ...d, entityType: 'consignments' });
+    return out;
+  }
+
+  private async deliveryBookingLog(logId: number, canOrders: boolean) {
+    const log = await this.prisma.auditLog.findUnique({
+      where: { id: logId },
+      select: {
+        id: true,
+        actionCode: true,
+        createdAt: true,
+        userId: true,
+        entityType: true,
+        entityId: true,
+        entityCode: true,
+        metadata: true,
+      },
+    });
+    if (!log || log.actionCode !== DELIVERY_BOOKING_CODE) {
+      throw new NotFoundException('Không tìm thấy tin đặt xe');
+    }
+    if (log.entityType === 'orders' && !canOrders) {
+      throw new ForbiddenException('Bạn không có quyền thực hiện thao tác này. Cần quyền: orders:update');
+    }
+    return log;
+  }
+
+  /**
+   * Nhật ký các chứng từ cùng 1 tin đặt xe (theo `batchId`; nhật ký cũ: cùng người gửi, cùng nội
+   * dung, ghi trong vòng vài giây). Luôn gồm chính nhật ký `log`.
+   */
+  private async deliveryBookingBatch(log: {
+    id: number;
+    createdAt: Date;
+    userId: number;
+    entityType: string;
+    metadata: Prisma.JsonValue;
+  }) {
+    const meta = bookingMeta(log.metadata);
+    const t = log.createdAt.getTime();
+    const rows = await this.prisma.auditLog.findMany({
+      where: {
+        actionCode: DELIVERY_BOOKING_CODE,
+        // Tin mới có batchId: gộp được hóa đơn + phiếu ký gửi; nhật ký cũ chỉ 1 loại chứng từ
+        ...(meta.batchId ? {} : { entityType: log.entityType }),
+        userId: log.userId,
+        createdAt: { gte: new Date(t - 15_000), lte: new Date(t + 15_000) },
+      },
+      orderBy: { id: 'asc' },
+      select: { id: true, entityType: true, entityId: true, entityCode: true, metadata: true },
+    });
+    const same = rows.filter((r) => {
+      const m = bookingMeta(r.metadata);
+      return meta.batchId ? m.batchId === meta.batchId : !m.batchId && m.text === meta.text;
+    });
+    return same.some((r) => r.id === log.id)
+      ? same
+      : [{ id: log.id, entityType: log.entityType, entityId: null, entityCode: null, metadata: log.metadata }, ...same];
+  }
+
+  /** pid tin đặt xe do kênh gửi vào nhóm: cùng nội dung, gần giờ gửi nhất (trong 5 phút). */
+  private async findDeliveryMessage(pagePid: string, text: string, sentAt: Date): Promise<string | null> {
+    const want = normalizeMessageText(text);
+    if (!want) return null;
+    const messages = await this.smaxApi.getMessages(
+      pagePid,
+      this.deliveryBooking.tid,
+      new Date(sentAt.getTime() + 2 * 60_000).toISOString(),
+    );
+    let best: { pid: string; diff: number } | null = null;
+    for (const m of messages) {
+      if (m.sender_pid !== pagePid || normalizeMessageText(m.message ?? '') !== want) continue;
+      const diff = Math.abs(new Date(m.created_at).getTime() - sentAt.getTime());
+      if (diff <= 5 * 60_000 && (!best || diff < best.diff)) best = { pid: m.pid, diff };
+    }
+    return best?.pid ?? null;
   }
 
   private async deliveryBookingChannel(): Promise<SmaxPage> {

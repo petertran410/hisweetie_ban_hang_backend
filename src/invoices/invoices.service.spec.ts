@@ -788,6 +788,7 @@ describe('InvoicesService resolveScan — đặt xe giao hàng', () => {
     const prisma = {
       invoice: { findUnique: jest.fn().mockResolvedValue(invoice) },
       consignment: { findUnique: jest.fn() },
+      auditLog: { findMany: jest.fn().mockResolvedValue([]) },
     };
     const service = new InvoicesService(
       prisma as any,
@@ -820,11 +821,26 @@ describe('InvoicesService resolveScan — đặt xe giao hàng', () => {
       'delivery-booking',
       user,
     );
-    expect(doc).toMatchObject({ kind: 'invoice', id: 9, code: 'HD141715' });
+    expect(doc).toMatchObject({ kind: 'invoice', id: 9, code: 'HD141715', deliveryBooking: null });
   });
 
-  it('từ chối phiếu ký gửi và hóa đơn đã giao', async () => {
-    const { service, prisma } = createService({
+  it('nhận phiếu ký gửi còn cần giao (kèm trạng thái đặt xe), từ chối phiếu đã giao', async () => {
+    const { service, prisma } = createService(null);
+    const consignment = { id: 4, code: 'KG0001', branchId: 1, grandTotal: 50, customer: null, consignDate: new Date() };
+    prisma.consignment.findUnique.mockResolvedValueOnce({ ...consignment, status: 3 });
+    const doc = await service.resolveScan(createDocumentQrPayload('consignment', 'KG0001'), 'delivery-booking', user);
+    expect(doc).toMatchObject({ kind: 'consignment', id: 4, code: 'KG0001', deliveryBooking: null });
+    expect(prisma.auditLog.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({ where: expect.objectContaining({ entityType: 'consignments' }) }),
+    );
+    prisma.consignment.findUnique.mockResolvedValueOnce({ ...consignment, status: 5 });
+    await expect(
+      service.resolveScan(createDocumentQrPayload('consignment', 'KG0001'), 'delivery-booking', user),
+    ).rejects.toThrow('Phiếu ký gửi không khả dụng cho đặt xe');
+  });
+
+  it('từ chối hóa đơn đã giao', async () => {
+    const { service } = createService({
       id: 9,
       code: 'HD141715',
       branchId: 1,
@@ -836,14 +852,6 @@ describe('InvoicesService resolveScan — đặt xe giao hàng', () => {
     });
     await expect(
       service.resolveScan(
-        createDocumentQrPayload('consignment', 'KG0001'),
-        'delivery-booking',
-        user,
-      ),
-    ).rejects.toThrow('Chỉ đặt xe cho hóa đơn');
-    expect(prisma.consignment.findUnique).not.toHaveBeenCalled();
-    await expect(
-      service.resolveScan(
         createDocumentQrPayload('invoice', 'HD141715'),
         'delivery-booking',
         user,
@@ -853,9 +861,13 @@ describe('InvoicesService resolveScan — đặt xe giao hàng', () => {
 });
 
 describe('InvoicesService đặt xe giao hàng — danh sách & dữ liệu soạn tin', () => {
-  const make = (findMany: jest.Mock) =>
+  const make = (findMany: jest.Mock, consignments: jest.Mock = jest.fn().mockResolvedValue([])) =>
     new InvoicesService(
-      { invoice: { findMany } } as any,
+      {
+        invoice: { findMany },
+        consignment: { findMany: consignments },
+        auditLog: { findMany: jest.fn().mockResolvedValue([]) },
+      } as any,
       {} as any,
       {} as any,
       {} as any,
@@ -888,6 +900,27 @@ describe('InvoicesService đặt xe giao hàng — danh sách & dữ liệu so�
     expect(where.purchaseDate).toBeUndefined();
   });
 
+  it('danh sách: gồm phiếu ký gửi còn cần giao của chi nhánh, xếp theo ngày mới nhất', async () => {
+    const invoices = jest.fn().mockResolvedValue([
+      { id: 1, code: 'HD1', status: INVOICE_STATUS.PACKED, purchaseDate: new Date('2026-12-18T02:00:00Z') },
+    ]);
+    const consignments = jest.fn().mockResolvedValue([
+      { id: 2, code: 'KG2', status: 3, consignDate: new Date('2026-12-18T03:00:00Z') },
+    ]);
+    const rows = await make(invoices, consignments).findDeliveryBookingCandidates(
+      { branchId: '1', from: '2026-12-18T00:00:00Z', to: '2026-12-18T23:59:59Z' },
+      user,
+    );
+    expect(rows.map((r) => [r.kind, r.code, r.deliveryBooking])).toEqual([
+      ['consignment', 'KG2', null],
+      ['invoice', 'HD1', null],
+    ]);
+    const where = consignments.mock.calls[0][0].where;
+    expect(where.branchId).toBe(1);
+    expect(where.status.in).toEqual([2, 3, 4]);
+    expect(where.consignDate.gte).toEqual(new Date('2026-12-18T00:00:00Z'));
+  });
+
   it('dữ liệu soạn tin: giữ thứ tự chọn, chặn hóa đơn chi nhánh khác', async () => {
     const service = make(
       jest.fn().mockResolvedValue([
@@ -897,6 +930,16 @@ describe('InvoicesService đặt xe giao hàng — danh sách & dữ liệu so�
     );
     const docs = await service.findDeliveryBookingDocs([7, 5], user);
     expect(docs.map((d) => d?.code)).toEqual(['HD7', 'HD5']);
+
+    const withKg = make(
+      jest.fn().mockResolvedValue([{ id: 5, code: 'HD5', branchId: 1 }]),
+      jest.fn().mockResolvedValue([{ id: 3, code: 'KG3', branchId: 1 }]),
+    );
+    const mixed = await withKg.findDeliveryBookingDocs([5], user, [3]);
+    expect(mixed.map((d) => [d.kind, d.code])).toEqual([
+      ['invoice', 'HD5'],
+      ['consignment', 'KG3'],
+    ]);
 
     const other = make(
       jest.fn().mockResolvedValue([{ id: 9, code: 'HD9', branchId: 2 }]),
