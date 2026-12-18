@@ -31,7 +31,9 @@ import {
 } from './smax-chat.service';
 import {
   ChatMessagesQueryDto,
+  DeliveryBookingActionDto,
   DeliveryBookingDto,
+  DeliveryBookingHistoryQueryDto,
   MediaQueryDto,
   CreateZaloContactDto,
   ReactMessageDto,
@@ -187,6 +189,58 @@ export class SmaxChatController {
       );
     }
     return this.service.bookDelivery(this.actor(req), dto);
+  }
+
+  // Lịch sử tin đặt xe của 1 hóa đơn (mọi người dùng) / đơn đặt hàng (orders:view)
+  @Get('delivery-booking/history')
+  deliveryBookingHistory(
+    @Query() query: DeliveryBookingHistoryQueryDto,
+    @Req() req: any,
+  ) {
+    if (query.orderId && !requestHasPermission(req, 'orders:view')) {
+      throw new ForbiddenException(
+        'Bạn không có quyền thực hiện thao tác này. Cần quyền: orders:view',
+      );
+    }
+    return this.service.deliveryBookingHistory(query);
+  }
+
+  // Thu hồi tin đặt xe trong nhóm Zalo (tin của đơn đặt hàng: cần orders:update)
+  @Post('delivery-booking/:logId/recall')
+  recallDeliveryBooking(
+    @Param('logId', ParseIntPipe) logId: number,
+    @Body() dto: DeliveryBookingActionDto,
+    @Req() req: any,
+  ) {
+    return this.service.recallDeliveryBooking(this.actor(req), logId, {
+      confirmed: dto.confirmed,
+      canOrders: requestHasPermission(req, 'orders:update'),
+    });
+  }
+
+  // Sửa tin đặt xe = thu hồi tin cũ + gửi tin mới (thu hồi lỗi → không gửi tin mới)
+  @Post('delivery-booking/:logId/edit')
+  editDeliveryBooking(
+    @Param('logId', ParseIntPipe) logId: number,
+    @Body() dto: DeliveryBookingDto,
+    @Req() req: any,
+  ) {
+    return this.service.editDeliveryBooking(this.actor(req), logId, dto, {
+      canOrders: requestHasPermission(req, 'orders:update'),
+    });
+  }
+
+  // Gửi lại đúng nội dung tin đặt xe vào nhóm Zalo
+  @Post('delivery-booking/:logId/resend')
+  resendDeliveryBooking(
+    @Param('logId', ParseIntPipe) logId: number,
+    @Body() dto: DeliveryBookingActionDto,
+    @Req() req: any,
+  ) {
+    return this.service.resendDeliveryBooking(this.actor(req), logId, {
+      confirmed: dto.confirmed,
+      canOrders: requestHasPermission(req, 'orders:update'),
+    });
   }
 
   @Get('recent')
