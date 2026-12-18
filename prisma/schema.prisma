@@ -1885,6 +1885,36 @@ model Salo2TaskEvent {
   @@map("salo2_task_events")
 }
 
+/// Salo2 — Bộ sticker dùng chung của công ty (quyền salo:manage tạo / sửa, mọi máy Salo2 đọc).
+model Salo2StickerPack {
+  id          Int            @id @default(autoincrement())
+  name        String         @db.VarChar(80)
+  sortOrder   Int            @default(0) @map("sort_order")
+  createdById Int?           @map("created_by_id")
+  createdAt   DateTime       @default(now()) @map("created_at")
+  updatedAt   DateTime       @updatedAt @map("updated_at")
+  stickers    Salo2Sticker[]
+
+  @@index([sortOrder])
+  @@map("salo2_sticker_packs")
+}
+
+model Salo2Sticker {
+  id        Int              @id @default(autoincrement())
+  packId    Int              @map("pack_id")
+  /// Đường dẫn dưới uploads/: salo2-stickers/<tên>.png (PNG ≤ 512 px)
+  path      String           @db.VarChar(300)
+  width     Int
+  height    Int
+  size      Int
+  sortOrder Int              @default(0) @map("sort_order")
+  createdAt DateTime         @default(now()) @map("created_at")
+  pack      Salo2StickerPack @relation(fields: [packId], references: [id], onDelete: Cascade)
+
+  @@index([packId, sortOrder])
+  @@map("salo2_stickers")
+}
+
 model SmaxChannelUser {
   id        Int      @id @default(autoincrement())
   pagePid   String // page_pid kênh Smax — 1 kênh gắn được nhiều người dùng POS

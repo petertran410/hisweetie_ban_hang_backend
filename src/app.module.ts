@@ -114,6 +114,7 @@ import { CustomerReorderModule } from './customer-reorder/customer-reorder.modul
 import { KhoVanModule } from './kho-van/kho-van.module';
 import { PriceChangeModule } from './price-change/price-change.module';
 import { SaloReleasesModule } from './salo-releases/salo-releases.module';
+import { Salo2StickersModule } from './salo2-stickers/salo2-stickers.module';
 import { Salo2TasksModule } from './salo2-tasks/salo2-tasks.module';
 import { InternalFinanceModule } from './internal-finance/internal-finance.module';
 import { InternalFundModule } from './internal-fund/internal-fund.module';
@@ -250,6 +251,7 @@ import { ManufacturersModule } from './manufacturers/manufacturers.module';
     PriceChangeModule,
     SaloReleasesModule,
     Salo2TasksModule,
+    Salo2StickersModule,
     InternalFinanceModule,
     InternalFundModule,
     VpsgCashModule,
