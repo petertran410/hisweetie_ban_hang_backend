@@ -26,6 +26,12 @@ async function bootstrap() {
     rawBody: true,
   });
 
+  // Khi Docker tắt slot cũ lúc deploy blue/green (SIGTERM), Nest chạy các hook
+  // onModuleDestroy (dừng cron, đóng Prisma/Redis) rồi thoát gọn. Thiếu dòng này,
+  // app bỏ qua SIGTERM, Docker chờ 10s rồi SIGKILL; một lần như vậy đã làm
+  // app-green kẹt ở trạng thái "đang chạy" (20/12).
+  app.enableShutdownHooks();
+
   // Tin tưởng reverse proxy phía trước (nginx publish 3060:80, app chỉ
   // expose nội bộ trong hisweetie-network → mọi request đều qua đúng 1 hop nginx).
   // Đặt = 1 (KHÔNG dùng true) để express lấy IP do nginx ghi nhận, chống
