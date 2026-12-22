@@ -1870,6 +1870,19 @@ export class InvoicesService {
     });
   }
 
+  /** Có phiếu giao hàng thu tiền mặt chưa hủy chứa hóa đơn này không (khóa sửa/hủy ở web + app). */
+  async getCashPackingLock(id: number): Promise<{ locked: boolean }> {
+    const slip = await this.prisma.packingSlip.findFirst({
+      where: {
+        cancelledAt: null,
+        paymentMethod: 'cash',
+        invoices: { some: { invoiceId: id } },
+      },
+      select: { id: true },
+    });
+    return { locked: !!slip };
+  }
+
   async findOne(id: number) {
     const invoice = await this.prisma.invoice.findUnique({
       where: { id },

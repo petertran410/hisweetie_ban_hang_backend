@@ -16,6 +16,15 @@ describe('InvoicesController export permissions', () => {
     expect(permissions).toEqual([permission]);
   });
 
+  it('cash packing lock only needs invoices:view (not packing_slips:view)', () => {
+    const permissions = Reflect.getMetadata(
+      PERMISSIONS_KEY,
+      InvoicesController.prototype.getCashPackingLock,
+    );
+
+    expect(permissions).toEqual(['invoices:view']);
+  });
+
   it('keeps invoice list access on invoices:view', () => {
     const permissions = Reflect.getMetadata(
       PERMISSIONS_KEY,

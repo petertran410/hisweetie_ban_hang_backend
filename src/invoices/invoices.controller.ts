@@ -364,6 +364,17 @@ export class InvoicesController {
     return this.invoicesService.findOne(+id);
   }
 
+  /**
+   * Hóa đơn có phiếu giao hàng thu tiền mặt chưa hủy → web/app khóa "Xử lý hóa
+   * đơn" / đổi trạng thái / hủy (trừ Admin). Chỉ cần quyền xem hóa đơn: người
+   * không có quyền Giao hàng vẫn biết hóa đơn có bị khóa hay không.
+   */
+  @Get(':id/cash-packing-lock')
+  @RequirePermissions('invoices:view')
+  getCashPackingLock(@Param('id', ParseIntPipe) id: number) {
+    return this.invoicesService.getCashPackingLock(id);
+  }
+
   @Get(':id/payment-history')
   @RequirePermissions('invoices:view')
   async getPaymentHistory(@Param('id', ParseIntPipe) id: number) {

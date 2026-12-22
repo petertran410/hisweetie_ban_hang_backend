@@ -949,3 +949,47 @@ describe('InvoicesService đặt xe giao hàng — danh sách & dữ liệu so�
     );
   });
 });
+
+describe('InvoicesService getCashPackingLock', () => {
+  const createService = (slip: { id: number } | null) => {
+    const prisma = {
+      packingSlip: { findFirst: jest.fn().mockResolvedValue(slip) },
+    };
+    const service = new InvoicesService(
+      prisma as any,
+      {} as any,
+      {} as any,
+      {} as any,
+      {} as any,
+      {} as any,
+      {} as any,
+      {} as any,
+      {} as any,
+    );
+    return { service, prisma };
+  };
+
+  it('khóa khi có phiếu giao hàng thu tiền mặt chưa hủy', async () => {
+    const { service, prisma } = createService({ id: 9 });
+
+    await expect(service.getCashPackingLock(5)).resolves.toEqual({
+      locked: true,
+    });
+    expect(prisma.packingSlip.findFirst).toHaveBeenCalledWith({
+      where: {
+        cancelledAt: null,
+        paymentMethod: 'cash',
+        invoices: { some: { invoiceId: 5 } },
+      },
+      select: { id: true },
+    });
+  });
+
+  it('không khóa khi không có phiếu như vậy', async () => {
+    const { service } = createService(null);
+
+    await expect(service.getCashPackingLock(5)).resolves.toEqual({
+      locked: false,
+    });
+  });
+});
