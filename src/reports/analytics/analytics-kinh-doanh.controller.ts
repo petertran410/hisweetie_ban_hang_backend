@@ -23,6 +23,7 @@ import { AnalyticsBcDinhKiStockService } from './analytics-bc-dinh-ki-kho.servic
 import {
   BcDinhKiQueryDto,
   KdChurnQueryDto,
+  KdCustomerOptionQueryDto,
   KdCustomerQueryDto,
   KdExpenseGroupDto,
   KdJamFlavorDto,
@@ -56,6 +57,12 @@ export class AnalyticsKinhDoanhController {
     return this.service.getOptions();
   }
 
+  /** Ô lọc Khách hàng: tìm khách theo tên / mã / SĐT để chọn đích danh. */
+  @Get('tim-khach')
+  searchCustomers(@Query() q: KdCustomerOptionQueryDto) {
+    return this.service.searchCustomers(q);
+  }
+
   /** BC Định Kì › Tóm tắt + Kinh doanh: số bán hàng theo kỳ (tuần / tháng / quý / năm chứa refDate). */
   @Get('bc-dinh-ki/kinh-doanh')
   periodicSales(@Query() q: BcDinhKiQueryDto) {
@@ -67,6 +74,12 @@ export class AnalyticsKinhDoanhController {
   @ReportPermission({ key: 'reports:analytics_management' })
   periodicProfit(@Query() q: BcDinhKiQueryDto) {
     return this.dinhKi.getProfit(q);
+  }
+
+  /** BC Định Kì: số khách key có mua trong kỳ (tuần / tháng / quý / năm). */
+  @Get('bc-dinh-ki/khach-key')
+  periodicKeyCustomers(@Query() q: BcDinhKiQueryDto) {
+    return this.dinhKi.getKeyCustomers(q);
   }
 
   /** BC Định Kì › Tài chính: lãi thuần (doanh thu, giá vốn, chi phí theo nhóm) — cần quyền Quản Trị. */
@@ -120,6 +133,28 @@ export class AnalyticsKinhDoanhController {
   @ReportPermission({ key: 'reports:analytics_purchasing' })
   periodicStockAlerts(@Query() q: BcDinhKiQueryDto) {
     return this.dinhKiStock.getAlerts(q);
+  }
+
+  /** Số khách key (nhóm KEY / VIP, theo khách cha) có mua trong kỳ, theo mọi bộ lọc của trang. */
+  @Get('khach-key')
+  keyCustomers(@Query() q: KdQueryDto) {
+    return this.service.getKeyCustomers(q);
+  }
+
+  // Công nợ theo bộ lọc khách của trang: giữ quyền của báo cáo Công nợ khách hàng.
+
+  /** Thẻ Công nợ khách hàng: tổng nợ hiện tại, quá hạn, đến hạn, chưa đặt hạn nợ. */
+  @Get('cong-no')
+  @ReportPermission({ key: 'reports:customer_debt' })
+  debtSummary(@Query() q: KdQueryDto) {
+    return this.service.getDebtSummary(q);
+  }
+
+  /** Bảng Chi tiết công nợ theo từng khách. */
+  @Get('cong-no/chi-tiet')
+  @ReportPermission({ key: 'reports:customer_debt' })
+  debtRows(@Query() q: KdQueryDto) {
+    return this.service.getDebtRows(q);
   }
 
   /** Pivot (matrix) chung, tải theo cấp: rows = các cấp dòng, path = giá trị các cấp trên. */

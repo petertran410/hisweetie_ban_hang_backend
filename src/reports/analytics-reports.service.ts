@@ -41,6 +41,14 @@ import {
   PROVINCE_MERGE_KEYS,
   provinceKeySql,
 } from './analytics/analytics-province';
+import { AnalyticsDebtService } from './analytics/analytics-debt.service';
+import {
+  type DebtBases,
+  EXCLUDED_CUSTOMER_GROUP_IDS,
+  type SalesScope,
+  customerScopeConds,
+  hasDebtFilter,
+} from './analytics/analytics-sales-scope';
 
 // ═══════════════════════════════════════════════════════════════════════════
 // Báo cáo "Phân tích" — thay Power BI (dataset_sale, report "Báo Cáo Kinh
@@ -56,10 +64,6 @@ import {
 //     biểu đồ có trục sản phẩm → dùng số cấp dòng hàng (switch_dynamics_metrics).
 // ═══════════════════════════════════════════════════════════════════════════
 
-/** Nhóm khách Power BI loại khỏi bộ lọc "Nhóm khách" (dim_customer_group). */
-const EXCLUDED_CUSTOMER_GROUP_IDS = [
-  14, 20, 7, 4, 15, 31, 5, 17, 18, 19, 13, 21, 6,
-];
 /** Nhóm khách VIP của công ty (customer_groups.name). */
 export const VIP_GROUP_NAME = 'Khách VIP Cty';
 
@@ -353,7 +357,16 @@ export class AnalyticsReportsService implements OnApplicationBootstrap {
   constructor(
     private prisma: AnalyticsPrismaService,
     @Optional() private cache?: AnalyticsCacheService,
+    @Optional() private debt?: AnalyticsDebtService,
   ) {}
+
+  /** Mã gốc của khách theo bộ lọc Công nợ / Tình trạng nợ; null = không lọc công nợ. */
+  async debtBases(q: SalesScope): Promise<DebtBases | null> {
+    if (!hasDebtFilter(q)) return null;
+    if (!this.debt)
+      throw new Error('Thiếu AnalyticsDebtService để lọc công nợ');
+    return this.debt.bases(q);
+  }
 
   // ─────────────────────────────────────────────────────────────────────────
   // Trang Kinh Doanh › Tổng Quan
@@ -1069,7 +1082,9 @@ export class AnalyticsReportsService implements OnApplicationBootstrap {
    *    sale → team 0 "6.Khác". Từ 01/11/2026 hoá đơn khớp quy tắc KPI tính cho dòng KPI (team
    *    của nhân viên gắn dòng); không khớp → người bán + team của họ. Giữ hoá đơn không có khách.
    *  • Phạm vi là bộ lọc: q.productTypes (loại hàng), q.excludeInternal (mặc định bật: bỏ
-   *    khách / nhân viên trong analytics_management_exclusions), q.channel, q.saleTeamId (0 = Khác).
+   *    khách / nhân viên trong analytics_management_exclusions), q.channel, q.saleTeamId (0 = Khác),
+   *    q.sellerIds (người bán ghi trên hoá đơn; phiếu trả theo hoá đơn gốc) và bộ lọc khách của
+   *    SalesScopeQueryDto (nhóm khách, công nợ, khách key — xem analytics-sales-scope.ts).
    *  • Tiền dòng (sub_total) = THÀNH TIỀN đã lưu (posLineTotal / lakeLineTotal), ROUND từng dòng.
    *    Tiền hoá đơn (invx.total) = tổng thành tiền các dòng còn hoạt động thuộc phạm vi loại hàng
    *    (trước giảm giá hoá đơn); hoá đơn không còn dòng nào trong phạm vi bị bỏ.
@@ -1098,6 +1113,8 @@ export class AnalyticsReportsService implements OnApplicationBootstrap {
     if (q.saleTeamId !== undefined && q.saleTeamId !== null)
       invConds.push(Prisma.sql`x.team_id = ${q.saleTeamId}`);
     if (q.channel) invConds.push(Prisma.sql`x.channel = ${q.channel}`);
+    if (q.sellerIds?.length)
+      invConds.push(Prisma.sql`x.seller_id IN (${Prisma.join(q.sellerIds)})`);
     if (q.excludeInternal !== false)
       invConds.push(Prisma.sql`NOT x.is_internal`);
     const invAnd = invConds.length
@@ -1112,6 +1129,13 @@ export class AnalyticsReportsService implements OnApplicationBootstrap {
       custConds.push(Prisma.sql`EXISTS (SELECT 1 FROM customer_group_details g
         WHERE g."customerId" = cu.id AND g."customerGroupId" = ${q.customerGroupId})`);
     }
+    custConds.push(
+      ...customerScopeConds(
+        q,
+        { id: Prisma.sql`cu.id`, code: Prisma.sql`cu.code` },
+        await this.debtBases(q),
+      ),
+    );
     const custAnd = custConds.length
       ? Prisma.sql`AND ${Prisma.join(custConds, ' AND ')}`
       : Prisma.empty;
@@ -1158,7 +1182,7 @@ export class AnalyticsReportsService implements OnApplicationBootstrap {
                COALESCE(s.team_id, 0), COALESCE(s.team_name, ${other}), s.owner_name,
                COALESCE(o.discount, 0)::float8, COALESCE(ch.group_source, 'Other'),
                (COALESCE(s.is_internal, false) OR ec.code IS NOT NULL),
-               o."purchaseDate", NULL::int
+               o."purchaseDate", NULL::int, s.user_id
         FROM data_lake.invoice o
         LEFT JOIN seller_kiot s ON s.kiot_viet_id::text = o."soldById"
         LEFT JOIN customers c ON c.code = o."customerCode"
@@ -1198,6 +1222,7 @@ export class AnalyticsReportsService implements OnApplicationBootstrap {
                  COALESCE(ia.team_name, rs.team_name, ${other}) AS team_name,
                  COALESCE(ia.owner_name, rs.owner_name) AS owner_name,
                  COALESCE(ia.channel, 'Direct Selling') AS channel,
+                 CASE WHEN ia.id IS NOT NULL THEN ia.seller_id ELSE ro."createdBy" END AS seller_id,
                  (COALESCE(ia.is_internal, rs.is_internal, false) OR ec.code IS NOT NULL) AS is_internal
           FROM return_orders ro
           JOIN return_order_details rd ON rd."returnOrderId" = ro.id
@@ -1284,7 +1309,7 @@ export class AnalyticsReportsService implements OnApplicationBootstrap {
                COALESCE(i.discount, 0)::float8 AS discount,
                COALESCE(ch.group_source, 'Other') AS channel,
                (COALESCE(s.is_internal, false) OR ec.code IS NOT NULL) AS is_internal,
-               i."purchaseDate" AS sold_at, i."branchId" AS branch_id
+               i."purchaseDate" AS sold_at, i."branchId" AS branch_id, i."soldById" AS seller_id
         FROM invoices i
         LEFT JOIN seller s ON s.user_id = i."soldById"
         LEFT JOIN customers c ON c.id = i."customerId"

@@ -10,6 +10,8 @@ import {
   Min,
 } from 'class-validator';
 
+import { SalesScopeQueryDto } from './sales-scope.dto';
+
 // Trục thời gian của biểu đồ theo kỳ (field parameter auto_period).
 export const ANALYTICS_AXES = ['month', 'day', 'weekday'] as const;
 export type AnalyticsAxis = (typeof ANALYTICS_AXES)[number];
@@ -71,7 +73,7 @@ export const SALE_CHANNEL_GROUPS = [
 ] as const;
 export type SaleChannelGroup = (typeof SALE_CHANNEL_GROUPS)[number];
 
-export class AnalyticsBusinessQueryDto {
+export class AnalyticsBusinessQueryDto extends SalesScopeQueryDto {
   @Type(() => Number)
   @IsInt()
   @Min(2022)

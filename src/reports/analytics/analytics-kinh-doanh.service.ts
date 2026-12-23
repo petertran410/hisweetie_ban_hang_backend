@@ -4,6 +4,7 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
+import { searchCustomerIds } from '../../common/customer-search.util';
 import { AnalyticsPrismaService } from './analytics-prisma.service';
 import {
   AnalyticsReportsService,
@@ -15,6 +16,18 @@ import {
 } from '../analytics-reports.service';
 import { kpiTargetCond } from './analytics-kpi-rules';
 import { REP_PROGRAM } from './analytics-khach-hang-dlcl.service';
+import {
+  AnalyticsDebtService,
+  type DebtFamily,
+} from './analytics-debt.service';
+import {
+  baseCodeSql,
+  boughtFromCond,
+  customerScopeConds,
+  hasCustomerScope,
+  hasSalesScope,
+  keyCustomerCond,
+} from './analytics-sales-scope';
 import {
   CurrentPeriod,
   IsoDate,
@@ -31,6 +44,7 @@ import {
 import {
   KD_NO_REP,
   KdChurnQueryDto,
+  KdCustomerOptionQueryDto,
   KdCustomerQueryDto,
   KdJamFlavorDto,
   KdJamFlavorUpdateDto,
@@ -59,6 +73,9 @@ import {
 //     số cấp hoá đơn; switch_dynamics_metrics chuyển sang số cấp dòng khi có lọc /
 //     trục sản phẩm.
 // ═══════════════════════════════════════════════════════════════════════════
+
+/** Số khách tối đa 1 lần của ô lọc Khách hàng (đủ hiện hết khách key). */
+const CUSTOMER_OPTION_LIMIT = 200;
 
 type Level = 'inv' | 'line';
 
@@ -229,8 +246,7 @@ const pad2 = (n: number) => String(n).padStart(2, '0');
 const ddmm = (d: IsoDate) => `${d.slice(8, 10)}/${d.slice(5, 7)}`;
 
 /** Mã gốc của tài khoản: bỏ đuôi ".số" của tài khoản phụ (KH005032.1 → KH005032). */
-const baseCode = (col: string) =>
-  Prisma.raw(`regexp_replace(${col}, '\\.[0-9]+$', '')`);
+const baseCode = (col: string) => baseCodeSql(Prisma.raw(col));
 
 /** 1 tài khoản của mục Theo dõi nhóm khách. */
 export interface AccountRow {
@@ -264,6 +280,7 @@ export class AnalyticsKinhDoanhService {
   constructor(
     private prisma: AnalyticsPrismaService,
     private base: AnalyticsReportsService,
+    private debt: AnalyticsDebtService,
   ) {}
 
   /**
@@ -796,14 +813,21 @@ export class AnalyticsKinhDoanhService {
     }));
   }
 
-  /** Chỉ tiêu doanh số tháng theo nhóm bán (KPI Sale: analytics_kpi_revenue_targets). */
+  /**
+   * Chỉ tiêu doanh số tháng theo nhóm bán (KPI Sale: analytics_kpi_revenue_targets). Lọc người bán →
+   * chỉ tiêu của riêng họ; lọc theo khách (nhóm / công nợ / khách key) → không có chỉ tiêu tương ứng.
+   */
   async teamTargets(
     q: KdQueryDto,
     year: number,
     months: number[],
   ): Promise<{ month: number; team: string; value: number }[]> {
+    if (hasCustomerScope(q)) return [];
     const team = q.saleTeamId
       ? Prisma.sql`AND t.id = ${q.saleTeamId}`
+      : Prisma.empty;
+    const seller = q.sellerIds?.length
+      ? Prisma.sql`AND u.id IN (${Prisma.join(q.sellerIds)})`
       : Prisma.empty;
     const rows = await this.qr<
       { month: number; team: string; value: number }[]
@@ -812,7 +836,7 @@ export class AnalyticsKinhDoanhService {
         SELECT DISTINCT split_part(u.email, '@', 1) AS sale_code, t.name AS team
         FROM analytics_sale_team_members m
         JOIN analytics_sale_teams t ON t.id = m.team_id AND t.is_sale ${team}
-        JOIN users u ON u.id = m.user_id
+        JOIN users u ON u.id = m.user_id ${seller}
       )
       SELECT k.month, map.team, SUM(k.kpi_value)::float8 AS value
       FROM analytics_kpi_revenue_targets k JOIN map ON map.sale_code = k.sale_code
@@ -847,36 +871,188 @@ export class AnalyticsKinhDoanhService {
     return rows.map((r) => ({ g: r.g, m: Number(r.m), v: Number(r.v) }));
   }
 
-  /** Card "Nợ Hiện Tại": SUM(dim_customers[debt]) — chỉ chịu lọc theo khách (không theo ngày / người bán). */
+  /** Card "Nợ Hiện Tại" (Đối Thủ): cùng số với thẻ Công nợ khách hàng. */
   async currentDebt(q: KdQueryDto) {
-    const conds: Prisma.Sql[] = [];
+    return (await this.debtFamilies(q)).reduce((sum, f) => sum + f.debt, 0);
+  }
+
+  // ─────────────────────────────────────────────────────────────────────────
+  // Công nợ + khách key theo bộ lọc của trang
+  // ─────────────────────────────────────────────────────────────────────────
+  /**
+   * Khách (chính + phụ) có công nợ, theo bộ lọc khách của trang. Công nợ là số hiện tại: không theo
+   * kỳ, không theo bộ lọc hàng. Lọc người bán → khách từng mua của người bán đó. Khách có ít nhất
+   * 1 tài khoản khớp bộ lọc thì tính cả công nợ của tài khoản còn lại.
+   */
+  private async debtFamilies(q: KdQueryDto): Promise<DebtFamily[]> {
+    const [all, debt, scoped] = await Promise.all([
+      this.debt.families(),
+      this.debt.bases(q),
+      this.scopedBases(q),
+    ]);
+    const include = debt?.include && new Set(debt.include);
+    const exclude = debt?.exclude && new Set(debt.exclude);
+    return all.filter(
+      (f) =>
+        // Chính + phụ bù nhau về 0 nhưng 1 tài khoản còn hạn nợ đang theo dõi → vẫn hiện.
+        (f.debt !== 0 || f.status) &&
+        (!include || include.has(f.base)) &&
+        (!exclude || !exclude.has(f.base)) &&
+        (!scoped || scoped.has(f.base)),
+    );
+  }
+
+  /** Mã gốc của khách khớp bộ lọc khách / người bán (chưa gồm công nợ); null = không lọc gì. */
+  private async scopedBases(q: KdQueryDto): Promise<Set<string> | null> {
+    const conds = this.listCustomerConds(q, null);
+    if (q.parentName) conds.push(Prisma.sql`cu.parent_name = ${q.parentName}`);
+    if (q.region) conds.push(Prisma.sql`cu.region = ${q.region}`);
+    if (q.customerType)
+      conds.push(Prisma.sql`cu.customer_type = ${q.customerType}`);
+    if (!conds.length) return null;
+    await this.base.dataLakeReady();
+    const rows = await this.qr<{ base: string }[]>`
+      WITH ${this.base.custCte(Prisma.sql`c."isActive" AND c.code IS NOT NULL`)}
+      SELECT DISTINCT ${baseCode('cu.code')} AS base FROM cust cu
+      WHERE ${Prisma.join(conds, ' AND ')}`;
+    return new Set(rows.map((r) => r.base));
+  }
+
+  /**
+   * Điều kiện khách (alias cu: id, code) cho các danh sách khách không dựng từ hoá đơn trong kỳ:
+   * nhóm khách, khách key, người đại diện, công nợ (debt), người bán (từng mua của người bán đó).
+   */
+  private listCustomerConds(
+    q: KdQueryDto,
+    debt: Awaited<ReturnType<AnalyticsReportsService['debtBases']>>,
+    alias = 'cu',
+  ): Prisma.Sql[] {
+    const id = Prisma.raw(`${alias}.id`);
+    const code = Prisma.raw(`${alias}.code`);
+    const conds = customerScopeConds(q, { id, code }, debt);
     if (q.customerGroupId)
       conds.push(Prisma.sql`EXISTS (SELECT 1 FROM customer_group_details g
-        WHERE g."customerId" = c.id AND g."customerGroupId" = ${q.customerGroupId})`);
-    const where = conds.length
-      ? Prisma.sql`WHERE ${Prisma.join(conds, ' AND ')}`
-      : Prisma.empty;
-    if (q.parentName || q.region || q.customerType) {
-      // Cần khách cha / vùng / loại khách → dùng custCte trên toàn bộ khách.
-      await this.base.dataLakeReady();
-      const cc: Prisma.Sql[] = [];
-      if (q.parentName) cc.push(Prisma.sql`cu.parent_name = ${q.parentName}`);
-      if (q.region) cc.push(Prisma.sql`cu.region = ${q.region}`);
-      if (q.customerType)
-        cc.push(Prisma.sql`cu.customer_type = ${q.customerType}`);
-      const r = await this.qr<{ v: number }[]>`
-        WITH ${this.base.custCte(Prisma.sql`c."isActive"`)}
-        SELECT COALESCE(SUM(c."totalDebt"), 0)::float8 AS v
-        FROM cust cu JOIN customers c ON c.id = cu.id
-        WHERE ${Prisma.join(cc, ' AND ')}
-          ${q.customerGroupId ? Prisma.sql`AND EXISTS (SELECT 1 FROM customer_group_details g WHERE g."customerId" = c.id AND g."customerGroupId" = ${q.customerGroupId})` : Prisma.empty}`;
-      return Number(r[0]?.v ?? 0);
-    }
-    const r = await this.qr<{ v: number }[]>`
-      SELECT COALESCE(SUM(c."totalDebt"), 0)::float8 AS v FROM (
-        SELECT DISTINCT ON (code) * FROM customers WHERE "isActive" ORDER BY code, id
-      ) c ${where}`;
-    return Number(r[0]?.v ?? 0);
+        WHERE g."customerId" = ${id} AND g."customerGroupId" = ${q.customerGroupId})`);
+    if (q.sellerIds?.length) conds.push(boughtFromCond(code, q.sellerIds));
+    const rep = this.repCond(q, this.repOf(code));
+    if (rep) conds.push(rep);
+    return conds;
+  }
+
+  /** Thẻ Công nợ khách hàng: tổng, số khách còn nợ, cần thanh toán, quá hạn, đến hạn, chưa đặt hạn nợ. */
+  async getDebtSummary(q: KdQueryDto) {
+    const list = await this.debtFamilies(q);
+    const sum = (f: (x: DebtFamily) => number) =>
+      list.reduce((n, x) => n + f(x), 0);
+    const owing = list.filter((f) => f.debt > 0);
+    const noTerm = list.filter((f) => f.status === 'NO_TERM');
+    return {
+      updatedAt: new Date().toISOString(),
+      /** Σ công nợ (đã trừ khách trả trước) = cộng cột Công nợ của bảng chi tiết. */
+      total: sum((f) => f.debt),
+      owingCustomers: owing.length,
+      /** Khách trả trước (công nợ âm). */
+      prepaid: sum((f) => Math.min(f.debt, 0)),
+      /** Cần thanh toán ngay (hoá đơn tới hạn / quá hạn hoặc phần vượt hạn mức). */
+      required: sum((f) => f.required),
+      overdue: sum((f) => f.overdue),
+      overLimit: sum((f) => f.overLimit),
+      overdueCustomers: list.filter((f) => f.status === 'OVERDUE').length,
+      due: sum((f) => f.due),
+      dueCustomers: list.filter((f) => f.status === 'DUE').length,
+      noTerm: noTerm.reduce((n, f) => n + f.debt, 0),
+      noTermCustomers: noTerm.length,
+    };
+  }
+
+  /** Bảng Chi tiết công nợ: 1 dòng / khách, nợ nhiều đứng trước. */
+  async getDebtRows(q: KdQueryDto) {
+    const rows = await this.debtFamilies(q);
+    return {
+      updatedAt: new Date().toISOString(),
+      rows: [...rows].sort(
+        (a, b) => b.debt - a.debt || a.base.localeCompare(b.base),
+      ),
+    };
+  }
+
+  /** Số khách key (khách cha, như tab Key PerSale) có mua trong kỳ so với kỳ trước. */
+  async getKeyCustomers(q: KdQueryDto) {
+    const p = this.period(q);
+    if (!p) return { period: null };
+    const cmp = compareWindow(p);
+    return this.countKeyCustomers(
+      q,
+      this.periodRanges(p, q.year, 'c'),
+      cmp.ranges.map((r) => ({ k: 'p', ...r })),
+      cmp.label,
+    );
+  }
+
+  /**
+   * Đếm khách key theo khách cha: có mua trong kỳ (theo mọi bộ lọc, kể cả hàng) / kỳ trước / tổng khách
+   * key khớp bộ lọc khách. cur / prev: các khoảng ngày của kỳ này (k = 'c') và kỳ trước (k = 'p').
+   */
+  async countKeyCustomers(
+    q: KdQueryDto,
+    cur: KRange[],
+    prev: KRange[],
+    compareLabel: string | null,
+  ) {
+    const ranges = [...cur, ...prev];
+    const head = {
+      period: { from: cur[0].from, to: cur[cur.length - 1].to },
+      compareLabel,
+      updatedAt: new Date().toISOString(),
+    };
+    // Đang lọc "Khách thường" → không còn khách key nào trong phạm vi.
+    if (q.keyCustomer === 'normal')
+      return { ...head, bought: 0, previous: 0, growth: null, total: 0 };
+    const keyQ: KdQueryDto = { ...q, keyCustomer: 'key' };
+    const dateCond = Prisma.sql`(${Prisma.join(
+      mergeRanges(ranges).map(
+        (r) => Prisma.sql`x.d BETWEEN ${r.from}::date AND ${r.to}::date`,
+      ),
+      ' OR ',
+    )})`;
+    const values = Prisma.join(
+      ranges.map(
+        (r) => Prisma.sql`(${r.k}::text, ${r.from}::date, ${r.to}::date)`,
+      ),
+    );
+    const table = Prisma.raw(this.productFiltered(q) ? 'kd_line' : 'kd_inv');
+    const [ctes, conds] = await Promise.all([
+      this.ctes(keyQ, dateCond),
+      this.base.debtBases(q).then((debt) => this.listCustomerConds(keyQ, debt)),
+    ]);
+    if (q.parentName) conds.push(Prisma.sql`cu.parent_name = ${q.parentName}`);
+    if (q.region) conds.push(Prisma.sql`cu.region = ${q.region}`);
+    if (q.customerType)
+      conds.push(Prisma.sql`cu.customer_type = ${q.customerType}`);
+    const [bought, all] = await Promise.all([
+      this.qr<{ k: string; parent: string }[]>`
+        WITH ${ctes}
+        SELECT DISTINCT r.k, x.parent_name AS parent
+        FROM ${table} x ${rangeDaysJoin(values)}
+        WHERE x.ok AND x.parent_name IS NOT NULL`,
+      this.qr<{ parent: string }[]>`
+        WITH ${this.base.custCte(Prisma.sql`c."isActive" AND ${keyCustomerCond(Prisma.raw('c.id'))}`)}
+        SELECT DISTINCT cu.parent_name AS parent FROM cust cu
+        WHERE cu.parent_name IS NOT NULL AND ${Prisma.join(conds, ' AND ')}`,
+    ]);
+    const names = (k: string) =>
+      new Set(bought.filter((r) => r.k === k).map((r) => r.parent));
+    const now = names('c');
+    const before = names('p').size;
+    // Khách vừa ngừng hoạt động nhưng có mua trong kỳ vẫn nằm trong tổng (tổng ≥ số có mua).
+    const total = new Set([...now, ...all.map((r) => r.parent)]).size;
+    return {
+      ...head,
+      bought: now.size,
+      previous: before,
+      growth: this.growth(now.size, before),
+      total,
+    };
   }
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -990,6 +1166,8 @@ export class AnalyticsKinhDoanhService {
       demandCustomers,
       reps,
       parentReps,
+      customerGroups,
+      sellers,
     ] = await Promise.all([
       this.qr<{ v: string }[]>`
           SELECT DISTINCT parent_name AS v FROM products WHERE parent_name IS NOT NULL AND "isActive" ORDER BY 1`,
@@ -1030,6 +1208,14 @@ export class AnalyticsKinhDoanhService {
           FROM (SELECT cu.parent_name, ${this.repOf(Prisma.raw('cu.code'))} AS rep FROM cust cu) x
           WHERE x.rep IS NOT NULL AND x.parent_name IS NOT NULL
           GROUP BY 1`,
+      this.qr<{ id: number; name: string }[]>`
+          SELECT id, name FROM customer_groups WHERE is_active ORDER BY name, id`,
+      // Mọi nhân viên từng đứng tên người bán trên hoá đơn (kể cả đã nghỉ, để xem lại kỳ cũ).
+      this.qr<{ id: number; name: string; code: string | null }[]>`
+          SELECT u.id, u.name, split_part(u.email, '@', 1) AS code FROM users u
+          WHERE ${notExcludedSeller(Prisma.raw('u.id'))}
+            AND u.id IN (SELECT i."soldById" FROM invoices i WHERE i.status <> 2)
+          ORDER BY u.name, u.id`,
     ]);
     return {
       productTypes: types.map((r) => r.v),
@@ -1055,10 +1241,60 @@ export class AnalyticsKinhDoanhService {
         'chị Bé Setup',
       ],
       demandCustomers,
+      /** Nhóm khách hàng đang dùng — bộ lọc Nhóm khách hàng. */
+      customerGroups,
+      /** Người bán trên hoá đơn — bộ lọc Người bán (code: phần trước @ của email, phân biệt trùng tên). */
+      sellers,
       /** Người đại diện (đại lý ĐLCL Lermao) — bộ lọc Người đại diện. */
       representatives: reps.map((r) => r.v),
       /** Khách cha → người đại diện (cột Người đại diện của các bảng theo khách cha). */
       parentReps: Object.fromEntries(parentReps.map((r) => [r.p, r.reps])),
+    };
+  }
+
+  /**
+   * Ô lọc Khách hàng: mỗi khách 1 dòng (tài khoản chính + phụ), chỉ khách đang hoạt động.
+   *   • search: tìm theo luật tìm khách chung của POS (tên / mã / SĐT).
+   *   • keyCustomer: đang chọn "Chỉ khách key" / "Chỉ khách thường" → chỉ liệt kê khách loại đó.
+   *   • customerIds: chỉ lấy đúng các khách này (hiện tên khách đang chọn).
+   * total = số khách khớp; rows chỉ có CUSTOMER_OPTION_LIMIT khách đầu.
+   */
+  async searchCustomers(q: KdCustomerOptionQueryDto) {
+    const conds: Prisma.Sql[] = [];
+    const search = q.search?.trim();
+    if (search) {
+      const ids = await searchCustomerIds(this.prisma, search);
+      if (!ids.length) return { total: 0, rows: [] };
+      conds.push(Prisma.sql`c.id = ANY(${ids}::int[])`);
+    }
+    conds.push(
+      ...customerScopeConds(
+        { customerIds: q.customerIds, keyCustomer: q.keyCustomer },
+        { id: Prisma.raw('c.id'), code: Prisma.raw('c.code') },
+      ),
+    );
+    const where = conds.length
+      ? Prisma.sql`WHERE ${Prisma.join(conds, ' AND ')}`
+      : Prisma.empty;
+    const rows = await this.qr<
+      { id: number; code: string; name: string; total: number }[]
+    >`
+      WITH c AS (
+        SELECT id, code, name, ${baseCode('code')} AS base
+        FROM customers WHERE "isActive" AND code IS NOT NULL
+      ),
+      fam AS (
+        -- Tài khoản chính đứng trước → id / tên lấy theo tài khoản chính.
+        SELECT DISTINCT ON (c.base) c.id, c.base AS code, c.name FROM c
+        WHERE c.base IN (SELECT c.base FROM c ${where})
+        ORDER BY c.base, (c.code = c.base) DESC, c.code
+      )
+      SELECT id, code, name, (count(*) OVER ())::int AS total FROM fam
+      ORDER BY name, code
+      LIMIT ${CUSTOMER_OPTION_LIMIT}`;
+    return {
+      total: rows[0]?.total ?? 0,
+      rows: rows.map(({ id, code, name }) => ({ id, code, name })),
     };
   }
 
@@ -1363,10 +1599,19 @@ export class AnalyticsKinhDoanhService {
     p: CurrentPeriod,
   ): Promise<AccountRow[] | null> {
     if (!q.customerGroupId) return null;
+    // Bộ lọc khách / người bán chọn khách trong nhóm; người đại diện có ô lọc riêng trong bảng.
+    const memberConds = this.listCustomerConds(
+      { ...q, customerGroupId: undefined, representatives: undefined },
+      await this.base.debtBases(q),
+      'c',
+    );
+    const memberAnd = memberConds.length
+      ? Prisma.sql`AND ${Prisma.join(memberConds, ' AND ')}`
+      : Prisma.empty;
     const memberSql = Prisma.sql`
       SELECT c.id, c.code FROM customer_group_details g
       JOIN customers c ON c.id = g."customerId"
-      WHERE g."customerGroupId" = ${q.customerGroupId} AND c.code IS NOT NULL`;
+      WHERE g."customerGroupId" = ${q.customerGroupId} AND c.code IS NOT NULL ${memberAnd}`;
     const famCodes = Prisma.sql`
       SELECT f.code FROM customers f
       WHERE f.code IS NOT NULL
@@ -1376,6 +1621,11 @@ export class AnalyticsKinhDoanhService {
       {
         ...q,
         customerGroupId: undefined,
+        customerGroupIds: undefined,
+        customerIds: undefined,
+        debtState: undefined,
+        debtStatus: undefined,
+        keyCustomer: undefined,
         parentName: undefined,
         region: undefined,
       },
@@ -1854,16 +2104,14 @@ export class AnalyticsKinhDoanhService {
   private async picCustomers(q: KdQueryDto) {
     await this.base.dataLakeReady();
     const lake = await this.base.dataLakeReady();
-    const conds: Prisma.Sql[] = [Prisma.sql`true`];
+    const conds: Prisma.Sql[] = [
+      Prisma.sql`true`,
+      ...this.listCustomerConds(q, await this.base.debtBases(q)),
+    ];
     if (q.parentName) conds.push(Prisma.sql`cu.parent_name = ${q.parentName}`);
     if (q.region) conds.push(Prisma.sql`cu.region = ${q.region}`);
     if (q.customerType)
       conds.push(Prisma.sql`cu.customer_type = ${q.customerType}`);
-    if (q.customerGroupId)
-      conds.push(Prisma.sql`EXISTS (SELECT 1 FROM customer_group_details g
-        WHERE g."customerId" = cu.id AND g."customerGroupId" = ${q.customerGroupId})`);
-    const repFilter = this.repCond(q, this.repOf(Prisma.raw('cu.code')));
-    if (repFilter) conds.push(repFilter);
     const rows = await this.qr<
       {
         code: string;
@@ -2231,12 +2479,15 @@ export class AnalyticsKinhDoanhService {
     const bulk = q.unit === 'bulk';
     const from = daxDate(q.year, p.months[0], 1);
     const to = daxDate(q.year, p.months[p.months.length - 1], 1);
-    const repFilter = this.repCond(q, this.repOf(Prisma.raw('c.code')));
-    const custCond = Prisma.sql`${
-      q.demandCustomer
-        ? Prisma.sql`AND c.code = ${q.demandCustomer}`
-        : Prisma.empty
-    } ${repFilter ? Prisma.sql`AND ${repFilter}` : Prisma.empty}`;
+    const conds = this.listCustomerConds(
+      { ...q, customerGroupId: undefined },
+      await this.base.debtBases(q),
+      'c',
+    );
+    if (q.demandCustomer) conds.push(Prisma.sql`c.code = ${q.demandCustomer}`);
+    const custCond = conds.length
+      ? Prisma.sql`AND ${Prisma.join(conds, ' AND ')}`
+      : Prisma.empty;
     const demand = await this.qr<
       {
         code: string;
@@ -2561,7 +2812,10 @@ export class AnalyticsKinhDoanhService {
       ]),
       this.currentDebt(q),
       this.teamTargets(q, q.year, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]),
-      this.visualTargets(q.year, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]),
+      // Chỉ tiêu nhóm hàng là của cả công ty → không so khi đang lọc khách / người bán.
+      hasSalesScope(q)
+        ? Promise.resolve([])
+        : this.visualTargets(q.year, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]),
       this.teamTargets(
         q,
         q.year,

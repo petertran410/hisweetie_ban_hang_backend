@@ -10,6 +10,7 @@ import { MisaSyncController } from './misa-sync.controller';
 import { MisaSyncCron } from './misa-sync.cron';
 import { MisaClientService } from './misa-client.service';
 import { MisaReceiptService } from './misa-receipt.service';
+import { MisaStockService } from './misa-stock.service';
 import { MisaReceiptController } from './misa-receipt.controller';
 import { SepayModule } from '../sepay/sepay.module';
 
@@ -32,6 +33,7 @@ import { SepayModule } from '../sepay/sepay.module';
     MisaSyncCron,
     MisaClientService,
     MisaReceiptService,
+    MisaStockService,
   ],
   exports: [
     MisaAuthService,
@@ -39,6 +41,7 @@ import { SepayModule } from '../sepay/sepay.module';
     MisaVoucherService,
     MisaTransferVoucherService,
     MisaSyncCron,
+    MisaStockService,
   ],
 })
 export class MisaSyncModule {}

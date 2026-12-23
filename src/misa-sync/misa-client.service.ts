@@ -104,6 +104,16 @@ export class MisaClientService {
     });
   }
 
+  /** Tồn kho hiện tại theo kho × mã hàng (tối đa 100 dòng / lần). */
+  getInventoryBalance(skip = 0, take = 100): Promise<MisaCallResult> {
+    return this.call('post', 'get_list_inventory_balance', {
+      org_company_code: this.orgCompanyCode,
+      skip,
+      take,
+      last_sync_time: null,
+    });
+  }
+
   private async call(
     method: 'post' | 'delete',
     endpoint: string,

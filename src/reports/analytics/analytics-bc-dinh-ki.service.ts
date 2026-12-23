@@ -6,6 +6,7 @@ import {
   productMultiConds,
 } from '../analytics-reports.service';
 import { AnalyticsPrismaService } from './analytics-prisma.service';
+import { hasSalesScope } from './analytics-sales-scope';
 import {
   AnalyticsKinhDoanhService,
   type AggOut,
@@ -350,6 +351,17 @@ export class AnalyticsBcDinhKiService {
     }));
   }
 
+  /** Số khách key có mua trong kỳ so với kỳ trước (cùng cách tính với các trang Kinh Doanh khác). */
+  getKeyCustomers(q: BcDinhKiQueryDto) {
+    const p = dkPeriods(q.unit, q.refDate);
+    return this.kd.countKeyCustomers(
+      q,
+      [{ k: 'c', ...p.current }],
+      [{ k: 'p', ...p.previous }],
+      'kỳ trước',
+    );
+  }
+
   /** Chỉ tiêu tháng theo team (KPI Sale) cho các tháng của cả kỳ. */
   private async teamPlans(
     q: BcDinhKiQueryDto,
@@ -436,7 +448,10 @@ export class AnalyticsBcDinhKiService {
         ]),
         this.kd.firstOrderCustomers(q, R),
         this.teamPlans(q, p),
-        this.groupPlans(p),
+        // Chỉ tiêu nhóm hàng là của cả công ty → không so khi đang lọc khách / người bán.
+        hasSalesScope(q)
+          ? new Map<string, Map<string, number>>()
+          : this.groupPlans(p),
         // Doanh thu thuần (c/p/y) + doanh số các mốc xu hướng: 1 câu trên sổ (nhẹ hơn aggMulti).
         this.ledgerTotals(q, [...R, ...TR], { withCost: false, byTeam: false }),
       ]);

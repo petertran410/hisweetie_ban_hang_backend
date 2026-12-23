@@ -15,6 +15,7 @@ import {
   productMultiConds,
 } from '../analytics-reports.service';
 import { AnalyticsBusinessQueryDto } from '../dto';
+import { pickSalesScope } from './analytics-sales-scope';
 import {
   CALENDAR_START,
   CurrentPeriod,
@@ -988,6 +989,7 @@ export class AnalyticsKhachHangService {
     const lake = await this.base.dataLakeReady();
     // Phạm vi loại hàng là phạm vi của sổ (như các tab Kinh Doanh): tiền hoá đơn = các dòng trong phạm vi.
     const baseQ = {
+      ...pickSalesScope(q),
       year: q.year,
       months: q.months,
       customerGroupId: q.customerGroupId,

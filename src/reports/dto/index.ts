@@ -31,4 +31,5 @@ export {
   CUSTOMER_VIEW_TYPES,
   CustomerViewType,
 } from './customer-report-query.dto';
+export * from './sales-scope.dto';
 export * from './analytics-report-query.dto';

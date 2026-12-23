@@ -14,6 +14,7 @@ import {
   AnalyticsAxis,
   SALE_CHANNEL_GROUPS,
   SaleChannelGroup,
+  SalesScopeQueryDto,
   toBool,
   toNameList,
   toStringArray,
@@ -55,7 +56,7 @@ const toIntArray = ({ value }: { value: unknown }) => {
   return arr.map((v) => Number(v)).filter((n) => Number.isInteger(n));
 };
 
-export class QtQueryDto {
+export class QtQueryDto extends SalesScopeQueryDto {
   @Type(() => Number)
   @IsInt()
   @Min(2022)
