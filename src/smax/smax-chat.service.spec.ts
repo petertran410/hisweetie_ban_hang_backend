@@ -6,6 +6,9 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import * as fs from 'fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { tmpdir } from 'os';
+import { join } from 'path';
 import {
   isProxyableMediaUrl,
   isZaloMediaUrl,
@@ -329,6 +332,61 @@ describe('SmaxChatService', () => {
       const upload = jest.spyOn(service, 'uploadAttachments').mockResolvedValue([{ path: 'smax-chat/x.png' }] as any);
       await expect(service.importLibraryFiles([{ url: CDN, name: 'catalogue.png', mime: 'image/jpeg' }])).resolves.toEqual([{ path: 'smax-chat/x.png' }]);
       expect(upload.mock.calls[0][0][0]).toMatchObject({ originalname: 'catalogue.png', mimetype: 'image/png', size: 3 });
+    });
+  });
+
+  describe('công bố sản phẩm', () => {
+    const STORED = '1796192399593-1901d3d12bf9aa72.pdf';
+    const URL = `https://pos.example/uploads/products/cong-bo/${STORED}`;
+    let root: string;
+    beforeEach(() => {
+      root = mkdtempSync(join(tmpdir(), 'cong-bo-'));
+      mkdirSync(join(root, 'uploads/products/cong-bo'), { recursive: true });
+      jest.spyOn(process, 'cwd').mockReturnValue(root);
+    });
+    afterEach(() => {
+      jest.restoreAllMocks();
+      rmSync(root, { recursive: true, force: true });
+    });
+    const withDoc = (doc: { url: string; originalName: string | null } | null) => {
+      const { service, prisma } = makeService();
+      (prisma as any).productDocument = {
+        findUnique: jest.fn().mockResolvedValue(doc && { ...doc, product: { code: 'SP007602' } }),
+      };
+      (service as any).uploads = { getFileUrl: (n: string, d: string) => `https://pos.example/uploads/${d}/${n}` };
+      return service;
+    };
+
+    it('chép PDF sang tệp đính kèm mang tên gốc; gửi lại dùng chung 1 bản', async () => {
+      writeFileSync(join(root, 'uploads/products/cong-bo', STORED), 'pdf');
+      const service = withDoc({ url: URL, originalName: 'Nho xanh đóng lon.pdf' });
+      const first = await service.attachPublication(1);
+      expect(first).toMatchObject({
+        path: 'smax-chat/1901d3d12bf9aa72/Nho-xanh-dong-lon.pdf',
+        kind: 'file',
+        name: 'Nho xanh đóng lon.pdf',
+        size: 3,
+      });
+      expect(readFileSync(join(root, 'uploads', first.path), 'utf8')).toBe('pdf');
+      await expect(service.attachPublication(1)).resolves.toEqual(first);
+    });
+
+    it('chép lại khi bản sao dở dang; thiếu tên gốc → theo mã hàng', async () => {
+      writeFileSync(join(root, 'uploads/products/cong-bo', STORED), 'pdf');
+      const service = withDoc({ url: URL, originalName: null });
+      const { path } = await service.attachPublication(1);
+      expect(path).toBe('smax-chat/1901d3d12bf9aa72/Cong-bo-SP007602.pdf');
+      writeFileSync(join(root, 'uploads', path), 'p');
+      await service.attachPublication(1);
+      expect(readFileSync(join(root, 'uploads', path), 'utf8')).toBe('pdf');
+    });
+
+    it('không có / file mất / ngoài thư mục công bố → báo không tìm thấy', async () => {
+      await expect(withDoc(null).attachPublication(1)).rejects.toBeInstanceOf(NotFoundException);
+      await expect(withDoc({ url: URL, originalName: 'a.pdf' }).attachPublication(1)).rejects.toThrow('không còn trên máy chủ');
+      await expect(
+        withDoc({ url: 'https://pos.example/uploads/products/cong-bo/../../.env', originalName: 'a.pdf' }).attachPublication(1),
+      ).rejects.toBeInstanceOf(NotFoundException);
     });
   });
 
