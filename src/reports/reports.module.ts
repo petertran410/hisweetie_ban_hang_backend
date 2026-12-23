@@ -26,6 +26,8 @@ import { AnalyticsKeToanController } from './analytics/analytics-ke-toan.control
 import { AnalyticsKeToanService } from './analytics/analytics-ke-toan.service';
 import { AnalyticsMuaHangController } from './analytics/analytics-mua-hang.controller';
 import { AnalyticsMuaHangService } from './analytics/analytics-mua-hang.service';
+import { AnalyticsTonKhoController } from './analytics/analytics-ton-kho.controller';
+import { AnalyticsTonKhoService } from './analytics/analytics-ton-kho.service';
 import { AnalyticsKpiSaleController } from './analytics/analytics-kpi-sale.controller';
 import { AnalyticsKpiSaleService } from './analytics/analytics-kpi-sale.service';
 import { AnalyticsKpiRulesService } from './analytics/analytics-kpi-rules.service';
@@ -49,6 +51,7 @@ import { AuthModule } from '../auth/auth.module';
     AnalyticsDinhKiController,
     AnalyticsKeToanController,
     AnalyticsMuaHangController,
+    AnalyticsTonKhoController,
     AnalyticsKpiSaleController,
   ],
   providers: [
@@ -71,6 +74,7 @@ import { AuthModule } from '../auth/auth.module';
     AnalyticsDinhKiService,
     AnalyticsKeToanService,
     AnalyticsMuaHangService,
+    AnalyticsTonKhoService,
     AnalyticsKpiSaleService,
     AnalyticsKpiRulesService,
     ReportsPermissionGuard,
