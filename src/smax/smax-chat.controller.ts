@@ -338,6 +338,20 @@ export class SmaxChatController {
     return this.service.importLibraryFiles(dto.items);
   }
 
+  /** PDF công bố sản phẩm để gửi kèm tin. */
+  @Get('publications')
+  @RequirePermissions('smax_chat:send', 'products:view_publication')
+  publications() {
+    return this.service.publications();
+  }
+
+  /** PDF công bố đã chọn → tệp đính kèm (như tải lên). */
+  @Post('publications/:id/attach')
+  @RequirePermissions('smax_chat:send', 'products:view_publication')
+  attachPublication(@Param('id', ParseIntPipe) id: number) {
+    return this.service.attachPublication(id);
+  }
+
   @Get('customers/:id/zalo-profile')
   @RequirePermissions('smax_chat:view')
   zaloProfile(

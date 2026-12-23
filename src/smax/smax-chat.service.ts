@@ -11,7 +11,7 @@ import {
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { existsSync } from 'fs';
-import { mkdir, writeFile } from 'fs/promises';
+import { copyFile, mkdir, stat, writeFile } from 'fs/promises';
 import { randomBytes } from 'crypto';
 import { join } from 'path';
 import type { Prisma } from '@prisma/client';
@@ -25,6 +25,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import { AuditLogsService } from '../audit-logs/audit-logs.service';
 import { UploadService } from '../upload/upload.service';
 import { assertAllowedExtension } from '../upload/upload-paths.util';
+import { matchPublicationPdfRequest } from '../upload/publication-pdf-title';
 import { LarkUserDirectoryService } from '../lark-sync/services/lark-user-directory.service';
 import { LeadLinkService } from '../leads/lead-link/lead-link.service';
 import { repairUploadedFilename } from '../common/uploaded-filename.util';
@@ -230,6 +231,13 @@ export function mentionInfoFor(
   return out.length ? JSON.stringify(out) : undefined;
 }
 const LIBRARY_PAGE = 30;
+// PDF công bố sản phẩm: tên lưu "<thời điểm>-<16 hex>.pdf" trong thư mục này
+const PUBLICATION_DIR = 'products/cong-bo';
+/** Tên file đang lưu của PDF công bố; không phải PDF công bố trên POS → null. */
+const publicationFile = (url: string) => {
+  const at = url.indexOf('/uploads/');
+  return at < 0 ? null : matchPublicationPdfRequest('GET', url.slice(at));
+};
 // id Mongo của Smax (tệp / album Thư viện)
 const SMAX_ID = /^[a-f0-9]{24}$/;
 // Máy chủ ảnh/tệp/sticker của Zalo — cho phép chuyển tiếp & tải qua backend
@@ -1094,6 +1102,76 @@ export class SmaxChatService {
       }),
     );
     return this.uploadAttachments(files);
+  }
+
+  /** PDF công bố của sản phẩm đang hoạt động (vài trăm file → trả hết, màn hình tự lọc). */
+  async publications() {
+    const rows = await this.prisma.productDocument.findMany({
+      where: { product: { isActive: true } },
+      select: {
+        id: true,
+        url: true,
+        originalName: true,
+        size: true,
+        product: {
+          select: {
+            id: true,
+            code: true,
+            name: true,
+            publicationDate: true,
+            images: { select: { image: true }, orderBy: [{ isPrimary: 'desc' }, { id: 'asc' }], take: 1 },
+          },
+        },
+      },
+      orderBy: [{ product: { name: 'asc' } }, { id: 'asc' }],
+    });
+    return rows
+      .filter((r) => publicationFile(r.url))
+      .map((r) => ({
+        id: r.id,
+        name: publicationName(r.originalName, r.product.code),
+        size: r.size,
+        url: r.url,
+        productId: r.product.id,
+        productCode: r.product.code,
+        productName: r.product.name,
+        productImage: r.product.images[0]?.image ?? null,
+        publicationDate: r.product.publicationDate,
+      }));
+  }
+
+  /**
+   * PDF công bố → tệp đính kèm. Zalo đặt tên tệp theo phần cuối URL nên cần bản sao mang tên gốc;
+   * thư mục bản sao lấy theo mã file đang lưu → gửi lại nhiều lần vẫn dùng chung 1 bản.
+   */
+  async attachPublication(documentId: number) {
+    const doc = await this.prisma.productDocument.findUnique({
+      where: { id: documentId },
+      select: { url: true, originalName: true, product: { select: { code: true } } },
+    });
+    const stored = doc && publicationFile(doc.url);
+    if (!stored) throw new NotFoundException('Không tìm thấy file công bố');
+    const originalName = publicationName(doc.originalName, doc.product.code);
+    const uploads = join(process.cwd(), 'uploads');
+    const source = join(uploads, PUBLICATION_DIR, stored);
+    const size = (await stat(source).catch(() => null))?.size;
+    if (!size) throw new NotFoundException(`File công bố "${originalName}" không còn trên máy chủ`);
+    if (size > MAX_ATTACHMENT_BYTES) throw new BadRequestException(`"${originalName}" vượt quá 25MB`);
+    const name = safeFileName(originalName);
+    const dir = `${MEDIA_SUBFOLDER}/${stored.slice(-20, -4)}`;
+    const target = join(uploads, dir, name);
+    // So dung lượng: bản sao dở dang (máy chủ tắt giữa chừng) sẽ được chép lại
+    if ((await stat(target).catch(() => null))?.size !== size) {
+      await mkdir(join(uploads, dir), { recursive: true });
+      await copyFile(source, target);
+    }
+    return {
+      path: `${dir}/${name}`,
+      kind: 'file' as const,
+      name: originalName,
+      size,
+      url: this.uploads.getFileUrl(name, dir),
+    };
   }
 
   /** Thông tin hội thoại (avatar, tên) + trạng thái kết bạn (chat trực tiếp Zalo cá nhân). */
@@ -2954,6 +3032,12 @@ export function safeFileName(original: string): string {
     .replace(/-\./g, '.')
     .replace(/^[-.]+|-+$/g, '');
   return (base || 'tep').slice(-120);
+}
+
+/** Tên hiển thị của PDF công bố (luôn có đuôi .pdf); thiếu tên gốc → theo mã hàng. */
+function publicationName(originalName: string | null, productCode: string): string {
+  const name = repairUploadedFilename(originalName || '').trim() || `Cong bo ${productCode}`;
+  return /\.pdf$/i.test(name) ? name : `${name}.pdf`;
 }
 
 /** Link ảnh VietQR — cùng cách dựng với generateVietQRUrl của mẫu in hóa đơn. */
