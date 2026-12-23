@@ -54,7 +54,8 @@ const OCT = {
 describe('LeadReportsService.summary', () => {
   it('Sale (ownOnly): mọi truy vấn lead đều giới hạn salePicId = chính mình', async () => {
     const { prisma, svc } = makePrisma();
-    await svc.summary(OCT, { id: 9, ownOnly: true }, NOW);
+    const res = await svc.summary(OCT, { id: 9, ownOnly: true }, NOW);
+    expect(res.ownOnly).toBe(true); // trang hiện nhãn "Chỉ lead giao cho bạn"
 
     const leadWheres = [
       ...wheresOf(prisma.lead.groupBy),
@@ -76,7 +77,8 @@ describe('LeadReportsService.summary', () => {
 
   it('CSKH (leads:update): không giới hạn theo Sale PIC', async () => {
     const { prisma, svc } = makePrisma();
-    await svc.summary(OCT, { id: 1, ownOnly: false }, NOW);
+    const res = await svc.summary(OCT, { id: 1, ownOnly: false }, NOW);
+    expect(res.ownOnly).toBe(false);
     const all = wheresOf(prisma.lead.count).flatMap((w) => flatten(w));
     expect(all).not.toContainEqual({ salePicId: 1 });
   });

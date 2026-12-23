@@ -120,6 +120,7 @@ export class LeadReportsService {
         compareLabel: prev ? periodLabel(prev) : null,
       },
       asOf: now.toISOString(),
+      ownOnly: actor.ownOnly,
       kpis: buildKpis(cur.stats, prevStats?.stats ?? null),
       funnel: buildFunnel({ lead: totalOf(cur.stats.status), ...funnelCounts }),
       bySource: buildSourceRows(sources),

@@ -140,6 +140,8 @@ export interface LeadDashboardData {
     compareLabel: string | null;
   };
   asOf: string;
+  /** true = người xem chỉ thấy lead giao cho mình (Sale). */
+  ownOnly: boolean;
   kpis: LeadKpis;
   funnel: LeadFunnelStage[];
   bySource: LeadSourceRow[];
