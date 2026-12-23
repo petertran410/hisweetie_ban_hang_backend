@@ -12,7 +12,7 @@ import {
   MaxLength,
   Min,
 } from 'class-validator';
-import { ANALYTICS_AXES, AnalyticsAxis } from '../dto';
+import { ANALYTICS_AXES, AnalyticsAxis, SalesScopeQueryDto } from '../dto';
 import { toNameList } from './analytics-kinh-doanh.dto';
 
 // Query chung các trang Phân tích › Khách Hàng: ĐLCL Lermao / Mứt Lermao / Boduo /
@@ -48,7 +48,7 @@ const toIntArray = ({ value }: { value: unknown }) => {
   return arr.map((v) => Number(v)).filter((n) => Number.isInteger(n));
 };
 
-export class AnalyticsDlclQueryDto {
+export class AnalyticsDlclQueryDto extends SalesScopeQueryDto {
   @Type(() => Number)
   @IsInt()
   @Min(2022)

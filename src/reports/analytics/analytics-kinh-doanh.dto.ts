@@ -1,3 +1,4 @@
+import { PickType } from '@nestjs/swagger';
 import { Transform, Type } from 'class-transformer';
 import {
   ArrayMaxSize,
@@ -14,7 +15,11 @@ import {
   MaxLength,
   Min,
 } from 'class-validator';
-import { AnalyticsBusinessQueryDto, toNameList } from '../dto';
+import {
+  AnalyticsBusinessQueryDto,
+  SalesScopeQueryDto,
+  toNameList,
+} from '../dto';
 import { EXPENSE_GROUP_KEYS } from './analytics-expenses';
 
 export { toNameList };
@@ -105,6 +110,17 @@ export const KD_SCOPES = [
   'toppingLermao', // hàng thương hiệu Lermao (Topping Lermao theo vùng)
 ] as const;
 export type KdScope = (typeof KD_SCOPES)[number];
+
+/** Ô lọc Khách hàng: tìm khách để chọn đích danh. */
+export class KdCustomerOptionQueryDto extends PickType(SalesScopeQueryDto, [
+  'customerIds',
+  'keyCustomer',
+] as const) {
+  @IsOptional()
+  @IsString()
+  @MaxLength(100)
+  search?: string;
+}
 
 export class KdQueryDto extends AnalyticsBusinessQueryDto {
   @IsOptional()

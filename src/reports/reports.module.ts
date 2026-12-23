@@ -37,11 +37,14 @@ import {
   AnalyticsCacheService,
 } from './analytics/analytics-cache';
 import { AnalyticsPrismaService } from './analytics/analytics-prisma.service';
+import { AnalyticsDebtService } from './analytics/analytics-debt.service';
+import { DebtTrackingModule } from '../debt-tracking/debt-tracking.module';
 import { PrismaModule } from '../prisma/prisma.module';
 import { AuthModule } from '../auth/auth.module';
 
 @Module({
-  imports: [PrismaModule, AuthModule],
+  // DebtTrackingModule: tình trạng nợ của khách (bộ lọc / bảng công nợ của Phân tích › Kinh Doanh).
+  imports: [PrismaModule, AuthModule, DebtTrackingModule],
   controllers: [
     ReportsController,
     AnalyticsKinhDoanhController,
@@ -81,6 +84,7 @@ import { AuthModule } from '../auth/auth.module';
     AnalyticsCacheService,
     AnalyticsCacheInterceptor,
     AnalyticsPrismaService,
+    AnalyticsDebtService,
   ],
 })
 export class ReportsModule {}

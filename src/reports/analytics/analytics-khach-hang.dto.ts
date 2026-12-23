@@ -8,7 +8,12 @@ import {
   Max,
   Min,
 } from 'class-validator';
-import { ANALYTICS_AXES, type AnalyticsAxis, toNameList } from '../dto';
+import {
+  ANALYTICS_AXES,
+  type AnalyticsAxis,
+  SalesScopeQueryDto,
+  toNameList,
+} from '../dto';
 
 // Query của báo cáo Phân tích › Khách Hàng (trang Tất Cả, VIP, Key Persale,
 // New / Repeat / Churn Customer, Demand). Mỗi bộ lọc chọn 1 giá trị như slicer Power BI.
@@ -39,7 +44,7 @@ const toIntArray = ({ value }: { value: unknown }) => {
   return arr.map((v) => Number(v)).filter((n) => Number.isInteger(n));
 };
 
-export class KhachHangQueryDto {
+export class KhachHangQueryDto extends SalesScopeQueryDto {
   @Type(() => Number)
   @IsInt()
   @Min(2022)

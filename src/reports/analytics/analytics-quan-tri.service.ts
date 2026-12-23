@@ -16,6 +16,11 @@ import {
 } from '../analytics-reports.service';
 import { AnalyticsBusinessQueryDto, SaleChannelGroup } from '../dto';
 import {
+  type SalesScope,
+  hasSalesScope,
+  pickSalesScope,
+} from './analytics-sales-scope';
+import {
   CALENDAR_START,
   CurrentPeriod,
   IsoDate,
@@ -186,7 +191,7 @@ export interface QtCard {
   growth: number | null;
 }
 
-interface QtFilter {
+interface QtFilter extends SalesScope {
   saleTeamId?: number;
   customerType?: string;
   parentName?: string;
@@ -762,7 +767,8 @@ export class AnalyticsQuanTriService {
         { dim: 'catTotal', src: 'line', counts, keys: [cat], where: cur },
         { dim: 'grand', src: 'line', counts, where: cur, all: true },
       ]),
-      this.cumulativeTarget(period),
+      // Chỉ tiêu cả công ty: không so với doanh số của riêng 1 nhóm khách / người bán.
+      hasSalesScope(q) ? null : this.cumulativeTarget(period),
     ]);
     const c = r.get('total');
     const pick = (v: QtAgg) => this.metricOf(v, metric);
@@ -980,6 +986,7 @@ export class AnalyticsQuanTriService {
   // ═════════════════════════════════════════════════════════════════════════
   private filter(q: QtQueryDto): QtFilter {
     return {
+      ...pickSalesScope(q),
       saleTeamId: q.saleTeamId,
       customerType: q.customerType,
       parentName: q.parentName,
@@ -1016,6 +1023,7 @@ export class AnalyticsQuanTriService {
   ): Promise<Prisma.Sql> {
     const lake = await this.base.dataLakeReady();
     const baseQ = {
+      ...pickSalesScope(f),
       saleTeamId: f.saleTeamId,
       parentName: f.parentName,
       customerGroupId: f.customerGroupId,

@@ -15,6 +15,7 @@ import {
   RETURN_COUNTED_STATUS,
 } from '../analytics-reports.service';
 import { AnalyticsAxis, AnalyticsBusinessQueryDto } from '../dto';
+import { customerScopeConds, pickSalesScope } from './analytics-sales-scope';
 import {
   CurrentPeriod,
   IsoDate,
@@ -973,6 +974,7 @@ export class AnalyticsKhachHangDlclService {
       return Prisma.sql`AND (${Prisma.join(parts, ' OR ')})`;
     };
     const baseQ = {
+      ...pickSalesScope(q),
       year: q.year,
       months: q.months,
       customerGroupId: q.customerGroupId,
@@ -1049,6 +1051,12 @@ export class AnalyticsKhachHangDlclService {
       )`
       : Prisma.empty;
 
+    // Lọc người bán: hàng trả theo người bán của hoá đơn gốc; phiếu không gắn hoá đơn → người lập.
+    const sellers = q.sellerIds?.length ? Prisma.join(q.sellerIds) : null;
+    const retInv = sellers
+      ? Prisma.sql`(x.invoice_id IN (SELECT id FROM inv_all WHERE is_new AND seller_id IN (${sellers}))
+          OR (x.invoice_id IS NULL AND x.created_by IN (${sellers})))`
+      : Prisma.sql`(x.invoice_id IS NULL OR x.invoice_id IN (SELECT id FROM inv_all WHERE is_new))`;
     // Dòng phiếu trả trong kỳ (khách đang hoạt động, hàng đang hoạt động). Dòng gắn hóa đơn chỉ
     // tính khi hóa đơn đó được tính ở phía bán (inv_all: không hủy, NV thuộc team sale) → không trừ
     // hàng trả của doanh số không được đếm; dòng không gắn hóa đơn trừ theo khách.
@@ -1060,15 +1068,15 @@ export class AnalyticsKhachHangDlclService {
                  COALESCE(rd."confirmedQuantity", 0)::float8 AS quantity,
                  COALESCE(rd."returnPrice", 0)::float8 AS price,
                  (COALESCE(rd."confirmedQuantity", 0) * COALESCE(rd."returnPrice", 0))::float8 AS amount,
-                 COALESCE(rd."invoiceId", ro."invoiceId") AS invoice_id
+                 COALESCE(rd."invoiceId", ro."invoiceId") AS invoice_id,
+                 ro."createdBy" AS created_by
           FROM return_orders ro
           JOIN return_order_details rd ON rd."returnOrderId" = ro.id
           JOIN customers c ON c.id = ro."customerId"
           LEFT JOIN products p ON p.id = rd."productId"
           WHERE ro.status IN (${retStatus})
         ) x
-        WHERE ${dateCond}
-          AND (x.invoice_id IS NULL OR x.invoice_id IN (SELECT id FROM inv_all WHERE is_new))
+        WHERE ${dateCond} AND ${retInv}
       )`
       : Prisma.empty;
     const custCodes = o.returns
@@ -1090,7 +1098,7 @@ export class AnalyticsKhachHangDlclService {
       )`
       : Prisma.empty;
 
-    // Bộ lọc khách của baseCtes (khách cha / vùng / nhóm đặc biệt) áp lại cho dòng trả.
+    // Bộ lọc khách của baseCtes (khách cha / vùng / nhóm khách / công nợ / khách key) áp lại cho dòng trả.
     const retCustConds: Prisma.Sql[] = [];
     if (q.parentName)
       retCustConds.push(Prisma.sql`x.parent_name = ${q.parentName}`);
@@ -1098,6 +1106,13 @@ export class AnalyticsKhachHangDlclService {
     if (q.customerGroupId)
       retCustConds.push(Prisma.sql`EXISTS (SELECT 1 FROM customer_group_details g
         WHERE g."customerId" = x.cust_id AND g."customerGroupId" = ${q.customerGroupId})`);
+    retCustConds.push(
+      ...customerScopeConds(
+        q,
+        { id: Prisma.sql`x.cust_id`, code: Prisma.sql`x.customer_code` },
+        await this.base.debtBases(q),
+      ),
+    );
     const retCustAnd = retCustConds.length
       ? Prisma.sql`AND ${Prisma.join(retCustConds, ' AND ')}`
       : Prisma.empty;
