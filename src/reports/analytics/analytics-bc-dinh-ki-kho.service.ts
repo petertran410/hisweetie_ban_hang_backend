@@ -42,7 +42,7 @@ const vnd = (col: string) => Prisma.raw(`((${col}) + interval '7 hour')::date`);
  * chứng từ đã huỷ thì mọi dòng của nó (kể cả dòng đảo *_CANCEL) bị bỏ; loại lạ / không có
  * chứng từ thì giữ.
  */
-const ACTIVE_LOG = Prisma.sql`(l."refId" IS NULL OR l."refType" IS NULL OR CASE l."refType"
+export const ACTIVE_LOG = Prisma.sql`(l."refId" IS NULL OR l."refType" IS NULL OR CASE l."refType"
   WHEN 'invoice' THEN EXISTS (SELECT 1 FROM invoices d WHERE d.id = l."refId" AND d.status <> 2)
   WHEN 'return_order' THEN EXISTS (SELECT 1 FROM return_orders d WHERE d.id = l."refId" AND d.status <> 5)
   WHEN 'supplier_return' THEN EXISTS (SELECT 1 FROM supplier_returns d WHERE d.id = l."refId" AND d.status <> 4)
