@@ -6,9 +6,22 @@ import {
 } from '../../new-product-price/new-product-price.constants';
 import { normalizePriceBookName } from '../../lark-sync/helpers/product-field-mapping';
 import { analyticsSettings } from '../analytics-reports.service';
+import { MisaStockService } from '../../misa-sync/misa-stock.service';
+import { round4 } from '../../misa-sync/misa-stock.util';
+import { MISA_STOCK_CODE_BY_POS_BRANCH_ID } from '../../misa-sync/misa-voucher.service';
 import { ACTIVE_LOG } from './analytics-bc-dinh-ki-kho.service';
 import { addDays, todayVn, type IsoDate } from './analytics-period';
 import { AnalyticsPrismaService } from './analytics-prisma.service';
+import {
+  matchesMisaCompare,
+  misaTotals,
+  MisaComparison,
+  type MisaCell,
+  type MisaItemInfo,
+  type MisaOnlyRow,
+  type MisaRow,
+  type PosQty,
+} from './analytics-ton-kho-misa';
 import {
   TON_KHO_BLANK,
   type StockState,
@@ -23,6 +36,7 @@ import {
 //   • Gồm hàng tốt + hư + cận date + khuyến mãi. Không gồm hàng đang chuyển giữa chi nhánh,
 //     nguyên liệu gửi NSX, hàng khách đặt / đặt NCC.
 //   • Giá bán là giá HIỆN TẠI (bảng giá không lưu lịch sử theo ngày).
+//   • Cột Misa: tồn trên Misa cùng ngày (MisaStockService), so theo mã Misa (analytics-ton-kho-misa).
 // ═════════════════════════════════════════════════════════════════════════════
 
 /** Tồn đầu kỳ được nhập bằng phiếu kiểm kho 31/05 – 01/06/2026: trước mốc này thẻ kho chưa đủ. */
@@ -30,6 +44,9 @@ export const STOCK_LOG_START: IsoDate = '2026-06-01';
 
 /** Dưới ngưỡng này coi là 0 (nhiễu số lẻ). */
 const EPS = 0.0001;
+
+/** Cột "Bán, chưa đẩy Misa" chỉ xét hoá đơn bán trong số ngày này trước ngày xem. */
+export const UNPUSHED_DAYS = 14;
 
 export const PRICE_COLUMNS = [
   { key: 'wholesaleHcm', label: 'Bảng giá buôn HCM', target: 'SG_WHOLESALE' },
@@ -57,6 +74,19 @@ export interface TonKhoRow {
   total: number;
   /** Giá trong từng bảng giá (null = chưa có trong bảng) + giá chung của sản phẩm. */
   prices: Record<PriceKey, number | null> & { base: number };
+  /** null = sản phẩm chưa có mã Misa, hoặc không có số Misa của ngày này. */
+  misa: MisaRow | null;
+}
+
+export interface TonKhoMisa {
+  status: 'ok' | 'none' | 'error';
+  /** Lúc đọc tồn hiện tại trên Misa (ISO); null = số đã lưu cuối ngày. */
+  takenAt: string | null;
+  /** Chi nhánh đang xem có kho trên Misa. */
+  branches: { id: number; name: string }[];
+  totals: Record<number, MisaCell>;
+  /** Mã còn tồn trên Misa nhưng chưa gắn với sản phẩm POS nào. */
+  unlinked: MisaOnlyRow[];
 }
 
 export interface TonKhoReport {
@@ -66,6 +96,7 @@ export interface TonKhoReport {
   branches: { id: number; name: string }[];
   rows: TonKhoRow[];
   totals: { stock: Record<number, number>; total: number };
+  misa: TonKhoMisa;
   updatedAt: string;
 }
 
@@ -113,11 +144,6 @@ export function matchesStockState(
   }
 }
 
-const round4 = (v: number) => {
-  const r = Math.round(v * 10_000) / 10_000;
-  return Math.abs(r) < EPS ? 0 : r;
-};
-
 /** Cột chữ của sản phẩm: bỏ khoảng trắng thừa, rỗng → NULL. */
 const text = (col: string) => Prisma.raw(`NULLIF(btrim(${col}), '')`);
 const PRODUCT_TYPE = text('p.parent_name');
@@ -141,7 +167,10 @@ function inList(col: Prisma.Sql, values?: string[]): Prisma.Sql | null {
 
 @Injectable()
 export class AnalyticsTonKhoService {
-  constructor(private prisma: AnalyticsPrismaService) {}
+  constructor(
+    private prisma: AnalyticsPrismaService,
+    private misaStock: MisaStockService,
+  ) {}
 
   private async qr<T>(sql: Prisma.Sql): Promise<T> {
     const [, rows] = await this.prisma.$transaction([
@@ -205,13 +234,28 @@ export class AnalyticsTonKhoService {
     today: IsoDate = todayVn(),
   ): Promise<TonKhoReport> {
     const date = resolveStockDate(q.date, today);
-    const [raw, branchNames, prices] = await Promise.all([
+    const [raw, branchNames, prices, misaStock] = await Promise.all([
       this.stockRows(q, date),
       this.prisma.$queryRaw<
         { id: number; name: string }[]
       >`SELECT id, name FROM branches ORDER BY id`,
       this.priceMap(),
+      this.misaStock.getStockAt(date, today),
     ]);
+    const misaBranches = branchNames.flatMap((b) => {
+      const stockCode = MISA_STOCK_CODE_BY_POS_BRANCH_ID[b.id];
+      const shown = !q.branchIds?.length || q.branchIds.includes(b.id);
+      return stockCode && shown ? [{ ...b, stockCode }] : [];
+    });
+    const comparison =
+      misaStock.status === 'ok' && misaBranches.length
+        ? new MisaComparison({
+            branches: misaBranches,
+            misa: misaStock.quantities,
+            misaItems: misaStock.items,
+            ...(await this.posForMisa(q, date, raw, misaBranches)),
+          })
+        : null;
 
     const byProduct = new Map<number, TonKhoRow>();
     for (const r of raw) {
@@ -236,6 +280,10 @@ export class AnalyticsTonKhoService {
             retailHcm: price?.retailHcm ?? null,
             base: Number(r.base_price),
           },
+          misa:
+            r.misa_code && comparison
+              ? comparison.row(r.code, r.misa_code, r.unit)
+              : null,
         };
         byProduct.set(r.id, row);
       }
@@ -243,8 +291,23 @@ export class AnalyticsTonKhoService {
       if (r.branch_id !== null && qty !== 0) row.stock[r.branch_id] = qty;
     }
 
-    const rows = [...byProduct.values()].filter((r) =>
-      matchesStockState(Object.values(r.stock), q.stock),
+    const all = [...byProduct.values()];
+    const shown = new Set(
+      all.filter((r) => matchesStockState(Object.values(r.stock), q.stock)),
+    );
+    // "Khác 0" tính cả mã POS đã hết mà Misa còn: mã Misa đó phải có 1 dòng để thấy lệch.
+    if (comparison && (q.stock ?? 'nonzero') === 'nonzero') {
+      const codes = new Set([...shown].map((r) => r.misaCode));
+      for (const r of all) {
+        if (!r.misaCode || codes.has(r.misaCode)) continue;
+        if (!comparison.onlyOnMisa(r.misaCode)) continue;
+        codes.add(r.misaCode);
+        shown.add(r);
+      }
+    }
+    const rows = all.filter(
+      (r) =>
+        shown.has(r) && (!comparison || matchesMisaCompare(r.misa, q.misa)),
     );
     const totals: TonKhoReport['totals'] = { stock: {}, total: 0 };
     for (const r of rows) {
@@ -271,7 +334,87 @@ export class AnalyticsTonKhoService {
       branches,
       rows,
       totals,
+      misa: {
+        status: misaStock.status,
+        takenAt: misaStock.takenAt,
+        branches: misaBranches.map(({ id, name }) => ({ id, name })),
+        totals: misaTotals(rows),
+        unlinked: comparison?.unlinked() ?? [],
+      },
       updatedAt: new Date().toISOString(),
+    };
+  }
+
+  /** Dữ liệu POS để so với Misa: tính trên mọi sản phẩm có mã Misa, không theo bộ lọc. */
+  private async posForMisa(
+    q: TonKhoQueryDto,
+    date: IsoDate,
+    raw: RawRow[],
+    branches: { id: number }[],
+  ): Promise<{
+    pos: PosQty[];
+    unpushed: PosQty[];
+    info: Map<string, MisaItemInfo>;
+  }> {
+    // Không lọc gì thì `raw` đã là toàn bộ sản phẩm, khỏi tính lại.
+    const filtered =
+      [
+        q.branchIds,
+        q.productTypes,
+        q.origins,
+        q.categories,
+        q.brands,
+        q.productCodes,
+      ].some((v) => v?.length) ||
+      q.status ||
+      q.hasMisaCode;
+    const branchIds = branches.map((b) => b.id);
+    const [all, unpushed, items] = await Promise.all([
+      filtered ? this.stockRows({ hasMisaCode: 'yes', branchIds }, date) : raw,
+      this.qr<
+        { code: string; misa_code: string; branch_id: number; qty: number }[]
+      >(Prisma.sql`
+        SELECT p.code, ${MISA_CODE} AS misa_code, l."branchId" AS branch_id,
+               SUM(-l.quantity)::float8 AS qty
+        FROM inventory_logs l
+        JOIN invoices i ON i.id = l."refId"
+        JOIN products p ON p.id = l."productId"
+        WHERE l."refType" = 'invoice' AND i.status <> 2
+          AND l."branchId" = ANY(${branchIds}::int[])
+          AND l."transactionDate" >= (${addDays(date, 1 - UNPUSHED_DAYS)}::date::timestamp - interval '7 hour')
+          AND l."transactionDate" < (${addDays(date, 1)}::date::timestamp - interval '7 hour')
+          AND (i."misaSyncStatus" <> 'SYNCED'
+               OR i."misaSyncedAt" >= (${addDays(date, 1)}::date::timestamp - interval '7 hour'))
+          AND ${MISA_CODE} IS NOT NULL
+        GROUP BY 1, 2, 3`),
+      this.prisma.misaInventoryItem.findMany({
+        select: {
+          inventoryItemCode: true,
+          inventoryItemName: true,
+          unitName: true,
+        },
+      }),
+    ]);
+    const toPos = (r: {
+      code: string;
+      misa_code: string | null;
+      branch_id: number | null;
+      qty: number | null;
+    }): PosQty => ({
+      code: r.code,
+      misaCode: r.misa_code,
+      branchId: r.branch_id,
+      qty: r.qty,
+    });
+    return {
+      pos: all.map(toPos),
+      unpushed: unpushed.map(toPos),
+      info: new Map(
+        items.map((i) => [
+          i.inventoryItemCode.trim().toUpperCase(),
+          { name: i.inventoryItemName, unit: i.unitName },
+        ]),
+      ),
     };
   }
 

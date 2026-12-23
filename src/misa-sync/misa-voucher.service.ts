@@ -28,7 +28,8 @@ type MisaSavePayload =
   | MisaSaveVoucherRequestDto
   | MisaSaveTransferVoucherRequestDto;
 
-const MISA_STOCK_CODE_BY_POS_BRANCH_ID: Record<number, string> = {
+/** Chi nhánh POS → mã kho Misa. Chi nhánh không có trong bảng thì không có kho Misa. */
+export const MISA_STOCK_CODE_BY_POS_BRANCH_ID: Record<number, string> = {
   1: 'KHOHCM',
   6: 'KHO1',
 };

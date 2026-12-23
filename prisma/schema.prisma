@@ -4527,6 +4527,18 @@ model MisaOrganizationUnit {
   @@map("misa_organization_units")
 }
 
+/// Tồn kho trên Misa cuối mỗi ngày (Phân tích › Tồn Kho Theo Ngày). Mỗi dòng = ngày × kho Misa ×
+/// mã hàng Misa, chỉ lưu khi khác 0. Ngày cũ nạp 1 lần từ sổ kho Misa, sau đó lưu mỗi đêm qua API.
+model MisaDailyStock {
+  date      DateTime @db.Date
+  stockCode String   @map("stock_code") @db.VarChar(50)
+  itemCode  String   @map("item_code") @db.VarChar(100)
+  quantity  Decimal  @db.Decimal(18, 4)
+
+  @@id([date, stockCode, itemCode])
+  @@map("misa_daily_stocks")
+}
+
 model MisaSyncLog {
   id           Int       @id @default(autoincrement())
   syncType     String    @db.VarChar(50)

@@ -4,8 +4,10 @@ import {
   type StockState,
   type TonKhoQueryDto,
 } from './analytics-ton-kho.dto';
+import type { MisaCell, MisaOnlyRow } from './analytics-ton-kho-misa';
 import {
   PRICE_COLUMNS,
+  UNPUSHED_DAYS,
   type TonKhoReport,
   type TonKhoRow,
 } from './analytics-ton-kho.service';
@@ -13,6 +15,7 @@ import {
 // File Excel của Phân tích › Tồn Kho Theo Ngày: đúng các dòng đang lọc trên màn hình.
 //   Sheet "Tổng hợp": 1 dòng / sản phẩm, mỗi chi nhánh 1 cột.
 //   Sheet "Chi tiết theo chi nhánh": 1 dòng / sản phẩm × chi nhánh có tồn.
+//   Sheet "Chỉ có trên Misa": mã còn tồn trên Misa mà chưa gắn với sản phẩm POS nào.
 
 // Số nguyên không có phần thập phân (tránh hiện "2,000."); số lẻ tối đa 4 chữ số.
 const INT_FMT = '#,##0;[Red]-#,##0';
@@ -28,6 +31,21 @@ const STOCK_STATE_LABELS: Record<StockState, string> = {
 };
 
 const dateVn = (iso: string) => iso.split('-').reverse().join('/');
+const timeVn = (iso: string) =>
+  new Date(iso).toLocaleString('vi-VN', {
+    timeZone: 'Asia/Ho_Chi_Minh',
+    dateStyle: 'short',
+    timeStyle: 'short',
+  });
+
+function misaNote({ misa }: TonKhoReport): string {
+  if (misa.status !== 'ok') return ' Chưa có số tồn trên Misa của ngày này.';
+  return (
+    ` Tồn Misa ${misa.takenAt ? `lấy lúc ${timeVn(misa.takenAt)}` : 'là số đã lưu cuối ngày'}, tính theo đơn vị Misa; Chênh lệch = tồn POS − tồn Misa,` +
+    ' so theo mã Misa (các mã POS dùng chung 1 mã Misa được cộng lại, nên cùng số ở các dòng đó).' +
+    ` Bán, chưa đẩy Misa: hóa đơn bán trong ${UNPUSHED_DAYS} ngày gần nhất mà đến hết ngày xem chưa đẩy sang Misa.`
+  );
+}
 
 type Kind = 'text' | 'total' | 'number';
 interface Col<T> {
@@ -65,6 +83,7 @@ export function describeFilters(
       q.hasMisaCode && (q.hasMisaCode === 'yes' ? 'Đã có' : 'Chưa có'),
     ],
     ['Tồn kho', STOCK_STATE_LABELS[q.stock ?? 'nonzero']],
+    ['So với Misa', q.misa && (q.misa === 'diff' ? 'Đang lệch' : 'Khớp')],
   ];
   return `Bộ lọc: ${parts
     .filter(([, v]) => v)
@@ -174,7 +193,8 @@ export function buildTonKhoWorkbook(
     note:
       'Tồn đang nằm tại chi nhánh cuối ngày, tính theo thẻ kho (gồm hàng tốt, hư, cận date, khuyến mãi; ' +
       'không gồm hàng đang chuyển giữa chi nhánh và nguyên liệu gửi NSX). ' +
-      `Giá bán là giá hiện tại ngày ${dateVn(report.today)}; ô trống = chưa có trong bảng giá.`,
+      `Giá bán là giá hiện tại ngày ${dateVn(report.today)}; ô trống = chưa có trong bảng giá.` +
+      misaNote(report),
     filters: describeFilters(q, report.branches),
   };
 
@@ -216,20 +236,66 @@ export function buildTonKhoWorkbook(
     },
   ];
 
+  const cell = (r: TonKhoRow, id: number, key: keyof MisaCell) =>
+    r.misa?.cells[id]?.[key];
+  const misaBranches = report.misa.status === 'ok' ? report.misa.branches : [];
+  // Không cộng dòng TỔNG: các dòng dùng chung mã Misa có cùng số, cộng lại sẽ bị trùng.
+  const misaOf = (b: { id: number; name: string }): Col<TonKhoRow>[] =>
+    misaBranches.some((m) => m.id === b.id)
+      ? [
+          {
+            header: `Tồn Misa ${b.name}`,
+            width: 14,
+            kind: 'number',
+            value: (r) => cell(r, b.id, 'qty'),
+          },
+          {
+            header: `Chênh lệch ${b.name}`,
+            width: 14,
+            kind: 'number',
+            value: (r) => cell(r, b.id, 'diff'),
+          },
+          {
+            header: `Bán, chưa đẩy Misa ${b.name}`,
+            width: 16,
+            kind: 'number',
+            value: (r) => cell(r, b.id, 'unpushed') || null,
+          },
+        ]
+      : [];
+  const misaNotes: Col<TonKhoRow>[] = misaBranches.length
+    ? [
+        {
+          header: 'ĐVT Misa (nếu khác)',
+          width: 12,
+          kind: 'text',
+          value: (r) => r.misa?.unit,
+        },
+        {
+          header: 'Dùng chung mã Misa với',
+          width: 24,
+          kind: 'text',
+          value: (r) => r.misa?.sharedWith.join(', '),
+        },
+      ]
+    : [];
+
   addSheet(
     wb,
     'Tổng hợp',
     [
       ...product,
-      ...report.branches.map(
-        (b): Col<TonKhoRow> => ({
+      ...report.branches.flatMap((b): Col<TonKhoRow>[] => [
+        {
           header: b.name,
           width: 14,
           kind: 'total',
           value: (r) => r.stock[b.id],
-        }),
-      ),
+        },
+        ...misaOf(b),
+      ]),
       { header: 'Tổng tồn', width: 14, kind: 'total', value: (r) => r.total },
+      ...misaNotes,
       ...prices,
     ],
     report.rows,
@@ -265,5 +331,35 @@ export function buildTonKhoWorkbook(
     head,
     4,
   );
+  if (report.misa.unlinked.length)
+    addSheet<MisaOnlyRow>(
+      wb,
+      'Chỉ có trên Misa',
+      [
+        {
+          header: 'Mã Misa',
+          width: 18,
+          kind: 'text',
+          value: (r) => r.misaCode,
+        },
+        { header: 'Tên hàng', width: 48, kind: 'text', value: (r) => r.name },
+        { header: 'ĐVT', width: 10, kind: 'text', value: (r) => r.unit },
+        ...misaBranches.map(
+          (b): Col<MisaOnlyRow> => ({
+            header: `Tồn Misa ${b.name}`,
+            width: 16,
+            kind: 'number',
+            value: (r) => r.stock[b.id],
+          }),
+        ),
+      ],
+      report.misa.unlinked,
+      {
+        ...head,
+        title: `MÃ CHỈ CÓ TRÊN MISA, TỒN ĐẾN HẾT NGÀY ${dateVn(report.date)}`,
+        filters: 'Mã còn tồn trên Misa nhưng chưa gắn với sản phẩm POS nào',
+      },
+      2,
+    );
   return wb;
 }

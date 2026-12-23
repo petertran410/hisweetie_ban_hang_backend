@@ -23,6 +23,12 @@ export const STOCK_STATES = [
 ] as const;
 export type StockState = (typeof STOCK_STATES)[number];
 
+/** So với tồn trên Misa — diff: có kho lệch · match: khớp ở mọi kho. */
+export const MISA_COMPARES = ['diff', 'match'] as const;
+export type MisaCompare = (typeof MISA_COMPARES)[number];
+
+const ISO_DATE = /^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/;
+
 type Raw = { value: unknown; obj?: Record<string, unknown>; key?: string };
 
 // Đọc giá trị gốc trong obj: enableImplicitConversion đã đổi kiểu `value` trước @Transform.
@@ -40,9 +46,7 @@ const toIntArray = (p: Raw) => rawList(p)?.map((x) => Number(x));
 export class TonKhoQueryDto {
   /** Tồn đến hết ngày (giờ VN), YYYY-MM-DD. Bỏ trống = hôm nay. */
   @IsOptional()
-  @Matches(/^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/, {
-    message: 'Ngày không hợp lệ',
-  })
+  @Matches(ISO_DATE, { message: 'Ngày không hợp lệ' })
   date?: string;
 
   @IsOptional()
@@ -89,4 +93,7 @@ export class TonKhoQueryDto {
   @IsOptional()
   @IsIn(STOCK_STATES)
   stock?: StockState;
+  @IsOptional()
+  @IsIn(MISA_COMPARES)
+  misa?: MisaCompare;
 }
