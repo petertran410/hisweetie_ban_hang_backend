@@ -1,7 +1,11 @@
 import { stockKey } from '../../misa-sync/misa-stock.util';
-import { describeFilters } from './analytics-ton-kho-excel';
+import {
+  buildTonKhoWorkbook,
+  describeFilters,
+} from './analytics-ton-kho-excel';
 import {
   matchesMisaCompare,
+  misaTotalQty,
   misaTotals,
   MisaComparison,
 } from './analytics-ton-kho-misa';
@@ -83,7 +87,8 @@ describe('Báo cáo Tồn Kho Theo Ngày', () => {
     stub.priceMap = () => Promise.resolve(new Map());
     stub.qr = () => Promise.resolve([]);
 
-    const { rows, totals } = await service.getReport({}, '2026-12-23');
+    const report = await service.getReport({}, '2026-12-23');
+    const { rows, totals } = report;
     expect(rows.map((r) => [r.code, r.unit, r.stock[HCM], r.total])).toEqual([
       ['BSA1', 'Kg', 62.5, 62.5],
       ['BSA2', 'Bao', 3, 3],
@@ -92,7 +97,26 @@ describe('Báo cáo Tồn Kho Theo Ngày', () => {
     // Giá giữ nguyên, chênh lệch không bị nhân 25 thêm lần nữa.
     expect(rows[0].prices.base).toBe(100);
     expect(rows[0].misa?.cells[HCM]).toMatchObject({ qty: 60, diff: 2.5 });
+
+    // File Excel: Tổng tồn Misa đứng ngay sau Tổng tồn.
+    const ws = buildTonKhoWorkbook(report, {}).getWorksheet('Tổng hợp')!;
+    const header = ws.getRow(5).values as string[];
+    const col = header.indexOf('Tổng tồn');
+    expect(header[col + 1]).toBe('Tổng tồn Misa');
+    expect([ws.getCell(6, col).value, ws.getCell(6, col + 1).value]).toEqual([
+      62.5, 60,
+    ]);
   });
+});
+
+it('tổng tồn Misa cộng các kho đang so, không có gì để so thì để trống', () => {
+  const cell = (qty: number) => ({ qty, diff: 0, unpushed: 0 });
+  const row = { unit: null, sharedWith: [] };
+  expect(misaTotalQty({ ...row, cells: { 1: cell(0.1), 6: cell(0.2) } })).toBe(
+    0.3,
+  );
+  expect(misaTotalQty({ ...row, cells: {} })).toBeUndefined();
+  expect(misaTotalQty(null)).toBeUndefined();
 });
 
 describe('So tồn POS với tồn Misa', () => {

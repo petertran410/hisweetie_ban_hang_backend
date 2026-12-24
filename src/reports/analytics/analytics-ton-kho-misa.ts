@@ -175,6 +175,14 @@ export function matchesMisaCompare(
   return compare === 'diff' ? differs : !differs;
 }
 
+/** Tổng tồn Misa của 1 dòng trên các kho đang so; undefined = không có gì để so. */
+export function misaTotalQty(row: MisaRow | null): number | undefined {
+  const cells = Object.values(row?.cells ?? {});
+  return cells.length
+    ? round4(cells.reduce((sum, c) => sum + c.qty, 0))
+    : undefined;
+}
+
 /** Tổng theo chi nhánh; các dòng dùng chung mã Misa chỉ tính 1 lần. */
 export function misaTotals(
   rows: { misaCode: string | null; misa: MisaRow | null }[],
