@@ -74,6 +74,12 @@ import {
   LINE_VAT_PRODUCT_CODES,
   resolveLineVatRate,
 } from '../misa-sync/misa-vat.util';
+import {
+  hasTwoMisaCompanies,
+  invoiceMisaCompanyWhere,
+  misaCompanyName,
+  misaCompanyOfInvoice,
+} from '../misa-sync/misa-company';
 import { PackingSlipsService } from '../packing-slips/packing-slips.service';
 import { mapColdCargoInvoice } from '../common/cold-cargo.util';
 import { activeDeliveryBookings } from '../common/delivery-booking-status.util';
@@ -931,6 +937,13 @@ export class InvoicesService {
       where.misaSyncStatus = { in: query.misaSyncStatus };
     }
 
+    if (query.misaCompany) {
+      where.AND = [
+        ...(where.AND ?? []),
+        invoiceMisaCompanyWhere(query.misaCompany),
+      ];
+    }
+
     // Lọc theo nhân viên phụ trách (Misa): hóa đơn có khách hàng được map tới
     // nhân viên này qua customer.misaEmployeeCode (cùng nguồn dữ liệu đẩy Misa).
     if (query.misaEmployeeCodes?.length) {
@@ -1614,6 +1627,7 @@ export class InvoicesService {
                   misa_code: true,
                   misa_name: true,
                   misa_unit: true,
+                  misa_company: true,
                 },
               },
             },
@@ -1643,6 +1657,8 @@ export class InvoicesService {
           totalAfterTax: vat.totalAfterTax,
         },
         missingMisaCode,
+        // Misa sẽ / đã nhận hóa đơn này; null = lẫn hàng 2 Misa.
+        misaTarget: misaCompanyOfInvoice(invoice),
       };
     });
 
@@ -7598,6 +7614,13 @@ export class InvoicesService {
       where.misaSyncStatus = { in: query.misaSyncStatus };
     }
 
+    if (query.misaCompany) {
+      where.AND = [
+        ...(where.AND ?? []),
+        invoiceMisaCompanyWhere(query.misaCompany),
+      ];
+    }
+
     if (query.misaEmployeeCodes?.length) {
       where.customer = {
         ...(where.customer || {}),
@@ -8170,6 +8193,9 @@ export class InvoicesService {
       { key: 'soldByName', header: 'Người bán', width: 18 },
       { key: 'creatorName', header: 'Người tạo', width: 18 },
       { key: 'description', header: 'Ghi chú', width: 22 },
+      ...(hasTwoMisaCompanies()
+        ? [{ key: 'misaCompanyName', header: 'Misa', width: 14 }]
+        : []),
       { key: 'misaStatusValue', header: 'Trạng thái Misa', width: 16 },
       { key: 'misaOrgRefId', header: 'Mã chứng từ Misa', width: 26 },
       { key: 'misaSyncedAt', header: 'Thời gian đồng bộ', width: 18 },
@@ -8240,6 +8266,9 @@ export class InvoicesService {
       { header: 'Thuế VAT', key: 'invoiceVat', width: 16 },
       { header: 'Tiền sau thuế', key: 'invoiceAfterTax', width: 16 },
       { header: 'Tổng HĐ (gốc)', key: 'grandTotal', width: 16 },
+      ...(hasTwoMisaCompanies()
+        ? [{ header: 'Misa', key: 'misaCompanyName', width: 14 }]
+        : []),
       { header: 'Trạng thái Misa', key: 'misaStatusValue', width: 16 },
       { header: 'Mã chứng từ Misa', key: 'misaOrgRefId', width: 26 },
       { header: 'Thời gian đồng bộ', key: 'misaSyncedAt', width: 18 },
@@ -8274,6 +8303,7 @@ export class InvoicesService {
           discount: true,
           misaSyncStatus: true,
           misaOrgRefId: true,
+          misaCompany: true,
           misaSyncedAt: true,
           branch: { select: { name: true } },
           customer: {
@@ -8295,7 +8325,9 @@ export class InvoicesService {
               price: true,
               discount: true,
               lineVatRate: true,
-              product: { select: { code: true, vat: true } },
+              product: {
+                select: { code: true, vat: true, misa_company: true },
+              },
             },
           },
         },
@@ -8325,6 +8357,7 @@ export class InvoicesService {
             invoiceVat: vat.totalVat,
             invoiceAfterTax: vat.totalAfterTax,
             grandTotal: Number(inv.grandTotal),
+            misaCompanyName: misaCompanyName(misaCompanyOfInvoice(inv)),
             misaStatusValue: this.misaStatusLabel(inv.misaSyncStatus),
             misaOrgRefId: inv.misaOrgRefId ?? '',
             misaSyncedAt: inv.misaSyncedAt ? new Date(inv.misaSyncedAt) : '',
@@ -8402,6 +8435,7 @@ export class InvoicesService {
           description: true,
           misaSyncStatus: true,
           misaOrgRefId: true,
+          misaCompany: true,
           misaSyncedAt: true,
           misaErrorMessage: true,
           branch: { select: { name: true } },
@@ -8437,6 +8471,7 @@ export class InvoicesService {
                   vat: true,
                   misa_code: true,
                   misa_unit: true,
+                  misa_company: true,
                 },
               },
             },
@@ -8483,6 +8518,7 @@ export class InvoicesService {
           soldByName: inv.soldBy?.name ?? '',
           creatorName: inv.creator?.name ?? '',
           description: inv.description ?? '',
+          misaCompanyName: misaCompanyName(misaCompanyOfInvoice(inv)),
           misaStatusValue: this.misaStatusLabel(inv.misaSyncStatus),
           misaOrgRefId: inv.misaOrgRefId ?? '',
           misaSyncedAt: inv.misaSyncedAt ? new Date(inv.misaSyncedAt) : '',

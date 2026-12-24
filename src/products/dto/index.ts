@@ -281,7 +281,12 @@ export class CreateProductDto {
   @IsString()
   childName?: string;
 
-  // Misa product mapping
+  // Misa product mapping: sản phẩm thuộc Misa nào (1 | 2), misa_code là mã bên Misa đó
+  @IsOptional()
+  @Type(() => Number)
+  @IsIn([1, 2])
+  misa_company?: number;
+
   @IsOptional()
   @IsString()
   misa_code?: string;

@@ -809,6 +809,8 @@ model Product {
   misa_code                      String                         @default("")
   misa_name                      String                         @default("")
   misa_unit                      String                         @default("")
+  /// Sản phẩm thuộc Misa nào: 1 = Misa 1 (mặc định), 2 = Misa 2. misa_code là mã bên Misa đó.
+  misa_company                   Int                            @default(1)
   shippingWeight                 Decimal?
   vat                            Decimal                        @default(8)
   shippingWeightUnit             String?                        @default("g") @map("shipping_weight_unit")
@@ -2360,6 +2362,8 @@ model Invoice {
   lastSyncedAt           DateTime?               @map("last_synced_at")
   customerName           String?
   misaCallbackReceivedAt DateTime?
+  /// Misa đã nhận chứng từ này (1 | 2), ghi lúc đẩy thành công.
+  misaCompany            Int                     @default(1)
   misaConfirmed          Boolean                 @default(false)
   misaErrorMessage       String?
   misaOrgRefId           String?                 @unique
@@ -2847,6 +2851,8 @@ model Transfer {
   misaSyncedAt           DateTime?
   misaCallbackReceivedAt DateTime?
   misaConfirmed          Boolean        @default(false)
+  /// Misa đã nhận chứng từ này (1 | 2), ghi lúc đẩy thành công.
+  misaCompany            Int            @default(1)
   details           TransferDetail[]
   creator           User             @relation("TransferCreator", fields: [createdById], references: [id])
   fromBranch        Branch           @relation("TransferFrom", fields: [fromBranchId], references: [id])
@@ -4478,7 +4484,8 @@ model SyncControl {
 
 model MisaInventoryItem {
   id                Int      @id @default(autoincrement())
-  inventoryItemId   String   @unique @db.VarChar(36)
+  misaCompany       Int      @default(1)
+  inventoryItemId   String   @db.VarChar(36)
   inventoryItemCode String   @db.VarChar(100)
   inventoryItemName String   @db.VarChar(255)
   inventoryItemType Int      @default(0)
@@ -4496,6 +4503,7 @@ model MisaInventoryItem {
   createdAt         DateTime @default(now())
   updatedAt         DateTime @updatedAt
 
+  @@unique([misaCompany, inventoryItemId])
   @@index([inventoryItemCode])
   @@index([inventoryItemName])
   @@map("misa_inventory_items")
@@ -4503,7 +4511,8 @@ model MisaInventoryItem {
 
 model MisaStock {
   id               Int      @id @default(autoincrement())
-  stockId          String   @unique @db.VarChar(36)
+  misaCompany      Int      @default(1)
+  stockId          String   @db.VarChar(36)
   stockCode        String   @db.VarChar(50)
   stockName        String   @db.VarChar(255)
   branchId         String?  @db.VarChar(36)
@@ -4513,6 +4522,7 @@ model MisaStock {
   createdAt        DateTime @default(now())
   updatedAt        DateTime @updatedAt
 
+  @@unique([misaCompany, stockId])
   @@index([stockCode])
   @@index([stockName])
   @@map("misa_stocks")
@@ -4520,7 +4530,8 @@ model MisaStock {
 
 model MisaAccountObject {
   id                Int      @id @default(autoincrement())
-  accountObjectId   String   @unique @db.VarChar(36)
+  misaCompany       Int      @default(1)
+  accountObjectId   String   @db.VarChar(36)
   accountObjectCode String   @db.VarChar(50)
   accountObjectName String   @db.VarChar(255)
   accountObjectType Int      @default(0)
@@ -4536,6 +4547,7 @@ model MisaAccountObject {
   createdAt         DateTime @default(now())
   updatedAt         DateTime @updatedAt
 
+  @@unique([misaCompany, accountObjectId])
   @@index([accountObjectCode])
   @@index([accountObjectName])
   @@map("misa_account_objects")

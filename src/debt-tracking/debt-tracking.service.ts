@@ -6,6 +6,7 @@ import {
   Optional,
 } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
+import { MISA_1 } from '../misa-sync/misa-company';
 import { searchCustomerIds } from '../common/customer-search.util';
 import { compareByLastPayment } from './debt-tracking-sort.util';
 import { Prisma } from '@prisma/client';
@@ -192,6 +193,7 @@ export class DebtTrackingService {
       const matchingAccountObjects =
         await this.prisma.misaAccountObject.findMany({
           where: {
+            misaCompany: MISA_1,
             isEmployee: true,
             OR: [
               { accountObjectCode: { in: uniquePics } },

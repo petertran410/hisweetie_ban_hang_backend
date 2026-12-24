@@ -86,4 +86,52 @@ describe('MisaAuthService OpenAPI token flow', () => {
     ]);
     expect(post).toHaveBeenCalledTimes(1);
   });
+
+  it('giữ token riêng cho từng công ty Misa', async () => {
+    const post = jest.fn((_url: string, body: any) =>
+      of({
+        data: {
+          Success: true,
+          Data: {
+            access_token: `token of ${body.access_code} (${post.mock.calls.length})`,
+            expired_time: new Date(Date.now() + 7200_000).toISOString(),
+          },
+        },
+      }),
+    ) as jest.Mock;
+    const env: Record<string, string> = {
+      MISA_CLIENT_ID: 'client-id',
+      MISA_ACCESS_CODE: 'code-1',
+      MISA_ORG_COMPANY_CODE: 'company',
+      MISA2_CLIENT_ID: 'client-id-2',
+      MISA2_ACCESS_CODE: 'code-2',
+      MISA2_BRANCH_ID: 'branch-2',
+    };
+    const service = new MisaAuthService(
+      { get: (key: string) => env[key] } as any,
+      { post } as any,
+    );
+    jest.spyOn((service as any).logger, 'log').mockImplementation(() => {});
+
+    const [one, two] = await Promise.all([
+      service.getAccessToken(),
+      service.getAccessToken(2),
+    ]);
+    expect(one).toContain('code-1');
+    expect(two).toContain('code-2');
+    expect(post.mock.calls.map(([, body]) => body)).toEqual([
+      { access_code: 'code-1', org_company_code: 'company' },
+      { access_code: 'code-2', org_company_code: 'company-2' },
+    ]);
+    expect(
+      post.mock.calls.map(([, , options]) => options.headers.ClientID),
+    ).toEqual(['client-id', 'client-id-2']);
+
+    // Lấy lại token Misa 2 không đụng token Misa 1.
+    const fresh = await service.forceRefreshToken(2);
+    expect(fresh).not.toBe(two);
+    await expect(service.getAccessToken(1)).resolves.toBe(one);
+    await expect(service.getAccessToken(2)).resolves.toBe(fresh);
+    expect(post).toHaveBeenCalledTimes(3);
+  });
 });

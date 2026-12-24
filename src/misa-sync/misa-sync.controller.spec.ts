@@ -216,6 +216,34 @@ describe('MisaSyncController callback adapter', () => {
       expect(voucherService.handleMisaCallback).not.toHaveBeenCalled();
     });
 
+    it('nhận chữ ký của ứng dụng riêng bên Misa 2, chỉ khi Misa 2 đã cấu hình', async () => {
+      const signature2 = createHmac('sha256', 'client-id-2')
+        .update(data)
+        .digest('hex');
+      const env = {
+        MISA_CALLBACK_SIGNATURE: 'enforce',
+        MISA2_CLIENT_ID: 'client-id-2',
+        MISA2_ACCESS_CODE: 'code-2',
+        MISA2_BRANCH_ID: 'branch-2',
+      };
+      const both = makeController(env).controller;
+      for (const s of [signature, signature2]) {
+        const res = await both.handleCallback({ data, signature: s });
+        expect(res.Success).toBe(true);
+      }
+
+      const { controller, voucherService } = makeController({
+        ...env,
+        MISA2_ACCESS_CODE: '',
+      });
+      const res = await controller.handleCallback({
+        data,
+        signature: signature2,
+      });
+      expect(res.Success).toBe(false);
+      expect(voucherService.handleMisaCallback).not.toHaveBeenCalled();
+    });
+
     it('only logs a wrong signature in log mode', async () => {
       const { controller, voucherService } = makeController({
         MISA_CALLBACK_SIGNATURE: 'log',

@@ -13,6 +13,31 @@ import {
   MisaOrganizationUnitDto,
   MisaUnitDto,
 } from './dto';
+import {
+  getMisaCompany,
+  isMisaCompanyConfigured,
+  listMisaCompanies,
+  MISA_1,
+  MISA_2,
+  type MisaCompanyId,
+} from './misa-company';
+import { MISA_PACKAGING_PRODUCT_CODES } from './misa-vat.util';
+
+export interface MisaDictionaryCounts {
+  inventoryItems: number;
+  stocks: number;
+  accountObjects: number;
+  organizationUnits: number;
+}
+
+export interface MisaDictionarySyncResult extends MisaDictionaryCounts {
+  /** Kết quả từng công ty; `error` có giá trị = công ty đó đồng bộ lỗi. */
+  companies: ({
+    id: MisaCompanyId;
+    name: string;
+    error: string | null;
+  } & MisaDictionaryCounts)[];
+}
 
 @Injectable()
 export class MisaDictionaryService {
@@ -37,20 +62,57 @@ export class MisaDictionaryService {
   }
 
   /**
-   * Sync tất cả danh mục từ Misa vào cache
+   * Sync tất cả danh mục của mọi công ty Misa đã cấu hình vào cache. Lần lượt từng công ty,
+   * một công ty lỗi không làm dừng công ty kia. Mọi công ty đều lỗi thì ném lỗi.
    */
-  async syncAllDictionaries(): Promise<{
-    inventoryItems: number;
-    stocks: number;
-    accountObjects: number;
-    organizationUnits: number;
-  }> {
-    this.logger.log('🔄 Starting full Misa dictionary sync...');
+  async syncAllDictionaries(): Promise<MisaDictionarySyncResult> {
+    const total: MisaDictionarySyncResult = {
+      inventoryItems: 0,
+      stocks: 0,
+      accountObjects: 0,
+      organizationUnits: 0,
+      companies: [],
+    };
+    for (const { id, name } of listMisaCompanies(this.configService)) {
+      let counts: MisaDictionaryCounts = {
+        inventoryItems: 0,
+        stocks: 0,
+        accountObjects: 0,
+        organizationUnits: 0,
+      };
+      let error: string | null = null;
+      try {
+        counts = await this.syncCompanyDictionaries(id);
+      } catch (e: any) {
+        error = e?.message || 'Lỗi không xác định';
+        this.logger.error(`❌ Đồng bộ danh mục ${name} lỗi: ${error}`);
+      }
+      total.inventoryItems += counts.inventoryItems;
+      total.stocks += counts.stocks;
+      total.accountObjects += counts.accountObjects;
+      total.organizationUnits += counts.organizationUnits;
+      total.companies.push({ id, name, error, ...counts });
+    }
+    if (total.companies.every((c) => c.error)) {
+      throw new Error(
+        total.companies.map((c) => `${c.name}: ${c.error}`).join('; '),
+      );
+    }
+    return total;
+  }
+
+  private async syncCompanyDictionaries(
+    company: MisaCompanyId,
+  ): Promise<MisaDictionaryCounts> {
+    this.logger.log(
+      `🔄 Starting full Misa dictionary sync (Misa ${company})...`,
+    );
 
     const startedAt = new Date();
     const syncLog = await this.prisma.misaSyncLog.create({
       data: {
-        syncType: 'FULL_DICTIONARY',
+        syncType:
+          company === MISA_1 ? 'FULL_DICTIONARY' : 'FULL_DICTIONARY_MISA2',
         dataType: 0,
         status: 'RUNNING',
         startedAt,
@@ -60,10 +122,11 @@ export class MisaDictionaryService {
     try {
       const [inventoryItems, stocks, accountObjects, organizationUnits] =
         await Promise.all([
-          this.syncInventoryItems(),
-          this.syncStocks(),
-          this.syncAccountObjects(),
-          this.syncOrganizationUnits(),
+          this.syncInventoryItems(company),
+          this.syncStocks(company),
+          this.syncAccountObjects(company),
+          // Cơ cấu tổ chức chưa có chỗ nào dùng, chỉ giữ của Misa 1.
+          company === MISA_1 ? this.syncOrganizationUnits() : 0,
         ]);
 
       const result = {
@@ -105,7 +168,7 @@ export class MisaDictionaryService {
   /**
    * Sync Inventory Items (data_type = 2)
    */
-  async syncInventoryItems(): Promise<number> {
+  async syncInventoryItems(company: MisaCompanyId = MISA_1): Promise<number> {
     this.logger.log('📦 Syncing inventory items...');
     let totalSynced = 0;
     let missingUnitCount = 0;
@@ -114,13 +177,14 @@ export class MisaDictionaryService {
     const take = 1000;
 
     // Danh mục vật tư (data_type = 2) có thể không trả unit_name → tra theo unit_id.
-    const unitNameMap = await this.fetchUnitNameMap();
+    const unitNameMap = await this.fetchUnitNameMap(company);
 
     while (true) {
       const items = await this.fetchDictionary<MisaInventoryItemDto>(
         2,
         skip,
         take,
+        company,
       );
 
       if (!items || items.length === 0) {
@@ -166,7 +230,12 @@ export class MisaDictionaryService {
           );
 
           await this.prisma.misaInventoryItem.upsert({
-            where: { inventoryItemId: item.inventory_item_id },
+            where: {
+              misaCompany_inventoryItemId: {
+                misaCompany: company,
+                inventoryItemId: item.inventory_item_id,
+              },
+            },
             update: {
               inventoryItemCode,
               inventoryItemName,
@@ -185,6 +254,7 @@ export class MisaDictionaryService {
               discountAccount,
             },
             create: {
+              misaCompany: company,
               inventoryItemId: item.inventory_item_id,
               inventoryItemCode,
               inventoryItemName,
@@ -232,14 +302,21 @@ export class MisaDictionaryService {
    * Tải danh mục Đơn vị tính (data_type = 4) thành map unit_id → unit_name.
    * Lỗi chỉ cảnh báo và trả map (có thể rỗng) để không làm hỏng lượt sync vật tư.
    */
-  private async fetchUnitNameMap(): Promise<Map<string, string>> {
+  private async fetchUnitNameMap(
+    company: MisaCompanyId,
+  ): Promise<Map<string, string>> {
     const unitNameMap = new Map<string, string>();
     let skip = 0;
     const take = 1000;
 
     try {
       while (true) {
-        const units = await this.fetchDictionary<MisaUnitDto>(4, skip, take);
+        const units = await this.fetchDictionary<MisaUnitDto>(
+          4,
+          skip,
+          take,
+          company,
+        );
 
         if (!units || units.length === 0) {
           break;
@@ -271,14 +348,19 @@ export class MisaDictionaryService {
   /**
    * Sync Stocks (data_type = 3)
    */
-  async syncStocks(): Promise<number> {
+  async syncStocks(company: MisaCompanyId = MISA_1): Promise<number> {
     this.logger.log('🏪 Syncing stocks...');
     let totalSynced = 0;
     let skip = 0;
     const take = 1000;
 
     while (true) {
-      const items = await this.fetchDictionary<MisaStockDto>(3, skip, take);
+      const items = await this.fetchDictionary<MisaStockDto>(
+        3,
+        skip,
+        take,
+        company,
+      );
 
       if (!items || items.length === 0) {
         break;
@@ -299,7 +381,12 @@ export class MisaDictionaryService {
           );
 
           await this.prisma.misaStock.upsert({
-            where: { stockId: item.stock_id },
+            where: {
+              misaCompany_stockId: {
+                misaCompany: company,
+                stockId: item.stock_id,
+              },
+            },
             update: {
               stockCode,
               stockName,
@@ -308,6 +395,7 @@ export class MisaDictionaryService {
               inventoryAccount,
             },
             create: {
+              misaCompany: company,
               stockId: item.stock_id,
               stockCode,
               stockName,
@@ -378,7 +466,7 @@ export class MisaDictionaryService {
   /**
    * Sync Account Objects (data_type = 1)
    */
-  async syncAccountObjects(): Promise<number> {
+  async syncAccountObjects(company: MisaCompanyId = MISA_1): Promise<number> {
     this.logger.log('👥 Syncing account objects...');
     let totalSynced = 0;
     let skip = 0;
@@ -389,6 +477,7 @@ export class MisaDictionaryService {
         1,
         skip,
         take,
+        company,
       );
 
       if (!items || items.length === 0) {
@@ -414,7 +503,12 @@ export class MisaDictionaryService {
           const receiveAccount = this.truncateString(item.receive_account, 20);
 
           await this.prisma.misaAccountObject.upsert({
-            where: { accountObjectId: item.account_object_id },
+            where: {
+              misaCompany_accountObjectId: {
+                misaCompany: company,
+                accountObjectId: item.account_object_id,
+              },
+            },
             update: {
               accountObjectCode,
               accountObjectName,
@@ -430,6 +524,7 @@ export class MisaDictionaryService {
               receiveAccount,
             },
             create: {
+              misaCompany: company,
               accountObjectId: item.account_object_id,
               accountObjectCode,
               accountObjectName,
@@ -540,12 +635,13 @@ export class MisaDictionaryService {
     dataType: number,
     skip: number,
     take: number,
+    company: MisaCompanyId = MISA_1,
   ): Promise<T[]> {
     const baseUrl =
       this.configService.get<string>('MISA_BASE_URL')?.replace(/\/+$/, '') ||
       'https://developer.misa.vn/apis';
-    const clientId = this.configService.get<string>('MISA_CLIENT_ID');
-    const accessToken = await this.misaAuthService.getAccessToken();
+    const { clientId } = getMisaCompany(this.configService, company);
+    const accessToken = await this.misaAuthService.getAccessToken(company);
 
     if (!clientId) {
       throw new Error('Missing Misa configuration: MISA_CLIENT_ID');
@@ -648,7 +744,10 @@ export class MisaDictionaryService {
   /**
    * Tìm inventory item theo misa_code từ cache
    */
-  async findInventoryItemByCode(misaCode: string): Promise<{
+  async findInventoryItemByCode(
+    misaCode: string,
+    company: MisaCompanyId,
+  ): Promise<{
     inventoryItemId: string;
     inventoryItemCode: string;
     inventoryItemName: string;
@@ -658,6 +757,7 @@ export class MisaDictionaryService {
   } | null> {
     const item = await this.prisma.misaInventoryItem.findFirst({
       where: {
+        misaCompany: company,
         inventoryItemCode: misaCode,
         inactive: false,
       },
@@ -685,7 +785,7 @@ export class MisaDictionaryService {
     const normalizedBranchName = this.normalizeString(branchName);
 
     const stocks = await this.prisma.misaStock.findMany({
-      where: { inactive: false },
+      where: { misaCompany: MISA_1, inactive: false },
       select: {
         stockId: true,
         stockCode: true,
@@ -727,7 +827,7 @@ export class MisaDictionaryService {
     stockName: string;
   } | null> {
     let stock = await this.prisma.misaStock.findFirst({
-      where: { isDefault: true, inactive: false },
+      where: { misaCompany: MISA_1, isDefault: true, inactive: false },
       select: {
         stockId: true,
         stockCode: true,
@@ -738,6 +838,7 @@ export class MisaDictionaryService {
     if (!stock) {
       stock = await this.prisma.misaStock.findFirst({
         where: {
+          misaCompany: MISA_1,
           stockName: { contains: 'Hà Nội', mode: 'insensitive' },
           inactive: false,
         },
@@ -751,7 +852,7 @@ export class MisaDictionaryService {
 
     if (!stock) {
       stock = await this.prisma.misaStock.findFirst({
-        where: { inactive: false },
+        where: { misaCompany: MISA_1, inactive: false },
         select: {
           stockId: true,
           stockCode: true,
@@ -766,7 +867,10 @@ export class MisaDictionaryService {
   /**
    * Tìm account object (khách hàng) theo tên gần giống
    */
-  async findAccountObjectByNameFuzzy(customerName: string): Promise<{
+  async findAccountObjectByNameFuzzy(
+    customerName: string,
+    company: MisaCompanyId,
+  ): Promise<{
     accountObjectId: string;
     accountObjectCode: string;
     accountObjectName: string;
@@ -778,6 +882,7 @@ export class MisaDictionaryService {
 
     const accountObjects = await this.prisma.misaAccountObject.findMany({
       where: {
+        misaCompany: company,
         isCustomer: true,
         inactive: false,
       },
@@ -850,7 +955,7 @@ export class MisaDictionaryService {
    */
   async findEmployees(): Promise<{ id: string; code: string; name: string }[]> {
     const employees = await this.prisma.misaAccountObject.findMany({
-      where: { isEmployee: true, inactive: false },
+      where: { misaCompany: MISA_1, isEmployee: true, inactive: false },
       select: {
         accountObjectId: true,
         accountObjectCode: true,
@@ -867,12 +972,83 @@ export class MisaDictionaryService {
   }
 
   /**
+   * Nhân viên theo mã trong danh mục của 1 công ty. Khách hàng trên POS lưu ID nhân viên của
+   * Misa 1, nên đẩy vào công ty khác phải tra lại theo mã.
+   */
+  async findEmployeeByCode(
+    code: string,
+    company: MisaCompanyId,
+  ): Promise<{ id: string; code: string; name: string } | null> {
+    const employee = await this.prisma.misaAccountObject.findFirst({
+      where: {
+        misaCompany: company,
+        accountObjectCode: code,
+        isEmployee: true,
+        inactive: false,
+      },
+      select: {
+        accountObjectId: true,
+        accountObjectCode: true,
+        accountObjectName: true,
+      },
+    });
+    return employee
+      ? {
+          id: employee.accountObjectId,
+          code: employee.accountObjectCode,
+          name: employee.accountObjectName,
+        }
+      : null;
+  }
+
+  /** Các Misa đã cấu hình, cho ô chọn Misa ở form sản phẩm và bộ lọc. */
+  findCompanies(): { id: MisaCompanyId; name: string }[] {
+    return listMisaCompanies(this.configService).map(({ id, name }) => ({
+      id,
+      name,
+    }));
+  }
+
+  /**
+   * Sản phẩm nào thuộc Misa 2, để màn hình bán hàng / chuyển hàng cảnh báo khi chọn lẫn.
+   * Sản phẩm không có trong cả 2 danh sách = Misa 1. Chưa cấu hình Misa 2 → rỗng.
+   */
+  async findProductCompanies(): Promise<{
+    misa2ProductIds: number[];
+    neutralProductIds: number[];
+  }> {
+    if (!isMisaCompanyConfigured(this.configService, MISA_2)) {
+      return { misa2ProductIds: [], neutralProductIds: [] };
+    }
+    const products = await this.prisma.product.findMany({
+      where: {
+        OR: [
+          { misa_company: MISA_2 },
+          { code: { in: MISA_PACKAGING_PRODUCT_CODES } },
+        ],
+      },
+      select: { id: true, code: true },
+    });
+    const isNeutral = (code: string) =>
+      MISA_PACKAGING_PRODUCT_CODES.includes(code);
+    return {
+      misa2ProductIds: products
+        .filter((p) => !isNeutral(p.code))
+        .map((p) => p.id),
+      neutralProductIds: products
+        .filter((p) => isNeutral(p.code))
+        .map((p) => p.id),
+    };
+  }
+
+  /**
    * Tìm kiếm vật tư hàng hóa Misa (để liên kết với sản phẩm trên UI).
    * Lọc theo mã/tên gần giống, chỉ lấy item đang hoạt động.
    */
   async findInventoryItems(
     search?: string,
     limit = 50,
+    company: MisaCompanyId = MISA_1,
   ): Promise<
     { id: string; code: string; name: string; unitName: string | null }[]
   > {
@@ -880,6 +1056,7 @@ export class MisaDictionaryService {
 
     const items = await this.prisma.misaInventoryItem.findMany({
       where: {
+        misaCompany: company,
         inactive: false,
         ...(keyword
           ? {

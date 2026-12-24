@@ -155,6 +155,7 @@ export class LegacyProductsContract {
         kiotVietId,
         lastSyncedAt,
         misa_code,
+        misa_company,
         misa_name,
         misa_unit,
         larkRecordId,

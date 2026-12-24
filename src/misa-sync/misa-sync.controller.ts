@@ -14,7 +14,11 @@ import { RequirePermissions } from '../auth/decorators/permissions.decorator';
 import { RequireAnyPermission } from '../auth/decorators/permissions.decorator';
 import { MisaCallbackDataDto, MisaCallbackRequestDto } from './dto';
 import { MisaBulkVoucherRequestDto, MisaCreateVoucherRequestDto } from './dto';
-import { MisaDictionaryService } from './misa-dictionary.service';
+import {
+  MisaDictionaryService,
+  type MisaDictionarySyncResult,
+} from './misa-dictionary.service';
+import { listMisaCompanies, toMisaCompanyId } from './misa-company';
 import { MisaVoucherService } from './misa-voucher.service';
 import { MisaTransferVoucherService } from './misa-transfer-voucher.service';
 import { MisaSyncCron } from './misa-sync.cron';
@@ -58,6 +62,23 @@ export class MisaSyncController {
     return this.misaDictionaryService.findEmployees();
   }
 
+  // 2 API dưới chỉ cần đăng nhập: chỉ trả tên Misa và id sản phẩm, dùng ở form sản phẩm,
+  // bộ lọc và cảnh báo chọn lẫn hàng lúc lên đơn / phiếu chuyển.
+  @Get('companies')
+  @ApiOperation({ summary: 'Các công ty Misa đã cấu hình' })
+  getCompanies(): { id: number; name: string }[] {
+    return this.misaDictionaryService.findCompanies();
+  }
+
+  @Get('product-companies')
+  @ApiOperation({ summary: 'Id sản phẩm thuộc Misa 2 (còn lại là Misa 1)' })
+  getProductCompanies(): Promise<{
+    misa2ProductIds: number[];
+    neutralProductIds: number[];
+  }> {
+    return this.misaDictionaryService.findProductCompanies();
+  }
+
   @Get('inventory-items')
   @RequirePermissions('products:link_misa')
   @ApiOperation({
@@ -66,12 +87,14 @@ export class MisaSyncController {
   async getInventoryItems(
     @Query('search') search?: string,
     @Query('limit') limit?: string,
+    @Query('company') company?: string,
   ): Promise<
     { id: string; code: string; name: string; unitName: string | null }[]
   > {
     return this.misaDictionaryService.findInventoryItems(
       search,
       limit ? Number(limit) : undefined,
+      toMisaCompanyId(company),
     );
   }
 
@@ -82,17 +105,23 @@ export class MisaSyncController {
   async syncAllDictionaries(): Promise<{
     success: boolean;
     message: string;
-    data?: {
-      inventoryItems: number;
-      stocks: number;
-      accountObjects: number;
-      organizationUnits: number;
-    };
+    data?: MisaDictionarySyncResult;
   }> {
     this.logger.log('📦 Manual Misa dictionary sync triggered');
 
     try {
       const result = await this.misaDictionaryService.syncAllDictionaries();
+      const failed = result.companies.filter((c) => c.error);
+      if (failed.length > 0) {
+        const done = result.companies.filter((c) => !c.error);
+        return {
+          success: false,
+          message:
+            `Đồng bộ lỗi ở ${failed.map((c) => `${c.name} (${c.error})`).join(', ')}. ` +
+            `Đã đồng bộ xong ${done.map((c) => c.name).join(', ')}`,
+          data: result,
+        };
+      }
       return {
         success: true,
         message: 'Dictionary sync completed',
@@ -121,7 +150,10 @@ export class MisaSyncController {
     this.logger.log('🏪 Manual Misa stock sync triggered');
 
     try {
-      const stocks = await this.misaDictionaryService.syncStocks();
+      let stocks = 0;
+      for (const { id } of listMisaCompanies(this.configService)) {
+        stocks += await this.misaDictionaryService.syncStocks(id);
+      }
       return {
         success: true,
         message: 'Stock sync completed',
@@ -297,6 +329,7 @@ export class MisaSyncController {
   ): Promise<{ Success: boolean; ErrorCode?: string; ErrorMessage: string }> {
     try {
       // Chữ ký: HMAC-SHA256(data, key = ClientID), hex chữ thường (tài liệu AMIS KT).
+      // Mỗi công ty Misa có thể có ClientID riêng nên nhận chữ ký của từng ClientID.
       // MISA_CALLBACK_SIGNATURE = enforce (mặc định) | log | off.
       const mode = (
         this.configService.get<string>('MISA_CALLBACK_SIGNATURE') || 'enforce'
@@ -390,18 +423,21 @@ export class MisaSyncController {
   }
 
   private isValidSignature(body: MisaCallbackRequestDto): boolean {
-    const clientId = this.configService.get<string>('MISA_CLIENT_ID');
-    if (!clientId || !body?.signature) return false;
+    if (!body?.signature) return false;
     const data =
       typeof body.data === 'string'
         ? body.data
         : JSON.stringify(body.data ?? '');
-    const expected = createHmac('sha256', clientId).update(data).digest('hex');
-    const given = String(body.signature).trim().toLowerCase();
-    return (
-      given.length === expected.length &&
-      timingSafeEqual(Buffer.from(given), Buffer.from(expected))
-    );
+    const given = Buffer.from(String(body.signature).trim().toLowerCase());
+    return listMisaCompanies(this.configService).some(({ clientId }) => {
+      if (!clientId) return false;
+      const expected = Buffer.from(
+        createHmac('sha256', clientId).update(data).digest('hex'),
+      );
+      return (
+        given.length === expected.length && timingSafeEqual(given, expected)
+      );
+    });
   }
 
   private parseMisaCallbackData(

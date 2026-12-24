@@ -229,6 +229,7 @@ describe('NewProductPriceApplyService', () => {
         misa_code: 'MS01',
         misa_name: 'Siro Đào (Misa)',
         misa_unit: 'Chai',
+        misa_company: 1,
         basePrice: 150000,
       },
     });

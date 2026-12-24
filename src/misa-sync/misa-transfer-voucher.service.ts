@@ -3,6 +3,15 @@ import { ConfigService } from '@nestjs/config';
 import { randomUUID } from 'crypto';
 import { PrismaService } from '../prisma/prisma.service';
 import { MisaVoucherService } from './misa-voucher.service';
+import {
+  MISA_1,
+  mixedMisaMessage,
+  movedMisaMessage,
+  requireMisaCompany,
+  resolveMisaCompany,
+  toMisaCompanyId,
+  type MisaCompanyConfig,
+} from './misa-company';
 import type {
   MisaSaveTransferVoucherRequestDto,
   MisaTransferVoucherDetailDto,
@@ -22,11 +31,8 @@ const TRANSFER_REFTYPE_NAME = 'Xuất kho kiêm vận chuyển nội bộ';
 const TRANSFER_INV_TYPE_IN = 3;
 const MAX_DETAIL_LINES = 500;
 
-/** Đơn vị nhận dùng cho mọi phiếu chuyển nội bộ (cả HCM → HN và HN → HCM). */
-export const MISA_TRANSFER_ACCOUNT_OBJECT_CODE = 'KM263';
 /** Tên ngắn chi nhánh trên ô "Về việc" (giống phiếu kế toán lập tay). */
 const BRANCH_SHORT_NAME: Record<number, string> = { 6: 'HN', 1: 'HCM' };
-const CONTRACT_OWNER = 'CÔNG TY TNHH XUẤT NHẬP KHẨU HI SWEETIE VIỆT NAM';
 const TRANSPORT = 'Ô tô';
 /** TK Nợ luôn 1561 (kho nhận); TK Có theo TK kho của vật tư (1551 / 1561). */
 const DEBIT_ACCOUNT = '1561';
@@ -49,6 +55,7 @@ type TransferForMisa = {
   fromBranchName: string;
   toBranchName: string;
   misaOrgRefId: string | null;
+  misaCompany: number;
   misaSyncStatus: string;
   fromBranch: BranchAddressSource;
   toBranch: BranchAddressSource;
@@ -60,6 +67,7 @@ type TransferForMisa = {
       misa_code: string;
       misa_name: string;
       misa_unit: string;
+      misa_company: number;
     } | null;
   }>;
 };
@@ -151,6 +159,7 @@ export class MisaTransferVoucherService {
         fromBranchName: true,
         toBranchName: true,
         misaOrgRefId: true,
+        misaCompany: true,
         misaSyncStatus: true,
         fromBranch: { select: BRANCH_ADDRESS_SELECT },
         toBranch: { select: BRANCH_ADDRESS_SELECT },
@@ -165,6 +174,7 @@ export class MisaTransferVoucherService {
                 misa_code: true,
                 misa_name: true,
                 misa_unit: true,
+                misa_company: true,
               },
             },
           },
@@ -201,17 +211,50 @@ export class MisaTransferVoucherService {
       };
     }
 
+    // Đẩy vào Misa của sản phẩm trong phiếu (chỉ xét dòng có chuyển hàng).
+    const target = resolveMisaCompany(
+      transfer.details
+        .filter((d) => Number(d.sendQuantity) > 0)
+        .map((d) => ({
+          productCode: d.product?.code ?? d.productCode,
+          misaCompany: d.product?.misa_company,
+        })),
+    );
+    if (transfer.misaOrgRefId) {
+      // Đã có chứng từ trên Misa: sai Misa thì không đẩy lại, giữ nguyên trạng thái cũ.
+      const pushedTo = toMisaCompanyId(transfer.misaCompany);
+      if (target.mixed || target.company !== pushedTo) {
+        const message = target.mixed
+          ? mixedMisaMessage(this.configService, target.codes)
+          : movedMisaMessage(this.configService, transfer.code, pushedTo);
+        this.logger.warn(
+          `⚠️ Misa transfer voucher ${transfer.code} not sent: ${message}`,
+        );
+        return { success: false, orgRefId: transfer.misaOrgRefId, message };
+      }
+    }
+
     const orgRefId = transfer.misaOrgRefId || randomUUID();
 
     try {
-      const payload = await this.buildPayload(transfer, orgRefId);
-      const result = await this.misaVoucherService.sendVoucherToMisa(payload);
+      if (target.mixed) {
+        throw new TransferVoucherError(
+          mixedMisaMessage(this.configService, target.codes),
+        );
+      }
+      const company = requireMisaCompany(this.configService, target.company);
+      const payload = await this.buildPayload(transfer, orgRefId, company);
+      const result = await this.misaVoucherService.sendVoucherToMisa(
+        payload,
+        company.id,
+      );
 
       await this.prismaService.transfer.update({
         where: { id: transfer.id },
         data: result.success
           ? {
               misaOrgRefId: orgRefId,
+              misaCompany: company.id,
               misaSyncStatus: 'PENDING',
               misaSyncedAt: new Date(),
               misaConfirmed: false,
@@ -303,7 +346,7 @@ export class MisaTransferVoucherService {
   ): Promise<{ success: boolean; message: string }> {
     const transfer = await this.prismaService.transfer.findUnique({
       where: { code: transferCode },
-      select: { id: true, code: true, misaOrgRefId: true },
+      select: { id: true, code: true, misaOrgRefId: true, misaCompany: true },
     });
     if (!transfer) {
       return {
@@ -321,6 +364,7 @@ export class MisaTransferVoucherService {
     try {
       const result = await this.misaVoucherService.sendDeleteVoucherToMisa(
         transfer.misaOrgRefId,
+        toMisaCompanyId(transfer.misaCompany),
         TRANSFER_VOUCHER_TYPE,
       );
       if (result.success) {
@@ -409,14 +453,12 @@ export class MisaTransferVoucherService {
   async buildPayload(
     transfer: TransferForMisa,
     orgRefId: string,
+    company: MisaCompanyConfig,
   ): Promise<MisaSaveTransferVoucherRequestDto> {
-    const orgCompanyCode = this.configService.get<string>(
-      'MISA_ORG_COMPANY_CODE',
-    );
+    const { orgCompanyCode, branchId, transferAccountObjectCode } = company;
     if (!orgCompanyCode) {
       throw new TransferVoucherError('Thiếu cấu hình MISA_ORG_COMPANY_CODE');
     }
-    const branchId = this.configService.get<string>('MISA_BRANCH_ID') || '';
 
     const lines = transfer.details.filter((d) => Number(d.sendQuantity) > 0);
     if (lines.length === 0) {
@@ -452,8 +494,11 @@ export class MisaTransferVoucherService {
     }
 
     const [fromStock, toStock] = await Promise.all([
-      this.misaVoucherService.resolveMisaStock(transfer.fromBranchId),
-      this.misaVoucherService.resolveMisaStock(transfer.toBranchId),
+      this.misaVoucherService.resolveMisaStock(
+        transfer.fromBranchId,
+        company.id,
+      ),
+      this.misaVoucherService.resolveMisaStock(transfer.toBranchId, company.id),
     ]);
 
     const misaCodes = [
@@ -461,7 +506,11 @@ export class MisaTransferVoucherService {
     ];
     const [items, accountObject] = await Promise.all([
       this.prismaService.misaInventoryItem.findMany({
-        where: { inventoryItemCode: { in: misaCodes }, inactive: false },
+        where: {
+          misaCompany: company.id,
+          inventoryItemCode: { in: misaCodes },
+          inactive: false,
+        },
         select: {
           inventoryItemId: true,
           inventoryItemCode: true,
@@ -473,7 +522,8 @@ export class MisaTransferVoucherService {
       }),
       this.prismaService.misaAccountObject.findFirst({
         where: {
-          accountObjectCode: MISA_TRANSFER_ACCOUNT_OBJECT_CODE,
+          misaCompany: company.id,
+          accountObjectCode: transferAccountObjectCode,
           inactive: false,
         },
         select: {
@@ -483,6 +533,11 @@ export class MisaTransferVoucherService {
         },
       }),
     ]);
+    if (!accountObject && company.id !== MISA_1) {
+      throw new TransferVoucherError(
+        `${company.name} chưa có đối tượng mã ${transferAccountObjectCode} để lập chứng từ chuyển kho. Tạo khách hàng đúng mã này trong AMIS rồi bấm Đồng bộ danh mục Misa`,
+      );
+    }
     const itemByCode = new Map(items.map((i) => [i.inventoryItemCode, i]));
 
     const missingItems = misaCodes.filter((code) => !itemByCode.has(code));
@@ -562,14 +617,13 @@ export class MisaTransferVoucherService {
 
           contract_code: transfer.code,
           contract_date: now,
-          contract_owner: CONTRACT_OWNER,
+          contract_owner: company.legalName,
           journal_memo: transferJournalMemo(transfer),
 
           account_object_id: accountObject?.accountObjectId,
-          account_object_code: MISA_TRANSFER_ACCOUNT_OBJECT_CODE,
+          account_object_code: transferAccountObjectCode,
           account_object_name:
-            accountObject?.accountObjectName ||
-            MISA_TRANSFER_ACCOUNT_OBJECT_CODE,
+            accountObject?.accountObjectName || transferAccountObjectCode,
           company_tax_code: accountObject?.companyTaxCode || undefined,
           transport: TRANSPORT,
           inv_type_in: TRANSFER_INV_TYPE_IN,

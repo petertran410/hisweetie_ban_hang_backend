@@ -181,6 +181,7 @@ describe('Hợp đồng đóng băng products / price-books', () => {
       'kiotVietId',
       'lastSyncedAt',
       'misa_code',
+      'misa_company',
       'misa_name',
       'misa_unit',
       'larkRecordId',

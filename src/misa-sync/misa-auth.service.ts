@@ -8,14 +8,16 @@ import {
   MisaCachedTokenDto,
   MisaTokenDataDto,
 } from './dto';
+import { getMisaCompany, MISA_1, type MisaCompanyId } from './misa-company';
 
 @Injectable()
 export class MisaAuthService {
   private readonly logger = new Logger(MisaAuthService.name);
-  private cachedToken: MisaCachedTokenDto | null = null;
+  // Mỗi công ty Misa một token riêng, không được dùng lẫn.
+  private readonly cachedTokens = new Map<MisaCompanyId, MisaCachedTokenDto>();
   // Lần lấy token đang chạy: nhiều request cùng cần token mới (vd đẩy lẻ trong
   // lúc đang đẩy hàng loạt, cùng gặp lỗi token) dùng chung 1 lần gọi MISA.
-  private refreshInFlight: Promise<string> | null = null;
+  private readonly refreshInFlight = new Map<MisaCompanyId, Promise<string>>();
 
   constructor(
     private readonly configService: ConfigService,
@@ -26,25 +28,22 @@ export class MisaAuthService {
    * Lấy access token từ Misa API
    * Token được cache 12h, tự động refresh khi gần hết hạn
    */
-  async getAccessToken(): Promise<string> {
-    if (this.isTokenValid()) {
-      return this.cachedToken!.accessToken;
+  async getAccessToken(company: MisaCompanyId = MISA_1): Promise<string> {
+    const cached = this.cachedTokens.get(company);
+    if (cached && this.isTokenValid(cached)) {
+      return cached.accessToken;
     }
 
-    return this.refreshToken();
+    return this.refreshToken(company);
   }
 
   /**
    * Kiểm tra token hiện tại còn hạn không
    */
-  private isTokenValid(): boolean {
-    if (!this.cachedToken) {
-      return false;
-    }
-
+  private isTokenValid(token: MisaCachedTokenDto): boolean {
     const now = new Date();
     const bufferMs = 30 * 60 * 1000; // 30 phút buffer
-    const expiresAt = new Date(this.cachedToken.expiresAt.getTime() - bufferMs);
+    const expiresAt = new Date(token.expiresAt.getTime() - bufferMs);
 
     return now < expiresAt;
   }
@@ -52,29 +51,32 @@ export class MisaAuthService {
   /**
    * Lấy token mới; các lần gọi trùng lúc dùng chung 1 request.
    */
-  private refreshToken(): Promise<string> {
-    if (!this.refreshInFlight) {
-      this.refreshInFlight = this.requestNewToken().finally(() => {
-        this.refreshInFlight = null;
-      });
-    }
-    return this.refreshInFlight;
+  private refreshToken(company: MisaCompanyId): Promise<string> {
+    const running = this.refreshInFlight.get(company);
+    if (running) return running;
+
+    const request = this.requestNewToken(company).finally(() => {
+      this.refreshInFlight.delete(company);
+    });
+    this.refreshInFlight.set(company, request);
+    return request;
   }
 
   /**
    * Gọi API để lấy token mới
    */
-  private async requestNewToken(): Promise<string> {
+  private async requestNewToken(company: MisaCompanyId): Promise<string> {
     const baseUrl = this.getBaseUrl();
-    const clientId = this.configService.get<string>('MISA_CLIENT_ID');
-    const accessCode = this.configService.get<string>('MISA_ACCESS_CODE');
-    const orgCompanyCode = this.configService.get<string>(
-      'MISA_ORG_COMPANY_CODE',
+    const { name, clientId, accessCode, orgCompanyCode } = getMisaCompany(
+      this.configService,
+      company,
     );
 
     if (!clientId || !accessCode || !orgCompanyCode) {
       throw new Error(
-        'Missing Misa configuration: MISA_CLIENT_ID, MISA_ACCESS_CODE, MISA_ORG_COMPANY_CODE',
+        company === MISA_1
+          ? 'Missing Misa configuration: MISA_CLIENT_ID, MISA_ACCESS_CODE, MISA_ORG_COMPANY_CODE'
+          : `${name} chưa được cấu hình kết nối (MISA2_ACCESS_CODE)`,
       );
     }
 
@@ -85,7 +87,7 @@ export class MisaAuthService {
       org_company_code: orgCompanyCode,
     };
 
-    this.logger.log('🔐 Requesting new Misa access token...');
+    this.logger.log(`🔐 Requesting new Misa access token (${name})...`);
     this.logger.debug(`Request URL: ${url}`);
 
     try {
@@ -133,16 +135,16 @@ export class MisaAuthService {
           ? parsedExpiresAt
           : new Date(Date.now() + 12 * 60 * 60 * 1000);
 
-      this.cachedToken = {
+      this.cachedTokens.set(company, {
         accessToken: tokenData.access_token,
         expiresAt: expiresAt,
-      };
+      });
 
       this.logger.log(
-        `✅ Misa access token obtained, expires at: ${expiresAt.toISOString()}`,
+        `✅ Misa access token obtained (${name}), expires at: ${expiresAt.toISOString()}`,
       );
 
-      return this.cachedToken.accessToken;
+      return tokenData.access_token;
     } catch (error) {
       if (error.response) {
         this.logger.error(
@@ -164,27 +166,28 @@ export class MisaAuthService {
   /**
    * Force refresh token (dùng khi MISA báo token hết hạn / không hợp lệ)
    */
-  async forceRefreshToken(): Promise<string> {
+  async forceRefreshToken(company: MisaCompanyId = MISA_1): Promise<string> {
     // Đang có lần lấy token chạy dở thì dùng luôn kết quả đó (token mới).
-    if (!this.refreshInFlight) this.cachedToken = null;
-    return this.refreshToken();
+    if (!this.refreshInFlight.has(company)) this.cachedTokens.delete(company);
+    return this.refreshToken(company);
   }
 
   /**
    * Xóa cached token
    */
   clearToken(): void {
-    this.cachedToken = null;
+    this.cachedTokens.clear();
     this.logger.log('🗑️ Misa cached token cleared');
   }
 
   /**
    * Lấy thông tin token hiện tại (for debugging)
    */
-  getTokenInfo(): { hasToken: boolean; expiresAt: Date | null } {
+  getTokenInfo(company: MisaCompanyId = MISA_1): { hasToken: boolean; expiresAt: Date | null } {
+    const token = this.cachedTokens.get(company);
     return {
-      hasToken: !!this.cachedToken,
-      expiresAt: this.cachedToken?.expiresAt || null,
+      hasToken: !!token,
+      expiresAt: token?.expiresAt || null,
     };
   }
 }

@@ -5,7 +5,7 @@ import { LOCK_TTL_LONG, runExclusive } from '../redis/redis.service';
 import { todayVn, type IsoDate } from '../reports/analytics/analytics-period';
 import { MisaClientService } from './misa-client.service';
 import { round4, stockKey, type MisaDailyRow } from './misa-stock.util';
-import { MISA_STOCK_CODE_BY_POS_BRANCH_ID } from './misa-voucher.service';
+import { MISA_STOCK_CODE_BY_POS_BRANCH_ID } from './misa-company';
 
 // ═════════════════════════════════════════════════════════════════════════════
 // Tồn kho trên Misa theo ngày, cho Phân tích › Tồn Kho Theo Ngày.

@@ -243,6 +243,12 @@ export class InvoiceQueryDto {
   @IsIn(['PENDING', 'SYNCED', 'FAILED', 'SKIP'], { each: true })
   misaSyncStatus?: ('PENDING' | 'SYNCED' | 'FAILED' | 'SKIP')[];
 
+  // Lọc theo Misa của hóa đơn (1 | 2): đã đẩy thì theo nơi đã đẩy, chưa đẩy thì theo sản phẩm
+  @IsOptional()
+  @Type(() => Number)
+  @IsIn([1, 2])
+  misaCompany?: 1 | 2;
+
   // Lọc theo nhân viên phụ trách (Misa) — khớp customer.misaEmployeeCode
   @IsOptional()
   @Transform(({ value }) =>

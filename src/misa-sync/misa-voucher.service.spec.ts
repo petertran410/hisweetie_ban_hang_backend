@@ -28,17 +28,17 @@ describe('MisaVoucherService OpenAPI flow', () => {
       {} as any,
     );
 
-    await expect((service as any).resolveMisaStock(6)).resolves.toEqual({
+    await expect((service as any).resolveMisaStock(6, 1)).resolves.toEqual({
       stockId: 'KHO1-id',
       stockCode: 'KHO1',
       stockName: 'KHO1 name',
     });
-    await expect((service as any).resolveMisaStock(1)).resolves.toEqual({
+    await expect((service as any).resolveMisaStock(1, 1)).resolves.toEqual({
       stockId: 'KHOHCM-id',
       stockCode: 'KHOHCM',
       stockName: 'KHOHCM name',
     });
-    await expect((service as any).resolveMisaStock(99)).rejects.toThrow(
+    await expect((service as any).resolveMisaStock(99, 1)).rejects.toThrow(
       'Chưa cấu hình kho Misa',
     );
   });
@@ -69,7 +69,7 @@ describe('MisaVoucherService OpenAPI flow', () => {
       ],
     };
 
-    await expect((service as any).sendVoucherToMisa(payload)).resolves.toEqual({
+    await expect((service as any).sendVoucherToMisa(payload, 1)).resolves.toEqual({
       success: true,
       message: 'queued',
     });
@@ -115,7 +115,7 @@ describe('MisaVoucherService OpenAPI flow', () => {
     const result = await (service as any).sendVoucherToMisa({
       org_company_code: 'company-code',
       voucher: [{ org_refid: 'org-refid', org_refno: 'INV-001' }],
-    });
+    }, 1);
 
     expect(result).toMatchObject({
       success: false,
@@ -159,7 +159,7 @@ describe('MisaVoucherService OpenAPI flow', () => {
     const result = await (service as any).sendVoucherToMisa({
       org_company_code: 'company-code',
       voucher: [{ org_refid: 'org-refid', org_refno: 'INV-001' }],
-    });
+    }, 1);
 
     expect(result).toMatchObject({
       success: false,
@@ -210,7 +210,7 @@ describe('MisaVoucherService OpenAPI flow', () => {
       const { service, sleep } = makeService(post);
 
       await expect(
-        (service as any).sendVoucherToMisa(payload),
+        (service as any).sendVoucherToMisa(payload, 1),
       ).resolves.toEqual({ success: true, message: 'queued' });
       expect(post).toHaveBeenCalledTimes(2);
       expect(sleep).toHaveBeenCalledWith(1000);
@@ -225,7 +225,7 @@ describe('MisaVoucherService OpenAPI flow', () => {
       );
       const { service, sleep } = makeService(post);
 
-      const result = await (service as any).sendVoucherToMisa(payload);
+      const result = await (service as any).sendVoucherToMisa(payload, 1);
 
       expect(result).toMatchObject({ success: false, stage: 'misa_request' });
       expect(post).toHaveBeenCalledTimes(3);
@@ -241,7 +241,7 @@ describe('MisaVoucherService OpenAPI flow', () => {
       );
       const { service, sleep } = makeService(post);
 
-      await (service as any).sendVoucherToMisa(payload);
+      await (service as any).sendVoucherToMisa(payload, 1);
 
       expect(post).toHaveBeenCalledTimes(1);
       expect(sleep).not.toHaveBeenCalled();
@@ -290,7 +290,7 @@ describe('MisaVoucherService OpenAPI flow', () => {
       const { service, sleep } = makeService(post, forceRefreshToken);
 
       await expect(
-        (service as any).sendVoucherToMisa(payload),
+        (service as any).sendVoucherToMisa(payload, 1),
       ).resolves.toEqual({ success: true, message: 'queued' });
       expect(forceRefreshToken).toHaveBeenCalledTimes(1);
       expect(post).toHaveBeenCalledTimes(2);
@@ -311,7 +311,7 @@ describe('MisaVoucherService OpenAPI flow', () => {
       const { service } = makeService(post, forceRefreshToken);
 
       await expect(
-        (service as any).sendVoucherToMisa(payload),
+        (service as any).sendVoucherToMisa(payload, 1),
       ).resolves.toMatchObject({ success: true });
       expect(forceRefreshToken).toHaveBeenCalledTimes(1);
       expect(post).toHaveBeenCalledTimes(2);
@@ -330,7 +330,7 @@ describe('MisaVoucherService OpenAPI flow', () => {
       const forceRefreshToken = jest.fn().mockResolvedValue('new-token');
       const { service } = makeService(post, forceRefreshToken);
 
-      const result = await (service as any).sendVoucherToMisa(payload);
+      const result = await (service as any).sendVoucherToMisa(payload, 1);
 
       expect(result).toMatchObject({ success: false, stage: 'misa_rejected' });
       expect(forceRefreshToken).toHaveBeenCalledTimes(1);
@@ -348,7 +348,7 @@ describe('MisaVoucherService OpenAPI flow', () => {
         .mockRejectedValue(new Error('Misa connect failed'));
       const { service } = makeService(post, forceRefreshToken);
 
-      const result = await (service as any).sendVoucherToMisa(payload);
+      const result = await (service as any).sendVoucherToMisa(payload, 1);
 
       expect(result.success).toBe(false);
       expect(result.message).toContain('InvalidAccessToken');
@@ -365,7 +365,7 @@ describe('MisaVoucherService OpenAPI flow', () => {
       const forceRefreshToken = jest.fn();
       const { service } = makeService(post, forceRefreshToken);
 
-      await (service as any).sendVoucherToMisa(payload);
+      await (service as any).sendVoucherToMisa(payload, 1);
 
       expect(forceRefreshToken).not.toHaveBeenCalled();
       expect(post).toHaveBeenCalledTimes(1);
@@ -732,7 +732,7 @@ describe('MisaVoucherService OpenAPI flow', () => {
     );
 
     await expect(
-      (service as any).sendDeleteVoucherToMisa('org-refid'),
+      (service as any).sendDeleteVoucherToMisa('org-refid', 1),
     ).resolves.toEqual({
       success: true,
       message: 'Voucher deleted successfully',

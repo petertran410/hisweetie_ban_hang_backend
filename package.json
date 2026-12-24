@@ -109,6 +109,7 @@
     "add:transfer-misa-permission": "ts-node prisma/scripts/add-transfer-misa-permission.ts",
     "add:analytics-inventory-permission": "ts-node prisma/scripts/add-analytics-inventory-permission.ts",
     "import:misa-stock-history": "ts-node prisma/scripts/import-misa-stock-history.ts",
+    "assign:misa2-products": "ts-node prisma/scripts/assign-misa2-products.ts",
     "add:public-api-permission": "ts-node prisma/scripts/add-public-api-permissions.ts",
     "add:salo-permissions": "ts-node prisma/scripts/add-salo-permissions.ts",
     "sync:salary-advances": "ts-node prisma/scripts/sync-salary-advances.ts",

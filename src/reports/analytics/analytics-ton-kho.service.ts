@@ -9,7 +9,10 @@ import { analyticsSettings } from '../analytics-reports.service';
 import { MisaStockService } from '../../misa-sync/misa-stock.service';
 import { round4 } from '../../misa-sync/misa-stock.util';
 import { MISA_UNIT_CONVERSIONS } from '../../misa-sync/misa-vat.util';
-import { MISA_STOCK_CODE_BY_POS_BRANCH_ID } from '../../misa-sync/misa-voucher.service';
+import {
+  MISA_1,
+  MISA_STOCK_CODE_BY_POS_BRANCH_ID,
+} from '../../misa-sync/misa-company';
 import { ACTIVE_LOG } from './analytics-bc-dinh-ki-kho.service';
 import { addDays, todayVn, type IsoDate } from './analytics-period';
 import { AnalyticsPrismaService } from './analytics-prisma.service';
@@ -107,6 +110,7 @@ interface RawRow {
   id: number;
   code: string;
   misa_code: string | null;
+  misa_company: number;
   name: string;
   unit: string | null;
   brand: string | null;
@@ -284,7 +288,8 @@ export class AnalyticsTonKhoService {
             base: Number(r.base_price),
           },
           misa:
-            r.misa_code && comparison
+            // Tồn Misa đang có là của Misa 1, hàng Misa 2 không đem ra so.
+            r.misa_code && r.misa_company === MISA_1 && comparison
               ? comparison.row(r.code, r.misa_code, r.unit)
               : null,
         };
@@ -300,9 +305,11 @@ export class AnalyticsTonKhoService {
     );
     // "Khác 0" tính cả mã POS đã hết mà Misa còn: mã Misa đó phải có 1 dòng để thấy lệch.
     if (comparison && (q.stock ?? 'nonzero') === 'nonzero') {
-      const codes = new Set([...shown].map((r) => r.misaCode));
+      const codes = new Set(
+        [...shown].filter((r) => r.misa).map((r) => r.misaCode),
+      );
       for (const r of all) {
-        if (!r.misaCode || codes.has(r.misaCode)) continue;
+        if (!r.misaCode || !r.misa || codes.has(r.misaCode)) continue;
         if (!comparison.onlyOnMisa(r.misaCode)) continue;
         codes.add(r.misaCode);
         shown.add(r);
@@ -388,9 +395,10 @@ export class AnalyticsTonKhoService {
           AND l."transactionDate" < (${addDays(date, 1)}::date::timestamp - interval '7 hour')
           AND (i."misaSyncStatus" <> 'SYNCED'
                OR i."misaSyncedAt" >= (${addDays(date, 1)}::date::timestamp - interval '7 hour'))
-          AND ${MISA_CODE} IS NOT NULL
+          AND ${MISA_CODE} IS NOT NULL AND p.misa_company = ${MISA_1}
         GROUP BY 1, 2, 3`),
       this.prisma.misaInventoryItem.findMany({
+        where: { misaCompany: MISA_1 },
         select: {
           inventoryItemCode: true,
           inventoryItemName: true,
@@ -410,7 +418,7 @@ export class AnalyticsTonKhoService {
       qty: r.qty,
     });
     return {
-      pos: all.map(toPos),
+      pos: all.filter((r) => r.misa_company === MISA_1).map(toPos),
       unpushed: unpushed.map(toPos),
       info: new Map(
         items.map((i) => [
@@ -451,7 +459,7 @@ export class AnalyticsTonKhoService {
     return this.qr<RawRow[]>(Prisma.sql`
       WITH pf AS MATERIALIZED (
         SELECT p.id, p.code, btrim(p.name) AS name, p.unit, p."isActive" AS is_active,
-               ${MISA_CODE} AS misa_code, ${PRODUCT_TYPE} AS product_type,
+               ${MISA_CODE} AS misa_code, p.misa_company, ${PRODUCT_TYPE} AS product_type,
                ${ORIGIN} AS origin, ${CATEGORY} AS category, ${BRAND} AS brand,
                p."basePrice"::float8 AS base_price
         FROM products p

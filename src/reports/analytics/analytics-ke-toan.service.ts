@@ -70,6 +70,8 @@ export interface MisaRow {
   category: string | null;
   origin: string | null;
   misaCode: string;
+  /** Sản phẩm thuộc Misa nào (1 | 2). */
+  misaCompany: number;
   misaName: string;
   misaUnit: string;
   onhandHn: number | null;
@@ -174,6 +176,7 @@ export class AnalyticsKeToanService {
           category: string | null;
           origin: string | null;
           misa_code: string;
+          misa_company: number;
           misa_name: string;
           misa_unit: string;
           onhand_hn: number | null;
@@ -190,7 +193,7 @@ export class AnalyticsKeToanService {
           GROUP BY pi."productId"
         )
         SELECT p.code, p.name, p.parent_name AS product_type, p.child_name AS category,
-               p.middle_name AS origin, p.misa_code, p.misa_name, p.misa_unit,
+               p.middle_name AS origin, p.misa_code, p.misa_company, p.misa_name, p.misa_unit,
                o.onhand_hn, o.onhand_sg
         FROM products p
         JOIN onhand o ON o.product_id = p.id
@@ -214,6 +217,7 @@ export class AnalyticsKeToanService {
       category: r.category,
       origin: r.origin,
       misaCode: r.misa_code,
+      misaCompany: r.misa_company,
       misaName: r.misa_name,
       misaUnit: r.misa_unit,
       onhandHn: num(r.onhand_hn),

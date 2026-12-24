@@ -13,6 +13,17 @@ import {
   type ResolvedLineVat,
 } from './misa-vat.util';
 import {
+  getMisaCompany,
+  MISA_1,
+  mixedMisaMessage,
+  movedMisaMessage,
+  requireMisaCompany,
+  resolveMisaCompany,
+  toMisaCompanyId,
+  type MisaCompanyConfig,
+  type MisaCompanyId,
+} from './misa-company';
+import {
   MisaSaveVoucherRequestDto,
   MisaSaVoucherDto,
   MisaSaveVoucherResponseDto,
@@ -27,12 +38,6 @@ import {
 type MisaSavePayload =
   | MisaSaveVoucherRequestDto
   | MisaSaveTransferVoucherRequestDto;
-
-/** Chi nhánh POS → mã kho Misa. Chi nhánh không có trong bảng thì không có kho Misa. */
-export const MISA_STOCK_CODE_BY_POS_BRANCH_ID: Record<number, string> = {
-  1: 'KHOHCM',
-  6: 'KHO1',
-};
 
 // Lỗi mạng không có HTTP response (timeout, rớt kết nối) → coi là lỗi tạm thời.
 const TRANSIENT_NETWORK_ERROR_CODES = new Set([
@@ -60,6 +65,8 @@ export type MisaFailureStage =
   | 'cancelled'
   | 'already_synced'
   | 'missing_misa_code'
+  | 'mixed_misa_company'
+  | 'misa_company_changed'
   | 'missing_inventory_item'
   | 'missing_stock'
   | 'build_payload'
@@ -150,6 +157,7 @@ export class MisaVoucherService {
                   misa_code: true,
                   misa_name: true,
                   misa_unit: true,
+                  misa_company: true,
                 },
               },
             },
@@ -253,10 +261,55 @@ export class MisaVoucherService {
         };
       }
 
+      // Đẩy vào Misa của sản phẩm trong hóa đơn; lẫn hàng 2 Misa thì không đẩy.
+      const target = resolveMisaCompany(
+        invoice.details.map((detail) => ({
+          productCode: detail.product?.code ?? detail.productCode,
+          misaCompany: detail.product?.misa_company,
+        })),
+      );
+      const pushedTo = invoice.misaOrgRefId
+        ? toMisaCompanyId(invoice.misaCompany)
+        : null;
+      if (target.mixed || (pushedTo && pushedTo !== target.company)) {
+        const stage: MisaFailureStage = target.mixed
+          ? 'mixed_misa_company'
+          : 'misa_company_changed';
+        const message = target.mixed
+          ? mixedMisaMessage(this.configService, target.codes)
+          : movedMisaMessage(this.configService, invoice.code, pushedTo!);
+        this.logFailure(
+          stage,
+          invoice.code,
+          invoice.misaOrgRefId,
+          branchId,
+          message,
+        );
+        // Đã có chứng từ trên Misa thì giữ nguyên trạng thái: chứng từ đó vẫn còn.
+        if (!pushedTo) {
+          await this.prismaService.invoice.update({
+            where: { id: invoice.id },
+            data: {
+              misaSyncStatus: 'FAILED',
+              misaSyncRetries: { increment: 1 },
+              misaErrorMessage: message,
+            },
+          });
+        }
+        return {
+          success: false,
+          orgRefId: invoice.misaOrgRefId,
+          message,
+          stage,
+        };
+      }
+      const company = requireMisaCompany(this.configService, target.company);
+
       orgRefId = invoice.misaOrgRefId || randomUUID();
       const voucherPayload = await this.buildVoucherPayload(
         invoice,
         orgRefId,
+        company,
         buyerOverride,
       );
 
@@ -277,7 +330,10 @@ export class MisaVoucherService {
         };
       }
 
-      const result = await this.sendVoucherToMisa(voucherPayload);
+      const result = await this.sendVoucherToMisa(
+        voucherPayload,
+        company.id,
+      );
 
       if (result.success) {
         await this.prismaService.invoice.update({
@@ -285,6 +341,7 @@ export class MisaVoucherService {
           data: {
             misaSyncStatus: 'PENDING',
             misaOrgRefId: orgRefId,
+            misaCompany: company.id,
             misaSyncedAt: new Date(),
             misaSyncRetries: { increment: 1 },
             misaConfirmed: false,
@@ -350,18 +407,18 @@ export class MisaVoucherService {
   private async buildVoucherPayload(
     invoice: any,
     orgRefId: string,
+    company: MisaCompanyConfig,
     buyerOverride?: MisaBuyerOverrideDto,
   ): Promise<MisaSaveVoucherRequestDto | null> {
-    const orgCompanyCode = this.configService.get<string>(
-      'MISA_ORG_COMPANY_CODE',
-    );
-    const branchId = this.configService.get<string>('MISA_BRANCH_ID');
+    const { orgCompanyCode, branchId } = company;
 
-    const misaStock = await this.resolveMisaStock(invoice.branchId);
+    const misaStock = await this.resolveMisaStock(invoice.branchId, company.id);
 
-    const employeeId = invoice.customer?.misaEmployeeId?.trim() || '';
-    const employeeCode = invoice.customer?.misaEmployeeCode?.trim() || '';
-    const employeeName = invoice.customer?.misaEmployeeName?.trim() || '';
+    const {
+      id: employeeId,
+      code: employeeCode,
+      name: employeeName,
+    } = await this.resolveEmployee(invoice.customer, company.id);
 
     if (employeeCode) {
       this.logger.log(`✅ Employee mapping found for invoice ${invoice.code}`);
@@ -377,6 +434,7 @@ export class MisaVoucherService {
     const accountObject =
       await this.misaDictionaryService.findAccountObjectByNameFuzzy(
         customerName,
+        company.id,
       );
 
     const customerTaxIdentifier =
@@ -386,7 +444,10 @@ export class MisaVoucherService {
     if (customerTaxIdentifier) {
       const matchedByTax = await this.prismaService.misaAccountObject.findFirst(
         {
-          where: { companyTaxCode: customerTaxIdentifier },
+          where: {
+            misaCompany: company.id,
+            companyTaxCode: customerTaxIdentifier,
+          },
         },
       );
 
@@ -470,6 +531,7 @@ export class MisaVoucherService {
       const inventoryItem = product?.misa_code
         ? await this.misaDictionaryService.findInventoryItemByCode(
             product.misa_code,
+            company.id,
           )
         : null;
 
@@ -834,25 +896,70 @@ export class MisaVoucherService {
     };
   }
 
+  /**
+   * Nhân viên phụ trách trên chứng từ. Khách hàng lưu sẵn nhân viên của Misa 1; đẩy vào Misa
+   * khác thì tra lại theo mã, không có thì để trống (như khách chưa gán nhân viên).
+   */
+  private async resolveEmployee(
+    customer:
+      | {
+          misaEmployeeId?: string | null;
+          misaEmployeeCode?: string | null;
+          misaEmployeeName?: string | null;
+        }
+      | null
+      | undefined,
+    company: MisaCompanyId,
+  ): Promise<{ id: string; code: string; name: string }> {
+    const code = customer?.misaEmployeeCode?.trim() || '';
+    if (company === MISA_1) {
+      return {
+        id: customer?.misaEmployeeId?.trim() || '',
+        code,
+        name: customer?.misaEmployeeName?.trim() || '',
+      };
+    }
+    const employee = code
+      ? await this.misaDictionaryService.findEmployeeByCode(code, company)
+      : null;
+    return employee ?? { id: '', code: '', name: '' };
+  }
+
   /** Kho MISA theo chi nhánh POS (dùng chung với chứng từ Chuyển kho). */
-  async resolveMisaStock(branchId: number | null | undefined): Promise<{
+  async resolveMisaStock(
+    branchId: number | null | undefined,
+    company: MisaCompanyId,
+  ): Promise<{
     stockId: string;
     stockCode: string;
     stockName: string;
   }> {
-    const stockCode = branchId
-      ? MISA_STOCK_CODE_BY_POS_BRANCH_ID[branchId]
-      : undefined;
+    const { name, stockCodeByPosBranchId } = getMisaCompany(
+      this.configService,
+      company,
+    );
+    const stockCode = branchId ? stockCodeByPosBranchId[branchId] : undefined;
 
     if (!stockCode) {
+      if (company === MISA_1 || !branchId) {
+        throw new MisaVoucherStageError(
+          'missing_stock',
+          `Chưa cấu hình kho Misa cho chi nhánh POS ${branchId ?? '(trống)'}`,
+        );
+      }
+      const branch = await this.prismaService.branch.findUnique({
+        where: { id: branchId },
+        select: { name: true },
+      });
       throw new MisaVoucherStageError(
         'missing_stock',
-        `Chưa cấu hình kho Misa cho chi nhánh POS ${branchId ?? '(trống)'}`,
+        `${name} không có kho cho chi nhánh ${branch?.name ?? branchId}`,
       );
     }
 
     const stock = await this.prismaService.misaStock.findFirst({
       where: {
+        misaCompany: company,
         stockCode,
         inactive: false,
       },
@@ -866,7 +973,9 @@ export class MisaVoucherService {
     if (!stock) {
       throw new MisaVoucherStageError(
         'missing_stock',
-        `Không tìm thấy kho Misa đang hoạt động với mã ${stockCode} cho chi nhánh POS ${branchId}`,
+        company === MISA_1
+          ? `Không tìm thấy kho Misa đang hoạt động với mã ${stockCode} cho chi nhánh POS ${branchId}`
+          : `${name} chưa có kho mã ${stockCode}. Tạo kho đúng mã này trong AMIS rồi bấm Đồng bộ danh mục Misa`,
       );
     }
 
@@ -890,7 +999,10 @@ export class MisaVoucherService {
    * 1 lần; nếu không, mọi hóa đơn sau đó trong đợt đẩy hàng loạt đều lỗi theo.
    * An toàn khi gửi lại: cùng org_refid thì MISA cập nhật đề nghị cũ, không tạo trùng.
    */
-  async sendVoucherToMisa(payload: MisaSavePayload): Promise<{
+  async sendVoucherToMisa(
+    payload: MisaSavePayload,
+    company: MisaCompanyId,
+  ): Promise<{
     success: boolean;
     message: string;
     stage?: MisaFailureStage;
@@ -902,7 +1014,7 @@ export class MisaVoucherService {
 
     for (let attempt = 1; ; attempt++) {
       const { retryable, tokenError, ...result } =
-        await this.postVoucherOnce(payload);
+        await this.postVoucherOnce(payload, company);
 
       if (tokenError && !tokenRefreshed) {
         tokenRefreshed = true;
@@ -911,7 +1023,7 @@ export class MisaVoucherService {
             `→ refreshing token and resending`,
         );
         try {
-          await this.misaAuthService.forceRefreshToken();
+          await this.misaAuthService.forceRefreshToken(company);
         } catch (refreshError: any) {
           return {
             ...result,
@@ -936,7 +1048,10 @@ export class MisaVoucherService {
     }
   }
 
-  private async postVoucherOnce(payload: MisaSavePayload): Promise<{
+  private async postVoucherOnce(
+    payload: MisaSavePayload,
+    company: MisaCompanyId,
+  ): Promise<{
     success: boolean;
     message: string;
     stage?: MisaFailureStage;
@@ -947,7 +1062,7 @@ export class MisaVoucherService {
     const baseUrl =
       this.configService.get<string>('MISA_BASE_URL')?.replace(/\/+$/, '') ||
       'https://developer.misa.vn/apis';
-    const clientId = this.configService.get<string>('MISA_CLIENT_ID');
+    const { clientId } = getMisaCompany(this.configService, company);
     const url = `${baseUrl}/amiskt/v1/save`;
 
     const orgRefId = payload.voucher?.[0]?.org_refid;
@@ -958,7 +1073,7 @@ export class MisaVoucherService {
         throw new Error('Missing Misa configuration: MISA_CLIENT_ID');
       }
 
-      const accessToken = await this.misaAuthService.getAccessToken();
+      const accessToken = await this.misaAuthService.getAccessToken(company);
       const response = await firstValueFrom(
         this.httpService.post<MisaSaveVoucherResponseDto>(url, payload, {
           headers: {
@@ -1317,6 +1432,7 @@ export class MisaVoucherService {
           id: true,
           code: true,
           misaOrgRefId: true,
+          misaCompany: true,
           misaSyncStatus: true,
         },
       });
@@ -1335,7 +1451,10 @@ export class MisaVoucherService {
         };
       }
 
-      const result = await this.sendDeleteVoucherToMisa(invoice.misaOrgRefId);
+      const result = await this.sendDeleteVoucherToMisa(
+        invoice.misaOrgRefId,
+        toMisaCompanyId(invoice.misaCompany),
+      );
 
       if (result.success) {
         await this.prismaService.invoice.update({
@@ -1373,16 +1492,17 @@ export class MisaVoucherService {
   /** Xóa đề nghị sinh chứng từ MISA (mặc định chứng từ bán hàng 13; chuyển kho = 9). */
   async sendDeleteVoucherToMisa(
     orgRefId: string,
+    company: MisaCompanyId,
     voucherType: number = this.VOUCHER_TYPE,
   ): Promise<{ success: boolean; message: string }> {
     const baseUrl =
       this.configService.get<string>('MISA_BASE_URL')?.replace(/\/+$/, '') ||
       'https://developer.misa.vn/apis';
-    const clientId = this.configService.get<string>('MISA_CLIENT_ID');
-    const orgCompanyCode = this.configService.get<string>(
-      'MISA_ORG_COMPANY_CODE',
+    const { clientId, orgCompanyCode } = requireMisaCompany(
+      this.configService,
+      company,
     );
-    const accessToken = await this.misaAuthService.getAccessToken();
+    const accessToken = await this.misaAuthService.getAccessToken(company);
     const url = `${baseUrl}/amiskt/v1/delete`;
 
     if (!clientId) {

@@ -1,5 +1,5 @@
+import { MISA_TRANSFER_ACCOUNT_OBJECT_CODE } from './misa-company';
 import {
-  MISA_TRANSFER_ACCOUNT_OBJECT_CODE,
   MisaTransferVoucherService,
   branchAddress,
   transferJournalMemo,
@@ -20,7 +20,7 @@ describe('MisaTransferVoucherService', () => {
   const STOCK_BY_BRANCH: Record<number, string> = { 6: 'KHO1', 1: 'KHOHCM' };
 
   const makeVoucherService = () => ({
-    resolveMisaStock: jest.fn(async (branchId: number) => {
+    resolveMisaStock: jest.fn(async (branchId: number, _company: number) => {
       const code = STOCK_BY_BRANCH[branchId];
       if (!code)
         throw new Error(`Chưa cấu hình kho Misa cho chi nhánh POS ${branchId}`);
@@ -31,12 +31,12 @@ describe('MisaTransferVoucherService', () => {
       };
     }),
     formatDateForMisa: jest.fn((_date: Date) => '2026-12-14 10:00:00'),
-    sendVoucherToMisa: jest.fn(async (_payload: unknown) => ({
+    sendVoucherToMisa: jest.fn(async (_payload: unknown, _company: number) => ({
       success: true,
       message: 'queued',
     })),
     sendDeleteVoucherToMisa: jest.fn(
-      async (_orgRefId: string, _voucherType?: number) => ({
+      async (_orgRefId: string, _company: number, _voucherType?: number) => ({
         success: true,
         message: 'Voucher deleted successfully',
       }),
@@ -182,6 +182,105 @@ describe('MisaTransferVoucherService', () => {
     );
   });
 
+  describe('2 công ty Misa', () => {
+    const MISA2 = { MISA2_ACCESS_CODE: 'code-2', MISA2_BRANCH_ID: 'branch-2' };
+    const line = (code: string, misa_company: number, sendQuantity = 5) => ({
+      productCode: code,
+      sendQuantity,
+      product: { ...product(code), misa_company },
+    });
+
+    it('phiếu lẫn hàng 2 Misa: không đẩy, ghi rõ mã nào thuộc Misa nào', async () => {
+      const { service, voucher, prisma } = makeService(
+        makeTransfer({ details: [line('SP001', 1), line('SP900', 2)] }),
+        makeConfig(MISA2),
+      );
+      const result = await service.createTransferVoucher('TRF000123');
+      expect(result.success).toBe(false);
+      expect(result.message).toContain(
+        'Misa Hisweetie: SP001. Misa Hương Vị: SP900',
+      );
+      expect(voucher.sendVoucherToMisa).not.toHaveBeenCalled();
+      expect(prisma.transfer.update).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({ misaSyncStatus: 'FAILED' }),
+        }),
+      );
+    });
+
+    it('dòng SL chuyển = 0 không tính là lẫn hàng', async () => {
+      const { service, voucher } = makeService(
+        makeTransfer({ details: [line('SP001', 1), line('SP900', 2, 0)] }),
+        makeConfig(MISA2),
+      );
+      const result = await service.createTransferVoucher('TRF000123');
+      expect(result.success).toBe(true);
+      expect(voucher.sendVoucherToMisa.mock.calls[0][1]).toBe(1);
+    });
+
+    it('phiếu toàn hàng Misa 2: chưa có đối tượng CHUYENKHO thì báo, không đẩy tạm sang Misa 1', async () => {
+      const { service, voucher, prisma } = makeService(
+        makeTransfer({ details: [line('SP900', 2)] }),
+        makeConfig(MISA2),
+      );
+      prisma.misaAccountObject.findFirst.mockResolvedValue(null as any);
+      const result = await service.createTransferVoucher('TRF000123');
+      expect(result.success).toBe(false);
+      expect(result.message).toContain(
+        'Misa Hương Vị chưa có đối tượng mã CHUYENKHO',
+      );
+      expect(voucher.resolveMisaStock).toHaveBeenCalledWith(6, 2);
+      expect(voucher.sendVoucherToMisa).not.toHaveBeenCalled();
+    });
+
+    it('phiếu toàn hàng Misa 2: có đủ kho và đối tượng thì đẩy vào Misa 2', async () => {
+      const { service, voucher, prisma } = makeService(
+        makeTransfer({ details: [line('SP900', 2)] }),
+        makeConfig(MISA2),
+      );
+      prisma.misaInventoryItem.findMany.mockResolvedValue([
+        { inventoryItemId: 'i', inventoryItemCode: 'VT-SP900' } as any,
+      ]);
+      const result = await service.createTransferVoucher('TRF000123');
+      expect(result.success).toBe(true);
+      const [payload, company] = voucher.sendVoucherToMisa.mock
+        .calls[0] as any[];
+      expect(company).toBe(2);
+      expect(payload.voucher[0].account_object_code).toBe('CHUYENKHO');
+      expect(payload.voucher[0].contract_owner).toContain('HƯƠNG VỊ');
+    });
+
+    it('đã đẩy Misa 1 mà sản phẩm đổi sang Misa 2: từ chối, giữ nguyên trạng thái', async () => {
+      const { service, voucher, prisma } = makeService(
+        makeTransfer({
+          misaOrgRefId: 'ref-1',
+          misaCompany: 1,
+          misaSyncStatus: 'FAILED',
+          details: [line('SP900', 2)],
+        }),
+        makeConfig(MISA2),
+      );
+      const result = await service.createTransferVoucher('TRF000123');
+      expect(result).toMatchObject({ success: false, orgRefId: 'ref-1' });
+      expect(result.message).toContain('Xóa chứng từ ở Misa Hisweetie');
+      expect(voucher.sendVoucherToMisa).not.toHaveBeenCalled();
+      expect(prisma.transfer.update).not.toHaveBeenCalled();
+    });
+
+    it('xóa chứng từ ở đúng Misa đã đẩy', async () => {
+      const { service, voucher } = makeService(
+        makeTransfer({ misaOrgRefId: 'ref-2', misaCompany: 2 }),
+        makeConfig(MISA2),
+      );
+      await service.deleteTransferVoucher('TRF000123');
+      expect(voucher.sendDeleteVoucherToMisa).toHaveBeenCalledWith(
+        'ref-2',
+        2,
+        9,
+      );
+    });
+  });
+
   it('builds a branch address without repeating parts', () => {
     expect(
       branchAddress({
@@ -250,7 +349,11 @@ describe('MisaTransferVoucherService', () => {
     );
     const result = await service.deleteTransferVoucher('TRF000123');
     expect(result.success).toBe(true);
-    expect(voucher.sendDeleteVoucherToMisa).toHaveBeenCalledWith('ref-1', 9);
+    expect(voucher.sendDeleteVoucherToMisa).toHaveBeenCalledWith(
+      'ref-1',
+      1,
+      9,
+    );
     expect(prisma.transfer.update).toHaveBeenCalledWith(
       expect.objectContaining({
         data: expect.objectContaining({

@@ -63,7 +63,9 @@ describe('MisaDictionaryService OpenAPI dictionary flow', () => {
       },
     );
     expect(upsert).toHaveBeenCalledWith({
-      where: { stockId: 'stock-1' },
+      where: {
+        misaCompany_stockId: { misaCompany: 1, stockId: 'stock-1' },
+      },
       update: {
         stockCode: 'KHO1',
         stockName: 'Kho 1',
@@ -72,6 +74,7 @@ describe('MisaDictionaryService OpenAPI dictionary flow', () => {
         inventoryAccount: '1561',
       },
       create: {
+        misaCompany: 1,
         stockId: 'stock-1',
         stockCode: 'KHO1',
         stockName: 'Kho 1',
@@ -233,5 +236,125 @@ describe('MisaDictionaryService inventory item unit names', () => {
     const args = upsert.mock.calls[0][0];
     expect(args.update).toMatchObject({ unitId: 'unit-1' });
     expect(args.update).not.toHaveProperty('unitName');
+  });
+
+  describe('2 công ty Misa', () => {
+    const ENV: Record<string, string> = {
+      MISA_CLIENT_ID: 'client-id',
+      MISA_ORG_COMPANY_CODE: 'company-code',
+      MISA2_CLIENT_ID: 'client-id-2',
+      MISA2_ACCESS_CODE: 'code-2',
+      MISA2_BRANCH_ID: 'branch-2',
+    };
+    const setup = (env = ENV, failCompany?: number) => {
+      // Token mang số công ty để biết request gọi vào Misa nào.
+      const post = jest.fn((_url: string, body: any, opts: any) => {
+        const company = Number(opts.headers['X-MISA-AccessToken'].slice(-1));
+        if (company === failCompany) throw new Error('Misa không trả lời');
+        const data =
+          body.data_type === 2
+            ? [
+                {
+                  inventory_item_id: 'same-guid',
+                  inventory_item_code: `VT${company}`,
+                  inventory_item_name: `Hàng ${company}`,
+                },
+              ]
+            : [];
+        return of({ data: { Success: true, Data: data } });
+      });
+      const upsert = jest.fn().mockResolvedValue({});
+      const findMany = jest.fn().mockResolvedValue([]);
+      const productFindMany = jest.fn().mockResolvedValue([
+        { id: 7, code: 'SP900' },
+        { id: 8, code: 'TX' },
+      ]);
+      const service = new MisaDictionaryService(
+        { get: (key: string) => env[key] } as any,
+        { post } as any,
+        {
+          misaSyncLog: {
+            create: jest.fn().mockResolvedValue({ id: 1 }),
+            update: jest.fn().mockResolvedValue({}),
+          },
+          misaInventoryItem: { upsert, findMany },
+          product: { findMany: productFindMany },
+        } as any,
+        {
+          getAccessToken: jest.fn(async (company = 1) => `token-${company}`),
+        } as any,
+      );
+      for (const level of ['log', 'warn', 'error', 'debug'])
+        jest
+          .spyOn((service as any).logger, level as any)
+          .mockImplementation(() => {});
+      return { service, post, upsert, findMany, productFindMany };
+    };
+
+    it('đồng bộ cả 2 công ty, trùng ID Misa vẫn là 2 dòng riêng', async () => {
+      const { service, post, upsert } = setup();
+      const result = await service.syncAllDictionaries();
+      const sent = post.mock.calls.map(([, , { headers }]) =>
+        [headers.ClientID, headers['X-MISA-AccessToken']].join(' + '),
+      );
+      expect(new Set(sent)).toEqual(
+        new Set(['client-id + token-1', 'client-id-2 + token-2']),
+      );
+      expect(result.inventoryItems).toBe(2);
+      expect(result.companies).toMatchObject([
+        { id: 1, name: 'Misa Hisweetie', error: null, inventoryItems: 1 },
+        { id: 2, name: 'Misa Hương Vị', error: null, inventoryItems: 1 },
+      ]);
+      expect(
+        upsert.mock.calls.map(([arg]) => [
+          arg.where.misaCompany_inventoryItemId,
+          arg.create.inventoryItemCode,
+        ]),
+      ).toEqual([
+        [{ misaCompany: 1, inventoryItemId: 'same-guid' }, 'VT1'],
+        [{ misaCompany: 2, inventoryItemId: 'same-guid' }, 'VT2'],
+      ]);
+    });
+
+    it('Misa 2 lỗi thì Misa 1 vẫn đồng bộ xong', async () => {
+      const { service } = setup(ENV, 2);
+      const result = await service.syncAllDictionaries();
+      expect(result.companies[0]).toMatchObject({ error: null });
+      expect(result.companies[1].error).toContain('Misa không trả lời');
+    });
+
+    it('mọi công ty đều lỗi thì báo lỗi như trước', async () => {
+      const { MISA2_ACCESS_CODE: _code, ...onlyMisa1 } = ENV;
+      const { service } = setup(onlyMisa1, 1);
+      await expect(service.syncAllDictionaries()).rejects.toThrow(
+        'Misa không trả lời',
+      );
+    });
+
+    it('tìm mã hàng chỉ trong Misa đã chọn, không truyền thì là Misa 1', async () => {
+      const { service, findMany } = setup();
+      await service.findInventoryItems('trà', 20, 2);
+      await service.findInventoryItems('trà');
+      expect(findMany.mock.calls[0][0].where.misaCompany).toBe(2);
+      expect(findMany.mock.calls[1][0].where.misaCompany).toBe(1);
+    });
+
+    it('danh sách sản phẩm Misa 2 tách riêng thùng xốp; chưa cấu hình thì rỗng', async () => {
+      const on = setup();
+      await expect(on.service.findProductCompanies()).resolves.toEqual({
+        misa2ProductIds: [7],
+        neutralProductIds: [8],
+      });
+      const { MISA2_BRANCH_ID: _branch, ...notReady } = ENV;
+      const off = setup(notReady);
+      await expect(off.service.findProductCompanies()).resolves.toEqual({
+        misa2ProductIds: [],
+        neutralProductIds: [],
+      });
+      expect(off.productFindMany).not.toHaveBeenCalled();
+      expect(off.service.findCompanies()).toEqual([
+        { id: 1, name: 'Misa Hisweetie' },
+      ]);
+    });
   });
 });

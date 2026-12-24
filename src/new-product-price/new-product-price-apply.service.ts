@@ -7,6 +7,7 @@ import {
 } from '@nestjs/common';
 import { NewProductPriceTicket, Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import { MISA_1 } from '../misa-sync/misa-company';
 import { ProductsService } from '../products/products.service';
 import { FactoryProductsService } from '../factory-products/factory-products.service';
 import { LarkProductSyncService } from '../lark-sync/services/lark-product-sync.service';
@@ -315,7 +316,11 @@ export class NewProductPriceApplyService {
     let misaUnit: string | null = null;
     if (ticket.misaCode) {
       const item = await this.prisma.misaInventoryItem.findFirst({
-        where: { inventoryItemCode: ticket.misaCode, inactive: false },
+        where: {
+          misaCompany: MISA_1,
+          inventoryItemCode: ticket.misaCode,
+          inactive: false,
+        },
         select: { inventoryItemName: true, unitName: true },
       });
       if (item) {
@@ -384,6 +389,7 @@ export class NewProductPriceApplyService {
     if (ticket.misaCode) {
       const dup = await this.prisma.product.count({
         where: {
+          misa_company: MISA_1,
           misa_code: ticket.misaCode,
           ...(ticket.productId ? { id: { not: ticket.productId } } : {}),
         },
@@ -619,6 +625,8 @@ export class NewProductPriceApplyService {
         productData.misa_code = ticket.misaCode;
         productData.misa_name = preview.plan.product.misaName ?? '';
         productData.misa_unit = preview.plan.product.misaUnit ?? '';
+        // Mã chọn trên phiếu lấy từ danh mục Misa 1.
+        productData.misa_company = MISA_1;
       }
       if (preview.plan.product.basePrice !== null)
         productData.basePrice = preview.plan.product.basePrice;

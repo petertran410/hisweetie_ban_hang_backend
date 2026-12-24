@@ -14,6 +14,7 @@ import {
 } from '../vpsg-cash/vpsg-cash.accounts';
 import { MisaClientService } from './misa-client.service';
 import { MisaDictionaryService } from './misa-dictionary.service';
+import { MISA_1 } from './misa-company';
 import {
   RECEIPT_CUTOFF_DATE,
   RECEIPT_MIN_AMOUNT,
@@ -506,6 +507,7 @@ export class MisaReceiptService {
     const q = (search || '').trim();
     return this.prisma.misaAccountObject.findMany({
       where: {
+        misaCompany: MISA_1,
         isEmployee: false,
         inactive: false,
         ...(q
@@ -546,7 +548,9 @@ export class MisaReceiptService {
       return { success: true };
     }
     const obj = await this.prisma.misaAccountObject.findUnique({
-      where: { accountObjectId },
+      where: {
+        misaCompany_accountObjectId: { misaCompany: MISA_1, accountObjectId },
+      },
     });
     if (!obj) throw new NotFoundException('Không tìm thấy đối tượng MISA');
     await this.prisma.customer.update({
@@ -578,6 +582,7 @@ export class MisaReceiptService {
       throw new BadRequestException('Khách đã gắn đối tượng MISA');
     const existing = await this.prisma.misaAccountObject.findFirst({
       where: {
+        misaCompany: MISA_1,
         OR: [{ companyTaxCode: taxCode }, { accountObjectCode: taxCode }],
       },
     });
@@ -1513,13 +1518,14 @@ export class MisaReceiptService {
     const [savedObjs, taxObjs, nameObjs] = await Promise.all([
       savedIds.length
         ? this.prisma.misaAccountObject.findMany({
-            where: { accountObjectId: { in: savedIds } },
+            where: { misaCompany: MISA_1, accountObjectId: { in: savedIds } },
             select,
           })
         : Promise.resolve([] as ObjRow[]),
       taxCodes.length
         ? this.prisma.misaAccountObject.findMany({
             where: {
+              misaCompany: MISA_1,
               companyTaxCode: { in: taxCodes },
               isEmployee: false,
               inactive: false,
@@ -1532,7 +1538,8 @@ export class MisaReceiptService {
             SELECT "accountObjectId", "accountObjectCode", "accountObjectName", address,
                    lower(regexp_replace(btrim("accountObjectName"), '\\s+', ' ', 'g')) AS norm
             FROM misa_account_objects
-            WHERE "isEmployee" = false AND inactive = false
+            WHERE "misaCompany" = ${MISA_1}
+              AND "isEmployee" = false AND inactive = false
               AND lower(regexp_replace(btrim("accountObjectName"), '\\s+', ' ', 'g')) IN (${Prisma.join(names)})`)
         : Promise.resolve([] as NameRow[]),
     ]);
