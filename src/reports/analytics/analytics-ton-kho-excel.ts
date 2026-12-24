@@ -4,7 +4,11 @@ import {
   type StockState,
   type TonKhoQueryDto,
 } from './analytics-ton-kho.dto';
-import type { MisaCell, MisaOnlyRow } from './analytics-ton-kho-misa';
+import {
+  misaTotalQty,
+  type MisaCell,
+  type MisaOnlyRow,
+} from './analytics-ton-kho-misa';
 import {
   PRICE_COLUMNS,
   UNPUSHED_DAYS,
@@ -263,8 +267,14 @@ export function buildTonKhoWorkbook(
           },
         ]
       : [];
-  const misaNotes: Col<TonKhoRow>[] = misaBranches.length
+  const misaSummary: Col<TonKhoRow>[] = misaBranches.length
     ? [
+        {
+          header: 'Tổng tồn Misa',
+          width: 14,
+          kind: 'number',
+          value: (r) => misaTotalQty(r.misa),
+        },
         {
           header: 'ĐVT Misa (nếu khác)',
           width: 12,
@@ -295,7 +305,7 @@ export function buildTonKhoWorkbook(
         ...misaOf(b),
       ]),
       { header: 'Tổng tồn', width: 14, kind: 'total', value: (r) => r.total },
-      ...misaNotes,
+      ...misaSummary,
       ...prices,
     ],
     report.rows,
