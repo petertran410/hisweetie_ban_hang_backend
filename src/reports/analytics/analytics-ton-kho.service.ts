@@ -8,6 +8,7 @@ import { normalizePriceBookName } from '../../lark-sync/helpers/product-field-ma
 import { analyticsSettings } from '../analytics-reports.service';
 import { MisaStockService } from '../../misa-sync/misa-stock.service';
 import { round4 } from '../../misa-sync/misa-stock.util';
+import { MISA_UNIT_CONVERSIONS } from '../../misa-sync/misa-vat.util';
 import { MISA_STOCK_CODE_BY_POS_BRANCH_ID } from '../../misa-sync/misa-voucher.service';
 import { ACTIVE_LOG } from './analytics-bc-dinh-ki-kho.service';
 import { addDays, todayVn, type IsoDate } from './analytics-period';
@@ -16,6 +17,7 @@ import {
   matchesMisaCompare,
   misaTotals,
   MisaComparison,
+  toMisaUnit,
   type MisaCell,
   type MisaItemInfo,
   type MisaOnlyRow,
@@ -36,6 +38,7 @@ import {
 //   • Gồm hàng tốt + hư + cận date + khuyến mãi. Không gồm hàng đang chuyển giữa chi nhánh,
 //     nguyên liệu gửi NSX, hàng khách đặt / đặt NCC.
 //   • Giá bán là giá HIỆN TẠI (bảng giá không lưu lịch sử theo ngày).
+//   • Sản phẩm đổi đơn vị khi đẩy Misa (BSA1) hiện tồn POS theo đơn vị Misa (bao × 25 = kg).
 //   • Cột Misa: tồn trên Misa cùng ngày (MisaStockService), so theo mã Misa (analytics-ton-kho-misa).
 // ═════════════════════════════════════════════════════════════════════════════
 
@@ -266,7 +269,7 @@ export class AnalyticsTonKhoService {
           code: r.code,
           misaCode: r.misa_code,
           name: r.name,
-          unit: r.unit,
+          unit: MISA_UNIT_CONVERSIONS[r.code]?.unitName ?? r.unit,
           brand: r.brand,
           productType: r.product_type,
           origin: r.origin,
@@ -287,7 +290,7 @@ export class AnalyticsTonKhoService {
         };
         byProduct.set(r.id, row);
       }
-      const qty = round4(Number(r.qty ?? 0));
+      const qty = round4(toMisaUnit(r.code, Number(r.qty ?? 0)));
       if (r.branch_id !== null && qty !== 0) row.stock[r.branch_id] = qty;
     }
 
