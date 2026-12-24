@@ -79,6 +79,11 @@ interface CteOpts {
    * kể cả mã cùng gốc chưa thêm vào nhóm). kgrp có bc (mã gốc), row_name (tên mã chính), row_parent.
    */
   vipCustomers?: boolean;
+  /**
+   * Thêm kmoney (dòng bán + dòng trả đã qua mọi bộ lọc khách / hàng: tiền bán, giảm giá hoá đơn
+   * chia về dòng, tiền trả, giá vốn — dòng trả mang giá vốn âm) và kinv_f (kinv theo bộ lọc hàng).
+   */
+  money?: boolean;
 }
 
 type Row = Record<string, unknown>;
@@ -690,7 +695,12 @@ export class AnalyticsKhachHangService {
     if (!period)
       return { period: null, updatedAt, cards: null, byMonth: [], list: [] };
     const cmp = compareWindow(period);
-    const opts: CteOpts = { firstPurchase: true };
+    const opts: CteOpts = { firstPurchase: true, money: true };
+    // Các khoản trừ của khách mới (doanh số lấy từ kinv_f, xem kmoney).
+    const deductSums = Prisma.sql`
+      COALESCE(SUM(x.disc), 0)::float8 AS disc,
+      COALESCE(SUM(x.ret), 0)::float8 AS ret,
+      COALESCE(SUM(x.cost), 0)::float8 AS cost`;
     const cmpCond = inRanges(cmp.ranges);
     const [curRows, cmpRows] = await Promise.all([
       this.run(Prisma.sql`
@@ -707,7 +717,7 @@ export class AnalyticsKhachHangService {
                 CASE WHEN x.new_cust THEN 'new'
                      WHEN pm.pkey IS NOT NULL THEN 'repeat'
                      ELSE 'reacquired' END AS st
-              FROM kinv x
+              FROM kinv_f x
               LEFT JOIN fp_pm pm ON pm.pkey = COALESCE(x.parent_name, ${BLANK})
                 AND pm.m = (date_trunc('month', x.d) - interval '1 month')::date
               WHERE x.ok
@@ -715,28 +725,47 @@ export class AnalyticsKhachHangService {
           months: Prisma.sql`
             SELECT CASE WHEN GROUPING(x.m) = 0 THEN 'month' ELSE 'total' END AS dim, x.m,
                    ${this.base.invMetrics()}, ${this.extraMetrics()}
-            FROM (SELECT x.*, extract(month FROM x.d)::int AS m FROM kinv x) x
+            FROM (SELECT x.*, extract(month FROM x.d)::int AS m FROM kinv_f x) x
             GROUP BY GROUPING SETS ((), (x.m))`,
+          deducts: Prisma.sql`
+            SELECT CASE WHEN GROUPING(x.m) = 0 THEN 'month' ELSE 'total' END AS dim, x.m, ${deductSums}
+            FROM (SELECT x.*, extract(month FROM x.d)::int AS m FROM kmoney x WHERE x.new_cust) x
+            GROUP BY GROUPING SETS ((), (x.m))`,
+          // FULL JOIN: khách chỉ có dòng trả khớp bộ lọc hàng vẫn hiện, để cộng bảng = thẻ.
           list: Prisma.sql`
-            SELECT x.parent_name, MIN(fp.first_d)::text AS first_d,
-                   STRING_AGG(DISTINCT x.customer_type, ', ') AS customer_type,
-                   STRING_AGG(DISTINCT x.region, ', ') AS region,
-                   COUNT(DISTINCT (x.code) COLLATE "C") FILTER (WHERE x.ok)::int AS orders,
-                   COALESCE(SUM(x.total) FILTER (WHERE x.ok), 0)::float8 AS amount
-            FROM kinv x LEFT JOIN fp ON fp.pkey = COALESCE(x.parent_name, ${BLANK})
-            WHERE x.new_cust
-            GROUP BY x.parent_name`,
+            SELECT NULLIF(fp.pkey, ${BLANK}) AS parent_name, fp.first_d::text AS first_d,
+                   i.customer_type, i.region, i.orders, i.amount, m.disc, m.ret, m.cost
+            FROM (
+              SELECT COALESCE(x.parent_name, ${BLANK}) AS pkey,
+                     STRING_AGG(DISTINCT x.customer_type, ', ') AS customer_type,
+                     STRING_AGG(DISTINCT x.region, ', ') AS region,
+                     COUNT(DISTINCT (x.code) COLLATE "C") FILTER (WHERE x.ok)::int AS orders,
+                     COALESCE(SUM(x.total) FILTER (WHERE x.ok), 0)::float8 AS amount
+              FROM kinv_f x WHERE x.new_cust GROUP BY 1
+            ) i
+            FULL JOIN (
+              SELECT COALESCE(x.parent_name, ${BLANK}) AS pkey, ${deductSums}
+              FROM kmoney x WHERE x.new_cust GROUP BY 1
+            ) m ON m.pkey = i.pkey
+            JOIN fp ON fp.pkey = COALESCE(i.pkey, m.pkey)`,
         })}`),
       this.run(Prisma.sql`
         WITH ${await this.ctes(q, cmpCond, opts)}
-        SELECT ${this.extraMetrics()} FROM kinv x`),
+        SELECT i.*, m.* FROM (SELECT ${this.extraMetrics()} FROM kinv_f x) i
+        CROSS JOIN (SELECT ${deductSums} FROM kmoney x WHERE x.new_cust) m`),
     ]);
     const months = (curRows[0]?.months ?? []) as Row[];
     const statusRows = (curRows[0]?.status ?? []) as Row[];
     const statusOf = (m: number, st: string) =>
       num(statusRows.find((r) => num(r.m) === m && r.st === st)?.n);
+    const deducts = (curRows[0]?.deducts ?? []) as Row[];
     const total = months.find((r) => r.dim === 'total') ?? {};
     const c = cmpRows[0] ?? {};
+    const cur = this.profitOf(
+      num(total.rev_new),
+      deducts.find((r) => r.dim === 'total'),
+    );
+    const prev = this.profitOf(num(c.rev_new), c);
     return {
       period: this.periodInfo(period, q.year),
       compareLabel: cmp.label,
@@ -748,6 +777,9 @@ export class AnalyticsKhachHangService {
           num(c.new_customers),
         ),
         revenueNew: this.base.card(num(total.rev_new), num(c.rev_new)),
+        netRevenue: this.base.card(cur.netRevenue, prev.netRevenue),
+        profit: this.base.card(cur.profit, prev.profit),
+        margin: this.base.card(cur.margin, prev.margin),
       },
       byMonth: period.months.map((m) => {
         const r = months.find((x) => x.dim === 'month' && num(x.m) === m) ?? {};
@@ -756,6 +788,10 @@ export class AnalyticsKhachHangService {
           newCustomers: num(r.new_customers),
           revenueNew: num(r.rev_new),
           activeCustomers: num(r.customers),
+          ...this.profitOf(
+            num(r.rev_new),
+            deducts.find((x) => x.dim === 'month' && num(x.m) === m),
+          ),
         };
       }),
       /** Khách cha mua trong tháng theo trạng thái (như Quản Trị › Khách Hàng): mới / quay lại
@@ -774,6 +810,7 @@ export class AnalyticsKhachHangService {
           region: (r.region as string | null) ?? null,
           orders: num(r.orders),
           amount: num(r.amount),
+          ...this.profitOf(num(r.amount), r),
         }))
         .sort((a, b) => b.amount - a.amount),
     };
@@ -1220,6 +1257,47 @@ export class AnalyticsKhachHangService {
       ),
       kline AS (SELECT x.* FROM kline_all x WHERE ${brandWhere})`);
 
+    if (opts.money) {
+      // Cùng công thức Tổng quan Kinh Doanh: doanh thu thuần = amount − disc − ret (hàng trả theo
+      // ngày nhận trả, tính cả dòng trả 0 đồng vì vẫn hoàn giá vốn); lợi nhuận gộp = thuần − cost.
+      chain.push(Prisma.sql`
+      kmoney AS (
+        SELECT x.*, ${isNew} AS new_cust
+        FROM (
+          SELECT l.code, l.is_new, l.d, l.parent_name, l.product_code, pr.brand,
+                 l.sub_total AS amount, l.disc_alloc AS disc, 0::float8 AS ret, l.cost
+          FROM line_raw l
+          LEFT JOIN prod pr ON pr.code = l.product_code
+          ${phJoin}
+          WHERE l.ok AND ${custConds('l')} AND ${prodWhere}
+          UNION ALL
+          SELECT NULL, NULL, l.d, l.parent_name, l.product_code, pr.brand,
+                 0::float8, 0::float8, l.amount, -l.cost
+          FROM ret_line l
+          LEFT JOIN prod pr ON pr.code = l.product_code
+          ${phJoin}
+          WHERE ${custConds('l')} AND ${prodWhere}
+        ) x
+        ${fpJoin}
+        WHERE ${brandWhere}
+      ),
+      ${
+        this.productFilter(q)
+          ? // Có lọc hàng: chỉ hoá đơn có dòng khớp, tiền hoá đơn = tiền các dòng khớp.
+            Prisma.sql`
+      kinv_f AS (
+        SELECT x.code, x.d, x.ok, x.customer_code, x.parent_name, x.customer_type, x.region,
+               x.is_l1, x.is_l2, x.new_cust, t.total
+        FROM kinv x
+        JOIN (
+          SELECT m.is_new, m.code, SUM(m.amount)::float8 AS total
+          FROM kmoney m WHERE m.code IS NOT NULL GROUP BY m.is_new, m.code
+        ) t ON t.is_new = x.is_new AND t.code = x.code
+      )`
+          : Prisma.sql`kinv_f AS (SELECT x.* FROM kinv x)`
+      }`);
+    }
+
     return Prisma.join(chain, ',');
   }
 
@@ -1318,6 +1396,19 @@ export class AnalyticsKhachHangService {
 
   periodInfo(p: CurrentPeriod, year: number) {
     return { from: p.min, to: p.max, months: p.months, year };
+  }
+
+  /** Doanh thu thuần / giá vốn / lợi nhuận gộp từ doanh số + các khoản trừ (disc, ret, cost của kmoney). */
+  profitOf(amount: number, r: Row = {}) {
+    const netRevenue = amount - num(r.disc) - num(r.ret);
+    const cost = num(r.cost);
+    const profit = netRevenue - cost;
+    return {
+      netRevenue,
+      cost,
+      profit,
+      margin: netRevenue ? profit / netRevenue : null,
+    };
   }
 
   agg(r: Row): LineAgg {
