@@ -1,3 +1,4 @@
+import { stockKey } from '../../misa-sync/misa-stock.util';
 import { describeFilters } from './analytics-ton-kho-excel';
 import {
   matchesMisaCompare,
@@ -5,6 +6,7 @@ import {
   MisaComparison,
 } from './analytics-ton-kho-misa';
 import {
+  AnalyticsTonKhoService,
   STOCK_LOG_START,
   matchesStockState,
   resolveStockDate,
@@ -41,6 +43,55 @@ describe('Tồn Kho Theo Ngày', () => {
     ).toBe(
       'Bộ lọc: Chi nhánh: Kho A · Thương hiệu: A, (Trống) · Tồn kho: Tồn âm',
     );
+  });
+});
+
+describe('Báo cáo Tồn Kho Theo Ngày', () => {
+  const HCM = 1;
+  const product = (id: number, code: string, qty: number) => ({
+    id,
+    code,
+    misa_code: `M-${code}`,
+    misa_company: 1,
+    name: code,
+    unit: 'Bao',
+    base_price: 100,
+    is_active: true,
+    branch_id: HCM,
+    qty,
+  });
+
+  it('chỉ BSA1 hiện tồn POS theo kg (× 25), tổng và so với Misa cùng số đó', async () => {
+    const service = new AnalyticsTonKhoService(
+      {
+        $queryRaw: () => Promise.resolve([{ id: HCM, name: 'Kho A' }]),
+        misaInventoryItem: { findMany: () => Promise.resolve([]) },
+      } as never,
+      {
+        getStockAt: () =>
+          Promise.resolve({
+            status: 'ok',
+            takenAt: null,
+            quantities: new Map([[stockKey('KHOHCM', 'M-BSA1'), 60]]),
+            items: new Map(),
+          }),
+      } as never,
+    );
+    const stub = service as unknown as Record<string, unknown>;
+    stub.stockRows = () =>
+      Promise.resolve([product(1, 'BSA1', 2.5), product(2, 'BSA2', 3)]);
+    stub.priceMap = () => Promise.resolve(new Map());
+    stub.qr = () => Promise.resolve([]);
+
+    const { rows, totals } = await service.getReport({}, '2026-12-23');
+    expect(rows.map((r) => [r.code, r.unit, r.stock[HCM], r.total])).toEqual([
+      ['BSA1', 'Kg', 62.5, 62.5],
+      ['BSA2', 'Bao', 3, 3],
+    ]);
+    expect(totals).toEqual({ stock: { [HCM]: 65.5 }, total: 65.5 });
+    // Giá giữ nguyên, chênh lệch không bị nhân 25 thêm lần nữa.
+    expect(rows[0].prices.base).toBe(100);
+    expect(rows[0].misa?.cells[HCM]).toMatchObject({ qty: 60, diff: 2.5 });
   });
 });
 

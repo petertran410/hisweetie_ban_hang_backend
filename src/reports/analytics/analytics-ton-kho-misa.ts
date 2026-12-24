@@ -54,7 +54,8 @@ export interface MisaItemInfo {
 }
 
 const norm = (code: string) => code.trim().toUpperCase();
-const toMisaUnit = (code: string, qty: number) =>
+/** Số lượng POS → đơn vị Misa (BSA1: bao → kg); sản phẩm khác giữ nguyên. */
+export const toMisaUnit = (code: string, qty: number) =>
   qty * (MISA_UNIT_CONVERSIONS[code]?.factor ?? 1);
 
 function sumByMisaCode(rows: PosQty[]): Map<string, Map<number, number>> {
