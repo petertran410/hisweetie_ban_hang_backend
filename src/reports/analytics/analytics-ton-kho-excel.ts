@@ -5,7 +5,7 @@ import {
   type TonKhoQueryDto,
 } from './analytics-ton-kho.dto';
 import {
-  misaTotalQty,
+  misaTotal,
   type MisaCell,
   type MisaOnlyRow,
 } from './analytics-ton-kho-misa';
@@ -47,6 +47,7 @@ function misaNote({ misa }: TonKhoReport): string {
   return (
     ` Tồn Misa ${misa.takenAt ? `lấy lúc ${timeVn(misa.takenAt)}` : 'là số đã lưu cuối ngày'}, tính theo đơn vị Misa; Chênh lệch = tồn POS − tồn Misa,` +
     ' so theo mã Misa (các mã POS dùng chung 1 mã Misa được cộng lại, nên cùng số ở các dòng đó).' +
+    ' Chênh lệch tổng tồn tính cả chi nhánh không có kho trên Misa.' +
     ` Bán, chưa đẩy Misa: hóa đơn bán trong ${UNPUSHED_DAYS} ngày gần nhất mà đến hết ngày xem chưa đẩy sang Misa.`
   );
 }
@@ -273,7 +274,13 @@ export function buildTonKhoWorkbook(
           header: 'Tổng tồn Misa',
           width: 14,
           kind: 'number',
-          value: (r) => misaTotalQty(r.misa),
+          value: (r) => misaTotal(r.misa)?.qty,
+        },
+        {
+          header: 'Chênh lệch tổng tồn',
+          width: 14,
+          kind: 'number',
+          value: (r) => misaTotal(r.misa)?.diff,
         },
         {
           header: 'ĐVT Misa (nếu khác)',

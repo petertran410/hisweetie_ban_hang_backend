@@ -4,8 +4,9 @@ import {
   describeFilters,
 } from './analytics-ton-kho-excel';
 import {
+  gatherByMisaCode,
   matchesMisaCompare,
-  misaTotalQty,
+  misaTotal,
   misaTotals,
   MisaComparison,
 } from './analytics-ton-kho-misa';
@@ -98,25 +99,37 @@ describe('Báo cáo Tồn Kho Theo Ngày', () => {
     expect(rows[0].prices.base).toBe(100);
     expect(rows[0].misa?.cells[HCM]).toMatchObject({ qty: 60, diff: 2.5 });
 
-    // File Excel: Tổng tồn Misa đứng ngay sau Tổng tồn.
+    // File Excel: Tổng tồn, Tổng tồn Misa, Chênh lệch tổng tồn đứng liền nhau.
     const ws = buildTonKhoWorkbook(report, {}).getWorksheet('Tổng hợp')!;
     const header = ws.getRow(5).values as string[];
     const col = header.indexOf('Tổng tồn');
-    expect(header[col + 1]).toBe('Tổng tồn Misa');
-    expect([ws.getCell(6, col).value, ws.getCell(6, col + 1).value]).toEqual([
-      62.5, 60,
+    expect(header.slice(col + 1, col + 3)).toEqual([
+      'Tổng tồn Misa',
+      'Chênh lệch tổng tồn',
+    ]);
+    expect([0, 1, 2].map((i) => ws.getCell(6, col + i).value)).toEqual([
+      62.5, 60, 2.5,
     ]);
   });
 });
 
-it('tổng tồn Misa cộng các kho đang so, không có gì để so thì để trống', () => {
-  const cell = (qty: number) => ({ qty, diff: 0, unpushed: 0 });
-  const row = { unit: null, sharedWith: [] };
-  expect(misaTotalQty({ ...row, cells: { 1: cell(0.1), 6: cell(0.2) } })).toBe(
-    0.3,
-  );
-  expect(misaTotalQty({ ...row, cells: {} })).toBeUndefined();
-  expect(misaTotalQty(null)).toBeUndefined();
+it('các mã dùng chung mã Misa đứng cạnh nhau, mã chưa có mã Misa không bị gom', () => {
+  const rows = [
+    ['A', 'M1'],
+    ['B', null],
+    ['C', 'M2'],
+    ['D', 'm1 '],
+    ['E', null],
+    ['F', 'M1'],
+  ].map(([code, misaCode]) => ({ code, misaCode }));
+  expect(gatherByMisaCode(rows).map((r) => r.code)).toEqual([
+    'A',
+    'D',
+    'F',
+    'B',
+    'C',
+    'E',
+  ]);
 });
 
 describe('So tồn POS với tồn Misa', () => {
@@ -172,6 +185,18 @@ describe('So tồn POS với tồn Misa', () => {
     expect(a1.cells[HN]).toEqual({ qty: 3, diff: 0, unpushed: 0 });
     expect(a2.cells).toEqual(a1.cells);
     expect(a1.sharedWith).toEqual(['A2']);
+  });
+
+  it('chênh lệch tổng tính cả chi nhánh không có kho Misa, cả nhóm cùng số', () => {
+    // POS: 6 + 4 + 3 + 99 (chi nhánh 4) = 112, Misa: 11 + 3 = 14.
+    expect(a1.stock).toEqual({ [HCM]: 10, [HN]: 3, 4: 99 });
+    expect(misaTotal(a1)).toEqual({ qty: 14, diff: 98 });
+    expect(a2.stock).toEqual(a1.stock);
+    expect(b.stock).toEqual({ [HCM]: 50 });
+    expect(misaTotal(b)).toEqual({ qty: 50, diff: 0 });
+    expect(misaTotal(comparison.row('Z', 'MZ', 'Gói'))).toBeNull();
+    expect(misaTotal(null)).toBeNull();
+    expect(a1.name).toBe('Hàng A');
   });
 
   it('quy đổi đơn vị trước khi so, chỉ ghi ĐVT Misa khi khác POS', () => {

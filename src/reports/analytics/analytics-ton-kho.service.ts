@@ -14,6 +14,7 @@ import { ACTIVE_LOG } from './analytics-bc-dinh-ki-kho.service';
 import { addDays, todayVn, type IsoDate } from './analytics-period';
 import { AnalyticsPrismaService } from './analytics-prisma.service';
 import {
+  gatherByMisaCode,
   matchesMisaCompare,
   misaTotals,
   MisaComparison,
@@ -308,9 +309,11 @@ export class AnalyticsTonKhoService {
         shown.add(r);
       }
     }
-    const rows = all.filter(
-      (r) =>
-        shown.has(r) && (!comparison || matchesMisaCompare(r.misa, q.misa)),
+    const rows = gatherByMisaCode(
+      all.filter(
+        (r) =>
+          shown.has(r) && (!comparison || matchesMisaCompare(r.misa, q.misa)),
+      ),
     );
     const totals: TonKhoReport['totals'] = { stock: {}, total: 0 };
     for (const r of rows) {
@@ -373,7 +376,10 @@ export class AnalyticsTonKhoService {
       q.hasMisaCode;
     const branchIds = branches.map((b) => b.id);
     const [all, unpushed, items] = await Promise.all([
-      filtered ? this.stockRows({ hasMisaCode: 'yes', branchIds }, date) : raw,
+      // Lấy mọi chi nhánh đang xem, vì chênh lệch tổng tính cả nơi không có kho Misa.
+      filtered
+        ? this.stockRows({ hasMisaCode: 'yes', branchIds: q.branchIds }, date)
+        : raw,
       this.qr<
         { code: string; misa_code: string; branch_id: number; qty: number }[]
       >(Prisma.sql`
