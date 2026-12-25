@@ -45,31 +45,27 @@ describe('analyzeFuel', () => {
     expect(metrics.get(4)?.odoCheck).toBeNull();
   });
 
-  it('km trong kỳ = ODO phiếu − ODO lần đổ trước; lít, tiền của chính phiếu ÷ km đó', () => {
+  it('lấy số lít, số tiền của chính phiếu ÷ km tới lần đổ kế tiếp', () => {
     const metrics = computeFuelMetrics(rows, new Map());
 
-    // 19/10: 59,352 − 59,170 = 182 km, 7.4 L, 200k.
-    expect(metrics.get(3)?.kmInPeriod).toBe(182);
-    expect(metrics.get(3)?.litersPer100Km).toBeCloseTo(4.07, 2);
-    expect(metrics.get(3)?.costPerKm).toBe(1099);
-    // 20/10: 59,437 − 59,352 = 85 km.
-    expect(metrics.get(4)?.kmInPeriod).toBe(85);
-    expect(metrics.get(4)?.litersPer100Km).toBeCloseTo(21.76, 2);
+    // 16/10: 18.5 L, chạy 59,170 → 59,352 = 182 km.
+    expect(metrics.get(2)?.kmInPeriod).toBe(182);
+    expect(metrics.get(2)?.litersPer100Km).toBeCloseTo(10.16, 2);
+    // 19/10 chỉ đổ 200k: 7.4 L chạy 85 km tới lần sau, vẫn ra số hợp lý.
+    expect(metrics.get(3)?.kmInPeriod).toBe(85);
+    expect(metrics.get(3)?.litersPer100Km).toBeCloseTo(8.71, 2);
+    expect(metrics.get(3)?.costPerKm).toBe(2353);
+    expect(metrics.get(4)?.litersPer100Km).toBeCloseTo(8.81, 2);
   });
 
-  it('phiếu đầu tiên chưa có lần đổ trước; phiếu mới nhất có kết quả ngay', () => {
-    const metrics = computeFuelMetrics(rows, new Map());
-    const first = metrics.get(2);
+  it('phiếu mới nhất chờ lần đổ sau mới có kết quả', () => {
+    const last = computeFuelMetrics(rows, new Map()).get(5);
 
-    expect(first?.prevOdo).toBeNull();
-    expect(first?.nextOdo).toBe(59352);
-    expect(first?.kmInPeriod).toBeNull();
-    expect(first?.litersPer100Km).toBeNull();
-    expect(first?.consumptionCheck).toBeNull();
-
-    expect(metrics.get(5)?.nextOdo).toBeNull();
-    expect(metrics.get(5)?.kmInPeriod).toBe(210);
-    expect(metrics.get(5)?.litersPer100Km).toBeCloseTo(11.9, 2);
+    expect(last?.prevOdo).toBe(59437);
+    expect(last?.nextOdo).toBeNull();
+    expect(last?.kmInPeriod).toBeNull();
+    expect(last?.litersPer100Km).toBeNull();
+    expect(last?.consumptionCheck).toBeNull();
   });
 
   const normOf = (fuelNorm: number) =>
@@ -79,21 +75,22 @@ describe('analyzeFuel', () => {
     );
 
   it('so L/100km của từng phiếu với định mức của xe, cho phép lệch ±1', () => {
-    // Từng phiếu: 19/10 = 4.07, 20/10 = 21.76, 23/10 = 11.9.
-    const metrics = normOf(11);
+    // Từng phiếu: 16/10 = 10.16, 19/10 = 8.71, 20/10 = 8.81.
+    const metrics = normOf(9);
 
-    expect(metrics.get(3)?.consumptionCheck).toBe('ABNORMAL'); // thấp quá
-    expect(metrics.get(4)?.consumptionCheck).toBe('ABNORMAL'); // cao quá
-    expect(metrics.get(5)?.consumptionCheck).toBe('NORMAL');
-    expect(metrics.get(5)?.norm).toBe(11);
+    expect(metrics.get(2)?.consumptionCheck).toBe('ABNORMAL'); // cao quá
+    expect(metrics.get(3)?.consumptionCheck).toBe('NORMAL');
+    expect(metrics.get(4)?.consumptionCheck).toBe('NORMAL');
+    expect(metrics.get(4)?.norm).toBe(9);
+    expect(normOf(10).get(3)?.consumptionCheck).toBe('ABNORMAL'); // thấp quá
   });
 
   it('lệch đúng 1.00 L/100km (sau khi làm tròn) vẫn bình thường', () => {
-    // 23/10 = 11.9.
-    expect(normOf(10.9).get(5)?.consumptionCheck).toBe('NORMAL');
-    expect(normOf(12.9).get(5)?.consumptionCheck).toBe('NORMAL');
-    expect(normOf(10.89).get(5)?.consumptionCheck).toBe('ABNORMAL');
-    expect(normOf(12.91).get(5)?.consumptionCheck).toBe('ABNORMAL');
+    // 20/10 = 8.81.
+    expect(normOf(7.81).get(4)?.consumptionCheck).toBe('NORMAL');
+    expect(normOf(9.81).get(4)?.consumptionCheck).toBe('NORMAL');
+    expect(normOf(7.8).get(4)?.consumptionCheck).toBe('ABNORMAL');
+    expect(normOf(9.82).get(4)?.consumptionCheck).toBe('ABNORMAL');
   });
 
   it('không kết luận định mức khi xe chưa đặt định mức', () => {
@@ -104,22 +101,22 @@ describe('analyzeFuel', () => {
   });
 
   it('kiểm tra đ/km của từng phiếu khi xe đã đặt ngưỡng', () => {
-    // 23/10: 630,000 ÷ 210 km = 3,000 đ/km.
+    // 20/10: 500,000 ÷ 210 km = 2,381 đ/km.
     const within = computeFuelMetrics(
       rows,
-      new Map([[9, { min: 2000, max: 4000 }]]),
-    ).get(5);
+      new Map([[9, { min: 2000, max: 3000 }]]),
+    ).get(4);
     const outside = computeFuelMetrics(
       rows,
-      new Map([[9, { min: 3500, max: 4000 }]]),
-    ).get(5);
+      new Map([[9, { min: 2500, max: 3000 }]]),
+    ).get(4);
 
-    expect(within?.costPerKm).toBe(3000);
+    expect(within?.costPerKm).toBe(2381);
     expect(within?.costCheck).toBe('NORMAL');
     expect(outside?.costCheck).toBe('ABNORMAL');
   });
 
-  it('km trong kỳ quá xa thì gắn cờ JUMP và không tính tiêu hao cho kỳ đó', () => {
+  it('km tới lần sau quá xa thì gắn cờ JUMP và không tính tiêu hao cho kỳ đó', () => {
     const metrics = computeFuelMetrics(
       [
         fill(11, '2026-10-01', 1000, 20, 500000),
@@ -129,11 +126,11 @@ describe('analyzeFuel', () => {
       new Map(),
     );
 
+    expect(metrics.get(11)?.odoCheck).toBe('JUMP');
+    expect(metrics.get(11)?.kmInPeriod).toBe(2500);
     expect(metrics.get(11)?.litersPer100Km).toBeNull();
-    expect(metrics.get(12)?.odoCheck).toBe('JUMP');
-    expect(metrics.get(12)?.kmInPeriod).toBe(2500);
-    expect(metrics.get(12)?.litersPer100Km).toBeNull();
-    expect(metrics.get(13)?.litersPer100Km).toBeCloseTo(10, 6);
+    expect(metrics.get(12)?.litersPer100Km).toBeCloseTo(6.67, 2);
+    expect(metrics.get(13)?.litersPer100Km).toBeNull();
   });
 
   it('gộp các phiếu cùng ODO thành một lần đổ', () => {
@@ -147,8 +144,8 @@ describe('analyzeFuel', () => {
       new Map(),
     );
 
-    expect(metrics.get(24)?.litersPer100Km).toBeCloseTo(7.5, 6);
-    // 10 + 12 L, 250k + 300k cho 200 km từ lần đổ trước.
+    expect(metrics.get(21)?.litersPer100Km).toBeCloseTo(10, 6);
+    // 10 + 12 L, 250k + 300k cho 200 km tới lần sau.
     expect(metrics.get(22)?.litersPer100Km).toBeCloseTo(11, 6);
     expect(metrics.get(23)?.costPerKm).toBe(2750);
   });
@@ -170,31 +167,31 @@ describe('analyzeFuel', () => {
   });
 
   it('L/100km thực tế của xe = tổng lít ÷ tổng km các lần đổ trong 2 tháng gần nhất', () => {
-    // Tới 25/11: từ 25/09 → kỳ 19/10, 20/10, 23/10 (16/10 chưa có lần trước).
+    // Tới 25/11: từ 25/09 → kỳ 16/10, 19/10, 20/10 (23/10 chưa có lần sau).
     const all = analyzeFuel(
       rows,
       new Map(),
       new Date('2026-11-25T12:00:00+07:00'),
     ).vehicles;
-    // (7.4 + 18.5 + 24.99) ÷ (182 + 85 + 210) × 100.
+    // (18.5 + 7.4 + 18.5) ÷ (182 + 85 + 210) × 100.
     expect(all.get(9)).toEqual({
-      litersPer100Km: 10.67,
+      litersPer100Km: 9.31,
       samples: 3,
       km: 477,
-      liters: 50.89,
+      liters: 44.4,
     });
 
-    // Tới 20/12: từ 20/10 → chỉ kỳ 20/10, 23/10: (18.5 + 24.99) ÷ (85 + 210).
+    // Tới 19/12: từ 19/10 → chỉ kỳ 19/10, 20/10: (7.4 + 18.5) ÷ (85 + 210).
     const recent = analyzeFuel(
       rows,
       new Map(),
-      new Date('2026-12-20T00:00:00+07:00'),
+      new Date('2026-12-19T00:00:00+07:00'),
     ).vehicles;
     expect(recent.get(9)).toEqual({
-      litersPer100Km: 14.74,
+      litersPer100Km: 8.78,
       samples: 2,
       km: 295,
-      liters: 43.49,
+      liters: 25.9,
     });
 
     // Không có lần đổ nào trong 2 tháng → không có số.

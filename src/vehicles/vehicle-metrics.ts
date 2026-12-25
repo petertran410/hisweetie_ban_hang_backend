@@ -27,11 +27,11 @@ export interface FuelMetrics {
   prevOdo: number | null;
   /** ODO của lần đổ kế tiếp theo ngày (bỏ qua phiếu ODO lệch thứ tự). */
   nextOdo: number | null;
-  /** Km trong kỳ: ODO lần đổ này − ODO lần đổ liền trước. */
+  /** Km từ lần đổ này tới lần đổ kế tiếp (quãng đường chạy bằng xăng vừa đổ). */
   kmInPeriod: number | null;
-  /** Số tiền của lần đổ này ÷ km trong kỳ. */
+  /** Số tiền của lần đổ này ÷ km tới lần đổ kế tiếp. */
   costPerKm: number | null;
-  /** Số lít của lần đổ này ÷ km trong kỳ × 100. */
+  /** Số lít của lần đổ này ÷ km tới lần đổ kế tiếp × 100. */
   litersPer100Km: number | null;
   /** Định mức L/100km của xe (cho phép lệch ±FUEL_NORM_TOLERANCE); null khi chưa đặt. */
   norm: number | null;
@@ -46,7 +46,7 @@ export interface ConsumptionStats {
   litersPer100Km: number | null;
   /** Số lần đổ đã dùng để tính. */
   samples: number;
-  /** Tổng km của các lần đổ đó (mỗi lần: km từ lần đổ liền trước). */
+  /** Tổng km của các lần đổ đó (mỗi lần: km tới lần đổ kế tiếp). */
   km: number;
   /** Tổng lít của các lần đổ đó. */
   liters: number;
@@ -91,7 +91,7 @@ interface FillEvent {
   rows: FuelRow[];
 }
 
-/** Một cặp (số lít của lần đổ, km trong kỳ của lần đổ đó) và ngày đổ. */
+/** Một cặp (số lít của lần đổ, km tới lần đổ kế tiếp) và ngày đổ. */
 interface Segment {
   km: number;
   value: number;
@@ -150,13 +150,14 @@ const emptyMetrics = (norm: number | null): FuelMetrics => ({
 });
 
 /**
- * Tiêu hao xăng theo từng xe, xét theo ngày đổ:
+ * Tiêu hao xăng theo từng xe, xét theo ngày đổ. Tài xế đổ theo số tiền khi gần
+ * hết xăng (không đổ đầy bình), nên xăng đổ ở một lần dùng cho quãng đường tới
+ * lần đổ kế tiếp:
  * - Lần đổ trước / kế tiếp = phiếu liền trước / liền sau theo ngày (không theo
  *   ODO). Phiếu có ODO lệch thứ tự bị gắn cờ BACKWARD và bỏ qua.
- * - Km trong kỳ của một phiếu = ODO phiếu đó − ODO lần đổ liền trước. L/100km,
- *   đ/km = số lít, số tiền của chính phiếu ÷ km trong kỳ; phiếu đầu tiên chưa
- *   có lần đổ trước nên không có kết quả. Km trong kỳ vượt
- *   FUEL_MAX_KM_BETWEEN_FILLS thì gắn cờ JUMP, không tính.
+ * - L/100km, đ/km của một phiếu = số lít, số tiền của chính phiếu ÷ km từ phiếu
+ *   đó tới lần đổ kế tiếp; phiếu mới nhất chờ lần đổ sau mới có kết quả. Km tới
+ *   lần sau vượt FUEL_MAX_KM_BETWEEN_FILLS thì gắn cờ JUMP, không tính.
  * - Kiểm tra định mức: L/100km của từng phiếu so với định mức của xe
  *   (`fuelNorm`), lệch quá ±FUEL_NORM_TOLERANCE (cao hơn hoặc thấp hơn) là bất
  *   thường. Xe chưa đặt định mức thì không kết luận. đ/km của từng phiếu so với
@@ -236,7 +237,7 @@ export function analyzeFuel(
     events.forEach((event, index) => {
       const prev = index > 0 ? events[index - 1] : null;
       const next = index < events.length - 1 ? events[index + 1] : null;
-      const km = prev ? event.odo - prev.odo : null;
+      const km = next ? next.odo - event.odo : null;
       const jump = km !== null && km > FUEL_MAX_KM_BETWEEN_FILLS;
       const usable = km !== null && km > 0 && !jump;
       const hasLiters = usable && event.liters !== null;
