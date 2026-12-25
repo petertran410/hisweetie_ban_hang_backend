@@ -56,7 +56,7 @@ export const VEHICLE_CHECK = {
 export const VEHICLE_ODO_CHECK = {
   /** ODO lệch thứ tự: cao hơn các lần đổ sau hoặc thấp hơn các lần đổ trước. */
   BACKWARD: 'BACKWARD',
-  /** Km tới lần đổ kế tiếp vượt FUEL_MAX_KM_BETWEEN_FILLS (ODO sai hoặc thiếu phiếu). */
+  /** Km trong kỳ vượt FUEL_MAX_KM_BETWEEN_FILLS (ODO sai hoặc thiếu phiếu). */
   JUMP: 'JUMP',
 } as const;
 

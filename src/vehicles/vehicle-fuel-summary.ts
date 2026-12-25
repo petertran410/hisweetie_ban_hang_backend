@@ -35,7 +35,7 @@ export interface FuelSummaryRow {
   isActive: boolean;
   /** Định mức đang cài cho xe (L/100km). */
   fuelNorm: number | null;
-  /** Tổng km đã đi trong kỳ (mỗi lần đổ: km tới lần đổ kế tiếp). */
+  /** Tổng km đã đi trong kỳ (mỗi lần đổ: km từ lần đổ liền trước). */
   km: number | null;
   /** Tổng lít của các lần đổ đã tính km (lít ÷ km = L/100km thực tế). */
   liters: number | null;
@@ -98,8 +98,8 @@ const typeOrder = (type: string) => {
  * theo kho.
  * - Kỳ = FUEL_RECENT_MONTHS tháng gần nhất tới `now` (cùng kỳ với "L/100km
  *   thực tế" trong Danh sách xe, nên hai nơi ra cùng một số).
- * - Km, lít, L/100km lấy từ `analyzeFuel`: chỉ các lần đổ đã biết km tới lần
- *   đổ kế tiếp (không tính lần đổ mới nhất, phiếu ODO sai, quãng > 2000 km).
+ * - Km, lít, L/100km lấy từ `analyzeFuel`: chỉ các lần đổ đã biết km trong kỳ
+ *   (không tính lần đổ đầu tiên, phiếu ODO sai, quãng > 2000 km).
  * - Dòng tổng cộng km và lít; L/100km tính lại từ hai tổng đó.
  * Xe ngừng dùng chỉ hiện khi có lần đổ trong kỳ.
  */

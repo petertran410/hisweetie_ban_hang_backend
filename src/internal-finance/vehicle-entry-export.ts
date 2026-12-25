@@ -174,7 +174,9 @@ export function vehicleCheckText(metrics?: FuelMetrics | null) {
   if (consumption) parts.push(`Định mức: ${CHECK_TEXT[consumption]}`);
   if (metrics?.costCheck) parts.push(`đ/km: ${CHECK_TEXT[metrics.costCheck]}`);
   if (parts.length) return parts.join('; ');
-  return metrics?.nextOdo == null ? 'Chờ lần đổ sau' : 'Chưa đủ dữ liệu';
+  return metrics && metrics.prevOdo == null
+    ? 'Chưa có lần đổ trước'
+    : 'Chưa đủ dữ liệu';
 }
 
 /**
