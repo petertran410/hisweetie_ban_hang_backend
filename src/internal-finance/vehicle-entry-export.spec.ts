@@ -70,17 +70,17 @@ describe('vehicleCheckText', () => {
     expect(
       vehicleCheckText(metrics({ norm: null, consumptionCheck: null })),
     ).toBe('Định mức: Chưa đặt');
-    expect(vehicleCheckText(null)).toBe('Chờ lần đổ sau');
+    expect(vehicleCheckText(null)).toBe('Chưa đủ dữ liệu');
     expect(
       vehicleCheckText(
         metrics({
-          nextOdo: null,
+          prevOdo: null,
           kmInPeriod: null,
           litersPer100Km: null,
           consumptionCheck: null,
         }),
       ),
-    ).toBe('Chờ lần đổ sau');
+    ).toBe('Chưa có lần đổ trước');
   });
 });
 

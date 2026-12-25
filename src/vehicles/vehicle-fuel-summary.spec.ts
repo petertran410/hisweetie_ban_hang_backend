@@ -93,11 +93,11 @@ describe('summarizeFuel', () => {
   it('km, lít, L/100km giống "L/100km thực tế" của Danh sách xe', () => {
     expect(row(9)).toMatchObject({
       km: 477,
-      liters: 44.4,
-      litersPer100Km: 9.31,
+      liters: 50.89,
+      litersPer100Km: 10.67,
       samples: 3,
       fuelNorm: 8,
-      // |9.31 − 8| = 1.31 > 1.
+      // |10.67 − 8| = 2.67 > 1.
       consumptionCheck: 'ABNORMAL',
     });
   });
@@ -118,8 +118,8 @@ describe('summarizeFuel', () => {
     expect(summary.groups[0].total).toEqual({
       vehicles: 2,
       km: 477,
-      liters: 44.4,
-      litersPer100Km: 9.31,
+      liters: 50.89,
+      litersPer100Km: 10.67,
     });
     expect(summary.groups[1].total).toEqual({
       vehicles: 2,
@@ -130,8 +130,8 @@ describe('summarizeFuel', () => {
     expect(summary.total).toEqual({
       vehicles: 4,
       km: 477,
-      liters: 44.4,
-      litersPer100Km: 9.31,
+      liters: 50.89,
+      litersPer100Km: 10.67,
     });
   });
 });
