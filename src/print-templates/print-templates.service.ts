@@ -1006,7 +1006,8 @@ export class PrintTemplatesService {
       Ma_QR_Code: trustedHtml(
         `<img src="${escapeHtml(url)}" alt="QR thanh toan" style="width:150px;height:150px;" />`,
       ),
-      Ten_Ngan_Hang_QR: bank.bankName || '',
+      // Tên viết tắt (VCB, MB…), không in tên đầy đủ của ngân hàng
+      Ten_Ngan_Hang_QR: bank.bankCode || bank.bankName || '',
       So_Tai_Khoan_QR: bank.accountNumber || '',
       Chu_Tai_Khoan_QR: bank.accountHolder || '',
     };

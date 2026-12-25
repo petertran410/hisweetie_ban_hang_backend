@@ -475,6 +475,7 @@ describe('PrintTemplatesService', () => {
       expect(url.pathname).toBe('/image/ACB-64508888-qr_only.png');
       expect(url.searchParams.get('accountName')).toBe('EVENT ACCOUNT');
       expect(data.So_Tai_Khoan_QR).toBe('64508888');
+      expect(data.Ten_Ngan_Hang_QR).toBe('ACB');
       expect(data.Chu_Tai_Khoan_QR).toBe('EVENT ACCOUNT');
     });
 
@@ -498,7 +499,7 @@ describe('PrintTemplatesService', () => {
         '/image/VCB-0071000123456-qr_only.png',
       );
       expect(data.Chu_Tai_Khoan_QR).toBe('NGUYEN VAN SU KIEN');
-      expect(data.Ten_Ngan_Hang_QR).toBe('Vietcombank');
+      expect(data.Ten_Ngan_Hang_QR).toBe('VCB');
     });
 
     it('sự kiện không chọn TK → vẫn dùng TK của người bán', async () => {
