@@ -373,6 +373,23 @@ describe('AiComposeService', () => {
     ).rejects.toMatchObject({ status: 429 });
   });
 
+  it('viết lại theo yêu cầu riêng: gửi yêu cầu cho AI thay cho kiểu có sẵn; bỏ trống thì dùng kiểu', async () => {
+    const { service, complete } = make('{"drafts":["Hi"]}');
+    const prompt = () => (complete.mock.calls as any[][]).at(-1)![0].messages[1].content;
+    const base = {
+      mode: 'rewrite' as const,
+      pagePid: 'zlwA',
+      tid: 'zlw1',
+      draft: 'chào chị',
+    };
+    await service.run(actor([]), { ...base, instruction: ' Dịch sang tiếng Anh ' });
+    expect(prompt()).toContain('"""chào chị"""');
+    expect(prompt()).toContain('yêu cầu của nhân viên: """Dịch sang tiếng Anh"""');
+    expect(prompt()).not.toContain('lịch sự, nhẹ nhàng hơn');
+    await service.run(actor([]), { ...base, style: 'short', instruction: '  ' });
+    expect(prompt()).toContain('ngắn gọn hơn, bỏ ý thừa');
+  });
+
   it('Salo2: tài khoản Zalo liên kết POS qua Salo (không phải kênh Smax) dùng tin gửi kèm, không đọc Smax', async () => {
     const { service, smax } = make(
       '{"overview":"Khách hỏi hàng","unanswered":[{"ref":1,"who":"Chị Lan","text":"còn hàng không"}],"needs":[],"todo":[]}',

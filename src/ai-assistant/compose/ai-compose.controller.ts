@@ -139,6 +139,12 @@ export class ComposeDto {
   @IsIn(Object.keys(REWRITE_STYLES))
   style?: RewriteStyle;
 
+  /** Viết lại theo yêu cầu nhân viên tự gõ (thay cho `style`). */
+  @IsOptional()
+  @IsString()
+  @MaxLength(500)
+  instruction?: string;
+
   @IsOptional()
   @IsString()
   @MaxLength(4000)
