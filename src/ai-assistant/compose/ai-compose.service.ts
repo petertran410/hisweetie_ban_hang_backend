@@ -68,6 +68,8 @@ export type ComposeInput = {
   customerId?: number | null;
   draft?: string;
   style?: RewriteStyle;
+  /** Viết lại theo yêu cầu nhân viên tự gõ (thay cho `style`). */
+  instruction?: string;
   /** Khối công nợ POS đã dựng sẵn (nhắc thanh toán): model giữ nguyên số liệu. */
   facts?: string;
   /** Tóm tắt: số tin chưa đọc lúc mở hội thoại (tối đa 120 tin được đọc). */
@@ -331,7 +333,7 @@ export class AiComposeService {
           message: `Soạn tin bằng AI (${input.mode})`,
           metadata: {
             mode: input.mode,
-            style: input.style ?? null,
+            style: input.instruction?.trim() ? 'custom' : (input.style ?? null),
             status,
             model: usage.model,
             tokens: usage.tokens,
@@ -869,10 +871,13 @@ export class AiComposeService {
         break;
       case 'rewrite': {
         const style = REWRITE_STYLES[input.style ?? 'polite'];
+        const instruction = input.instruction?.trim();
         ask.push(
           `Hội thoại gần đây (để hiểu ngữ cảnh):\n${this.transcript(ctx, 8)}`,
           `Tin nhân viên đang soạn:\n"""${input.draft}"""`,
-          `Viết lại tin trên: ${style}. Giữ nguyên thông tin (số, mã, tên sản phẩm, giá). Soạn ${input.style === 'spelling' ? '1 phương án' : '2 phương án'}.`,
+          instruction
+            ? `Viết lại tin trên theo yêu cầu của nhân viên: """${instruction}"""\nYêu cầu này được ưu tiên hơn quy tắc về ngôn ngữ, giọng, xưng hô, độ dài. Giữ nguyên số, mã, tên sản phẩm, giá trong tin, trừ khi yêu cầu nói rõ cần đổi; vẫn không bịa thêm số liệu. Soạn 2 phương án.`
+            : `Viết lại tin trên: ${style}. Giữ nguyên thông tin (số, mã, tên sản phẩm, giá). Soạn ${input.style === 'spelling' ? '1 phương án' : '2 phương án'}.`,
         );
         break;
       }
