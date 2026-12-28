@@ -840,16 +840,16 @@ export class InternalFundLedgerService {
     });
   }
 
-  // Approval tuần bị thu hồi sau khi duyệt: rút lại các bút toán đã tự ghi.
+  // Approval tuần bị thu hồi / xóa sau khi duyệt: rút lại các bút toán đã tự ghi.
   async revertApprovedBatch(
     tx: Prisma.TransactionClient,
     batchId: number,
     approvalRequestId: number,
     userId: number,
     actor?: AuditActor,
+    reason = 'Approval tuần bị thu hồi trên Lark',
   ) {
     const by = actor ?? auditActor.system('LARK', LARK_TRIGGER, userId);
-    const reason = 'Approval tuần bị thu hồi trên Lark';
     return this.withLog(tx, async (log) => {
       const rows = await tx.internalFundTransaction.findMany({
         where: {
