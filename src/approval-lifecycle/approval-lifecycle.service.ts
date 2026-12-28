@@ -89,18 +89,30 @@ function larkDeletedAt(detail: any): Date {
   return larkTime(step?.create_time) ?? new Date();
 }
 
-/**
- * Đơn tạo trên Lark đã duyệt rồi bị admin xóa: xử lý như thu hồi. Đơn duyệt tuần
- * POS tạo không áp dụng.
- */
+/** Đơn đã duyệt mà admin xóa thì hoàn lại: đơn tạo trên Lark, đơn duyệt tuần POS gửi. */
+function undoneWhenDeleted(request: {
+  clientUuid?: string | null;
+  sourceType?: string | null;
+}) {
+  return (
+    isLarkCreated(request.clientUuid) ||
+    request.sourceType === POS_WEEKLY_SOURCE_TYPE
+  );
+}
+
+/** Đơn đã duyệt rồi bị admin xóa trên Lark: xử lý như thu hồi. */
 function isDeletedAfterApproval(
-  current: { status: string; clientUuid?: string | null },
+  current: {
+    status: string;
+    clientUuid?: string | null;
+    sourceType?: string | null;
+  },
   next: ApprovalInstanceStatus,
 ) {
   return (
     next === 'DELETED' &&
     current.status === 'APPROVED' &&
-    isLarkCreated(current.clientUuid)
+    undoneWhenDeleted(current)
   );
 }
 
@@ -109,7 +121,8 @@ function isLarkCreated(clientUuid: string | null | undefined) {
 }
 
 // Đơn duyệt tuần: tạo từ POS hoặc đồng bộ từ Lark khi còn đang chờ duyệt.
-const WEEKLY_SOURCE_TYPES = ['INTERNAL_FINANCE_WEEKLY', 'LARK_IMPORT_WEEKLY'];
+const POS_WEEKLY_SOURCE_TYPE = 'INTERNAL_FINANCE_WEEKLY';
+const WEEKLY_SOURCE_TYPES = [POS_WEEKLY_SOURCE_TYPE, 'LARK_IMPORT_WEEKLY'];
 
 /** Các trường của đơn dùng để ghi lịch sử (thiếu trường nào thì bỏ qua). */
 type ApprovalAuditRow = {
@@ -1485,9 +1498,32 @@ export class ApprovalLifecycleService implements OnApplicationBootstrap {
   }
 
   async recheckApprovedInstances(days: number) {
-    const rows = await this.larkMirror.approvedSince(
-      new Date(Date.now() - days * 86400000),
-    );
+    const since = new Date(Date.now() - days * 86400000);
+    const [larkMade, weekly] = await Promise.all([
+      this.larkMirror.approvedSince(since),
+      this.prisma.approvalRequest.findMany({
+        where: {
+          sourceType: POS_WEEKLY_SOURCE_TYPE,
+          status: 'APPROVED',
+          instanceCode: { not: null },
+          completedAt: { gte: since },
+        },
+        select: {
+          id: true,
+          instanceCode: true,
+          approvalCode: true,
+          status: true,
+        },
+      }),
+    ]);
+    const rows = [
+      ...larkMade,
+      ...weekly.map(({ id, instanceCode, ...request }) => ({
+        ...request,
+        instanceCode: instanceCode!,
+        approvalRequestId: id,
+      })),
+    ];
     const queue = [...rows];
     let deleted = 0;
     let failed = 0;
@@ -1530,9 +1566,9 @@ export class ApprovalLifecycleService implements OnApplicationBootstrap {
     if (!kind) return;
     const request = await this.prisma.approvalRequest.findUnique({
       where: { instanceCode: row.instanceCode },
-      select: { id: true, clientUuid: true },
+      select: { id: true, clientUuid: true, sourceType: true },
     });
-    if (request && !isLarkCreated(request.clientUuid)) return;
+    if (request && !undoneWhenDeleted(request)) return;
     if (request)
       await this.applyLarkStatus(
         request.id,
@@ -1542,6 +1578,8 @@ export class ApprovalLifecycleService implements OnApplicationBootstrap {
         larkDeletedAt(detail),
         detail,
       );
+    // Đơn duyệt tuần: batch, phiếu và quỹ đã xử lý xong ở trên, không có bản sao.
+    if (request && !isLarkCreated(request.clientUuid)) return;
     await this.larkMirror.save({
       instanceCode: row.instanceCode,
       approvalCode: row.approvalCode,
@@ -1802,7 +1840,12 @@ export class ApprovalLifecycleService implements OnApplicationBootstrap {
   ) {
     const hint = await this.prisma.approvalRequest.findUnique({
       where: { id: requestId },
-      select: { status: true, lastEventAt: true, clientUuid: true },
+      select: {
+        status: true,
+        lastEventAt: true,
+        clientUuid: true,
+        sourceType: true,
+      },
     });
     if (!hint) return;
     if (
@@ -2158,7 +2201,10 @@ export class ApprovalLifecycleService implements OnApplicationBootstrap {
                 entityCode: batch.code ?? null,
                 branchId: batch.branchId,
                 actor,
-                params: { batchCode },
+                params: {
+                  batchCode,
+                  closedLabel: status === 'DELETED' ? 'xóa' : 'thu hồi',
+                },
                 changes,
                 metadata: { ...auditMeta, statusBefore: batch.status },
               }
@@ -2217,6 +2263,7 @@ export class ApprovalLifecycleService implements OnApplicationBootstrap {
             request.id,
             batch.createdBy,
             actor,
+            status === 'DELETED' ? 'Approval tuần bị xóa trên Lark' : undefined,
           );
           // Phiếu vừa bỏ Đã chi cũng về trạng thái của đơn.
           const revertedWhere = {

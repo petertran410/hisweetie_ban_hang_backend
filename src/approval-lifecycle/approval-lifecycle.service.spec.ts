@@ -739,7 +739,105 @@ describe('ApprovalLifecycleService', () => {
       7,
       9,
       larkActor(),
+      undefined,
     );
+  });
+
+  describe('POS weekly approval deleted on Lark after approval', () => {
+    function approvedWeek() {
+      const request: any = {
+        id: 7,
+        kind: 'EXPENSE_HN',
+        approvalCode: 'E759B9DB-B8EA-4DC6-B309-2E162D94EEF3',
+        instanceCode: 'instance-7',
+        clientUuid: 'INTERNAL_FINANCE_WEEK:4',
+        status: 'APPROVED',
+        lastEventAt: new Date(1790440000000),
+        sourceType: 'INTERNAL_FINANCE_WEEKLY',
+        sourceId: 4,
+        branchId: 6,
+        createdById: 9,
+      };
+      const f = createService({
+        approvalRequest: {
+          findUnique: jest.fn(async () => request),
+          findMany: jest.fn(async () =>
+            request.status === 'APPROVED' ? [request] : [],
+          ),
+          update: jest.fn(async ({ data }: any) =>
+            Object.assign(request, data),
+          ),
+        },
+      });
+      const batch: any = { branchId: 6, createdBy: 9, status: 'APPROVED' };
+      (f.prisma as any).internalFinanceWeeklyBatch = {
+        findUnique: jest.fn(async () => ({ ...batch })),
+        update: jest.fn(async ({ data }: any) => Object.assign(batch, data)),
+      };
+      (f.prisma as any).internalFinanceEntry = {
+        findMany: jest.fn().mockResolvedValue([]),
+        updateMany: jest.fn(),
+      };
+      const revert = ((f.fundLedger as any).revertApprovedBatch = jest.fn());
+      f.larkClient.approval.v4.instance.get.mockResolvedValue({
+        code: 0,
+        data: {
+          status: 'DELETED',
+          timeline: [{ type: 'DELETE', create_time: '1790450000000' }],
+        },
+      });
+      return { ...f, request, batch, revert };
+    }
+
+    it('undoes the week once when the recheck finds it deleted', async () => {
+      const f = approvedWeek();
+      expect(await f.service.recheckApprovedInstances(7)).toMatchObject({
+        checked: 1,
+        deleted: 1,
+        failed: 0,
+      });
+      await f.service.recheckApprovedInstances(7);
+      expect(f.request.status).toBe('DELETED');
+      expect(f.batch.status).toBe('REJECTED');
+      expect(f.revert).toHaveBeenCalledTimes(1);
+      expect(f.revert).toHaveBeenCalledWith(
+        f.prisma,
+        4,
+        7,
+        9,
+        expect.objectContaining({ kind: 'CRON' }),
+        'Approval tuần bị xóa trên Lark',
+      );
+      // Không tạo bản sao đơn Lark cho đơn POS gửi.
+      expect(f.larkMirror.save).not.toHaveBeenCalled();
+      expect(f.larkMirror.ensureEntry).not.toHaveBeenCalled();
+      expect(
+        auditRows(f.prisma).find(
+          (row) => row.actionCode === 'FIN_BATCH_LARK_REVERT',
+        ).message,
+      ).toContain('bị xóa sau khi duyệt');
+    });
+
+    it('undoes the week when Lark does send a DELETED webhook', async () => {
+      const f = approvedWeek();
+      await f.service.handleInstanceEvent({
+        approval_code: f.request.approvalCode,
+        instance_code: 'instance-7',
+        status: 'DELETED',
+        instance_operate_time: '1790450000000',
+      });
+      expect(f.request.status).toBe('DELETED');
+      expect(f.revert).toHaveBeenCalledTimes(1);
+    });
+
+    it('leaves an already cancelled batch alone', async () => {
+      const f = approvedWeek();
+      f.batch.status = 'CANCELLED';
+      await f.service.recheckApprovedInstances(7);
+      expect(f.request.status).toBe('DELETED');
+      expect(f.batch.status).toBe('CANCELLED');
+      expect(f.revert).not.toHaveBeenCalled();
+    });
   });
 
   it('cancels the weekly batch (keeping it) when Lark rejects the approval', async () => {
@@ -1822,6 +1920,8 @@ describe('ApprovalLifecycleService', () => {
                     row.instanceCode === where.instanceCode),
               ) || null,
           ),
+          // Đơn duyệt tuần POS gửi: các test này không có.
+          findMany: jest.fn().mockResolvedValue([]),
           create: jest.fn(async ({ data }: any) => {
             const row = { id: 50, lastEventAt: null, ...data };
             requests.push(row);
@@ -1979,10 +2079,10 @@ describe('ApprovalLifecycleService', () => {
         expect(f.larkMirror.ensureEntry).toHaveBeenCalledTimes(1);
       });
 
-      it('accepts a DELETED webhook after approval only for Lark-made orders', async () => {
+      it('accepts a DELETED webhook after approval only for orders POS can undo', async () => {
         for (const [clientUuid, status] of [
           ['LARK:D2688DAB', 'DELETED'],
-          ['INTERNAL_FINANCE_WEEK:4', 'APPROVED'],
+          ['pos-made-order', 'APPROVED'],
         ]) {
           const f = voucherService([]);
           f.requests.push(approvedRequest({ clientUuid }));

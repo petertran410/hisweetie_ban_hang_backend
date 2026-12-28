@@ -209,7 +209,7 @@ export const FINANCE_AUDIT_CATALOG = {
     entityType: BATCH,
     severity: 'critical',
     actionType: 'PUT',
-    template: 'Lark: Approval tuần {batchCode} bị thu hồi sau khi duyệt',
+    template: 'Lark: Approval tuần {batchCode} bị {closedLabel} sau khi duyệt',
   },
 
   // Quỹ nội bộ
