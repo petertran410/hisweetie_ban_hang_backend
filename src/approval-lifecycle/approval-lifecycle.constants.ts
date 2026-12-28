@@ -224,6 +224,9 @@ export const PAYMENT_VOUCHER = {
     cashAmount: 'widget17643300136400001',
     description: 'widget17321750170610001',
     paymentDate: 'widget17321750020230001',
+    vehicleHn: 'widget17984377804670001',
+    vehicleSg: 'widget17984380944790001',
+    vehicleOdo: 'widget17984381514270001',
   },
   // Theo chữ của lựa chọn "Nguồn Tiền Mặt"; nguồn khác (CHDT, không chi tiền mặt) bỏ qua.
   cashSourceBranches: {
@@ -240,6 +243,9 @@ export const PAYMENT_VOUCHER = {
     supplier: 'ncu',
     transferAmount: 'so tien chuyen khoan',
     paymentDate: 'ngay chi tien',
+    vehicleHn: 'xe ha noi',
+    vehicleSg: 'xe sai gon',
+    vehicleOdo: 'odo hien tai',
   },
 } as const;
 
@@ -305,6 +311,60 @@ export function readPaymentVoucherDetails(
     totalAmount: number(byId(ids.amount)),
     cashAmount: cash?.amount ?? number(byId(ids.cashAmount)),
     transferAmount: number(byName(names.transferAmount)),
+  };
+}
+
+/** Đơn PHIẾU CHI sửa chữa xe kho: thành phiếu Chăm sóc xe của xe được chọn. */
+export interface VehicleRepairVoucher {
+  /** Kho của xe (theo phòng ban), không phải quỹ chi tiền mặt. */
+  branchId: number;
+  vehicleLabel: string;
+  odo: number | null;
+}
+
+const VEHICLE_REPAIR = {
+  expenseType: 'chi phi kho',
+  expenseItem: normalizeLabel('Sửa chữa, bảo dưỡng; oto xe máy'),
+  departments: {
+    'kho ha noi': { branchId: 6, field: 'vehicleHn' },
+    'kho sai gon': { branchId: 1, field: 'vehicleSg' },
+  } as Record<
+    string,
+    { branchId: number; field: 'vehicleHn' | 'vehicleSg' } | undefined
+  >,
+};
+
+/**
+ * Đọc phần sửa chữa xe của đơn PHIẾU CHI; null nếu đơn không phải chi phí kho
+ * mục sửa chữa xe của Kho HN / Kho SG, hoặc chưa chọn xe của kho đó.
+ */
+export function readVehicleRepairVoucher(
+  form: ApprovalFormItem[],
+): VehicleRepairVoucher | null {
+  const details = readPaymentVoucherDetails(form);
+  const warehouse =
+    VEHICLE_REPAIR.departments[normalizeLabel(details.department)];
+  if (
+    !warehouse ||
+    normalizeLabel(details.expenseType) !== VEHICLE_REPAIR.expenseType ||
+    normalizeLabel(details.expenseItem) !== VEHICLE_REPAIR.expenseItem
+  )
+    return null;
+  const field = (key: 'vehicleHn' | 'vehicleSg' | 'vehicleOdo') =>
+    formItemText(
+      form.find((item) => item.id === PAYMENT_VOUCHER.fieldIds[key]) ||
+        form.find(
+          (item) =>
+            normalizeLabel(item.name) === PAYMENT_VOUCHER.detailFieldNames[key],
+        ),
+    );
+  const vehicleLabel = field(warehouse.field);
+  if (!vehicleLabel) return null;
+  const odo = Number(field('vehicleOdo') ?? NaN);
+  return {
+    branchId: warehouse.branchId,
+    vehicleLabel,
+    odo: Number.isFinite(odo) && odo > 0 ? odo : null,
   };
 }
 

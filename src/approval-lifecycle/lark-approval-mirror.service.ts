@@ -1,6 +1,6 @@
 import { Inject, Injectable, Logger } from '@nestjs/common';
 import * as lark from '@larksuiteoapi/node-sdk';
-import { Prisma } from '@prisma/client';
+import { Prisma, type InternalFinanceEntry } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { LARK_CLIENT } from '../lark-sync/lark-client.provider';
 import { InternalFundLedgerService } from '../internal-fund/internal-fund-ledger.service';
@@ -11,14 +11,19 @@ import {
   INTERNAL_FINANCE_STATUS,
   INTERNAL_FINANCE_SUBCATEGORY,
   LARK_APPROVAL_SOURCE_TYPE,
+  WAREHOUSE_EXPENSE_ITEM,
 } from '../internal-finance/internal-finance.constants';
+import { VEHICLE_SERVICE } from '../vehicles/vehicles.constants';
 import {
   larkFundCutoff,
+  normalizeLabel,
   readPaymentVoucherDetails,
+  readVehicleRepairVoucher,
   summarizeLarkInstance,
   type ApprovalFormItem,
   type LarkFormKind,
   type LarkInstanceSummary,
+  type VehicleRepairVoucher,
 } from './approval-lifecycle.constants';
 import {
   FINANCE_AUDIT_ENTITY,
@@ -35,6 +40,8 @@ import {
 /** Lý do Đã chi / Đã thu của phiếu sinh từ đơn Lark đã duyệt. */
 export const LARK_APPROVED_REASON = 'Đã duyệt trên Lark Approval';
 export const LARK_REVOKED_REASON = 'Đơn bị thu hồi trên Lark Approval';
+
+const CLOSED_STATUSES = ['REVERTED', 'REJECTED', 'CANCELED', 'DELETED'];
 
 const DAY = 86400000;
 
@@ -322,15 +329,24 @@ export class LarkApprovalMirrorService {
       formKind: mirror.formKind,
     };
 
+    const form = voucherForm(request.formSnapshot, mirror.detailSnapshot);
+    // Sửa chữa xe: phiếu nằm ở kho của xe, tiền vẫn trừ ở quỹ đã chọn.
+    const repair =
+      mirror.formKind === 'PHIEU_CHI'
+        ? readVehicleRepairVoucher(
+            latestForm(request.formSnapshot, mirror.detailSnapshot),
+          )
+        : null;
+
     return this.prisma.$transaction(async (tx) => {
-      await this.fundLedger.lock(tx, [branchId]);
+      await this.fundLedger.lock(tx, [
+        ...new Set([branchId, repair?.branchId ?? branchId]),
+      ]);
       const existing = await tx.internalFinanceEntry.findUnique({
         where: { sourceKey },
       });
 
-      if (
-        ['REVERTED', 'REJECTED', 'CANCELED', 'DELETED'].includes(request.status)
-      ) {
+      if (CLOSED_STATUSES.includes(request.status)) {
         // PHIẾU CHI / PHIẾU CHI KHO đã hủy dòng quỹ khi thu hồi; PHIẾU THU thì chưa.
         const fundKey = fundSourceKey(request.sourceType, request.id);
         const fundRow =
@@ -347,67 +363,10 @@ export class LarkApprovalMirrorService {
             LARK_REVOKED_REASON,
             by,
           );
-        if (!existing || existing.status === INTERNAL_FINANCE_STATUS.CANCELLED)
-          return existing;
-        // Chụp dòng trước khi hủy để ghi lịch sử.
-        const before = { ...existing };
-        const cancelled = await tx.internalFinanceEntry.update({
-          where: { id: existing.id },
-          data: {
-            status: INTERNAL_FINANCE_STATUS.CANCELLED,
-            cancelReason: LARK_REVOKED_REASON,
-            cancelledAt: new Date(),
-            cancelledBy: request.createdById,
-            cashIssued: false,
-          },
+        return this.cancelEntry(tx, existing, request.createdById, by, {
+          ...auditMeta,
+          fundTransactionId: fundRow?.id ?? null,
         });
-        const issuedLabel =
-          before.direction === 'RECEIPT' ? 'Đã thu' : 'Đã chi';
-        await this.financeAudit.write(tx, {
-          action: 'FIN_ENTRY_CANCEL',
-          entityType: FINANCE_AUDIT_ENTITY.ENTRY,
-          entityId: before.id,
-          entityCode: before.code,
-          branchId: before.branchId,
-          actor: by,
-          params: {
-            kindLabel: entryKindLabel(before.category),
-            code: before.code,
-            reasonSuffix: reasonSuffix(LARK_REVOKED_REASON),
-          },
-          changes: [
-            ...this.financeAudit.diff(
-              FINANCE_AUDIT_ENTITY.ENTRY,
-              before,
-              { ...before, ...cancelled },
-              ['status', 'cancelReason'],
-            ),
-            ...(before.cashIssued
-              ? [
-                  {
-                    field: 'cashIssued',
-                    label: issuedLabel,
-                    from: 'Có',
-                    to: 'Không',
-                    type: 'field_changed' as const,
-                    detail: { from: true, to: false },
-                  },
-                ]
-              : []),
-          ],
-          snapshot: {
-            lines: entryAuditLines(before),
-            cashIssuedAt: before.cashIssuedAt,
-            cashIssuedBy: before.cashIssuedBy,
-            cashIssuedReason: before.cashIssuedReason,
-          },
-          metadata: {
-            ...auditMeta,
-            statusBefore: before.status,
-            fundTransactionId: fundRow?.id ?? null,
-          },
-        });
-        return cancelled;
       }
       if (request.status !== 'APPROVED') return existing;
 
@@ -444,11 +403,19 @@ export class LarkApprovalMirrorService {
         const direction = mirror.direction!;
         const isReceipt = direction === 'RECEIPT';
         const salaryAdvance = mirror.formKind === 'TAM_UNG_LUONG';
-        const category = salaryAdvance
-          ? INTERNAL_FINANCE_CATEGORY.SALARY_ADVANCE
-          : isReceipt
-            ? INTERNAL_FINANCE_CATEGORY.CASH_FUND_RECEIPT
-            : INTERNAL_FINANCE_CATEGORY.CASH_FUND_EXPENSE;
+        const care = repair
+          ? await this.vehicleCareData(tx, repair, mirror)
+          : null;
+        const entryBranchId = care?.data.branchId ?? branchId;
+        // Phiếu xe ghi tổng tiền của đơn; quỹ chỉ trừ phần tiền mặt.
+        const entryAmount = care ? (mirror.amount ?? amount) : amount;
+        const category = care
+          ? care.data.category
+          : salaryAdvance
+            ? INTERNAL_FINANCE_CATEGORY.SALARY_ADVANCE
+            : isReceipt
+              ? INTERNAL_FINANCE_CATEGORY.CASH_FUND_RECEIPT
+              : INTERNAL_FINANCE_CATEGORY.CASH_FUND_EXPENSE;
         const posInfo = (
           mirror.detailSnapshot as {
             posInfo?: {
@@ -462,16 +429,14 @@ export class LarkApprovalMirrorService {
         const code = await this.codeService.nextCode(tx, {
           direction,
           category,
-          branchId,
+          branchId: entryBranchId,
           occurredAt,
         });
         // PHIẾU CHI: giữ khoản mục, phòng ban, phương thức, tổng tiền / tiền
         // mặt / chuyển khoản để hiện trên phiếu (không lưu mã Lark).
         const details =
           mirror.formKind === 'PHIEU_CHI'
-            ? readPaymentVoucherDetails(
-                voucherForm(request.formSnapshot, mirror.detailSnapshot),
-              )
+            ? readPaymentVoucherDetails(form)
             : null;
         entry = await tx.internalFinanceEntry.create({
           data: {
@@ -481,8 +446,8 @@ export class LarkApprovalMirrorService {
             ...(salaryAdvance
               ? { subCategory: INTERNAL_FINANCE_SUBCATEGORY.SALARY_ADVANCE }
               : {}),
-            branchId,
-            amount,
+            branchId: entryBranchId,
+            amount: entryAmount,
             occurredAt,
             sourceType: LARK_APPROVAL_SOURCE_TYPE,
             sourceId: String(request.id),
@@ -499,10 +464,12 @@ export class LarkApprovalMirrorService {
                     department: posInfo?.departmentName,
                   })
                 : {}),
+              ...(care?.snapshot ?? {}),
               ...(ledgerRecorded ? { larkLedgerRecorded: true } : {}),
             },
             expenseItem: details?.expenseItem ?? undefined,
             description: mirror.description,
+            ...(care?.data ?? {}),
             evidenceStatus: INTERNAL_FINANCE_EVIDENCE_STATUS.COMPLETE,
             requiresEvidence: false,
             status: INTERNAL_FINANCE_STATUS.POSTED,
@@ -521,12 +488,12 @@ export class LarkApprovalMirrorService {
           entityType: FINANCE_AUDIT_ENTITY.ENTRY,
           entityId: entry.id,
           entityCode: entry.code,
-          branchId,
+          branchId: entryBranchId,
           actor: by,
           params: {
             kindLabel: entryKindLabel(category),
             code: entry.code,
-            amount: Number(amount),
+            amount: Number(entryAmount),
           },
           snapshot: { lines: entryAuditLines(entry) },
           metadata: {
@@ -548,6 +515,249 @@ export class LarkApprovalMirrorService {
         });
       return entry;
     });
+  }
+
+  /** Hủy phiếu của đơn Lark bị thu hồi / từ chối và ghi lịch sử. */
+  private async cancelEntry(
+    tx: Prisma.TransactionClient,
+    existing: InternalFinanceEntry | null,
+    userId: number,
+    by: AuditActor,
+    metadata: Record<string, unknown>,
+  ) {
+    if (!existing || existing.status === INTERNAL_FINANCE_STATUS.CANCELLED)
+      return existing;
+    // Chụp dòng trước khi hủy để ghi lịch sử.
+    const before = { ...existing };
+    const cancelled = await tx.internalFinanceEntry.update({
+      where: { id: existing.id },
+      data: {
+        status: INTERNAL_FINANCE_STATUS.CANCELLED,
+        cancelReason: LARK_REVOKED_REASON,
+        cancelledAt: new Date(),
+        cancelledBy: userId,
+        cashIssued: false,
+      },
+    });
+    const issuedLabel = before.direction === 'RECEIPT' ? 'Đã thu' : 'Đã chi';
+    await this.financeAudit.write(tx, {
+      action: 'FIN_ENTRY_CANCEL',
+      entityType: FINANCE_AUDIT_ENTITY.ENTRY,
+      entityId: before.id,
+      entityCode: before.code,
+      branchId: before.branchId,
+      actor: by,
+      params: {
+        kindLabel: entryKindLabel(before.category),
+        code: before.code,
+        reasonSuffix: reasonSuffix(LARK_REVOKED_REASON),
+      },
+      changes: [
+        ...this.financeAudit.diff(
+          FINANCE_AUDIT_ENTITY.ENTRY,
+          before,
+          { ...before, ...cancelled },
+          ['status', 'cancelReason'],
+        ),
+        ...(before.cashIssued
+          ? [
+              {
+                field: 'cashIssued',
+                label: issuedLabel,
+                from: 'Có',
+                to: 'Không',
+                type: 'field_changed' as const,
+                detail: { from: true, to: false },
+              },
+            ]
+          : []),
+      ],
+      snapshot: {
+        lines: entryAuditLines(before),
+        cashIssuedAt: before.cashIssuedAt,
+        cashIssuedBy: before.cashIssuedBy,
+        cashIssuedReason: before.cashIssuedReason,
+      },
+      metadata: {
+        ...metadata,
+        statusBefore: before.status,
+      },
+    });
+    return cancelled;
+  }
+
+  /**
+   * Đơn PHIẾU CHI sửa chữa xe không dùng tiền mặt quỹ (chuyển khoản): duyệt thì
+   * thành phiếu Chăm sóc xe, không ghi quỹ; thu hồi thì hủy phiếu. `eventStatus`
+   * là trạng thái webhook báo: chi tiết đơn Lark không ghi "đã thu hồi" ở status.
+   */
+  async ensureVehicleCareEntry(
+    instanceCode: string,
+    actor?: AuditActor,
+    eventStatus?: string | null,
+  ) {
+    const mirror = await this.prisma.larkApprovalInstance.findUnique({
+      where: { instanceCode },
+    });
+    if (!mirror || mirror.formKind !== 'PHIEU_CHI' || mirror.inScope)
+      return null;
+    const detail = mirror.detailSnapshot as {
+      form?: unknown;
+      reverted?: boolean;
+    } | null;
+    const status =
+      eventStatus === 'REVERTED' || detail?.reverted === true
+        ? 'REVERTED'
+        : mirror.status;
+    const closed = CLOSED_STATUSES.includes(status);
+    if (!closed && status !== 'APPROVED') return null;
+    const form = parseForm(detail?.form);
+    const repair = readVehicleRepairVoucher(form);
+    const amount = mirror.amount;
+    const base = actor ?? auditActor.system('LARK', 'lark-approval');
+    const by: AuditActor = {
+      ...base,
+      onBehalfOfUserId: mirror.requesterId ?? base.onBehalfOfUserId ?? null,
+    };
+    const userId = mirror.requesterId ?? 1;
+    const auditMeta = {
+      instanceCode,
+      approvalStatus: status,
+      formKind: mirror.formKind,
+      fundTransactionId: null,
+    };
+    const sourceKey = `${LARK_APPROVAL_SOURCE_TYPE}:${instanceCode}`;
+
+    if (closed)
+      return this.prisma.$transaction(async (tx) =>
+        this.cancelEntry(
+          tx,
+          await tx.internalFinanceEntry.findUnique({ where: { sourceKey } }),
+          userId,
+          by,
+          auditMeta,
+        ),
+      );
+    if (!repair || !amount) return null;
+
+    return this.prisma.$transaction(async (tx) => {
+      await this.fundLedger.lock(tx, [repair.branchId]);
+      const existing = await tx.internalFinanceEntry.findUnique({
+        where: { sourceKey },
+      });
+      // Phiếu đã hủy vì thu hồi thì không tạo lại.
+      if (existing) return existing;
+      const completedAt = mirror.completedAt || new Date();
+      const occurredAt = mirror.occurredAt || completedAt;
+      const category = INTERNAL_FINANCE_CATEGORY.VEHICLE_CARE;
+      const care = await this.vehicleCareData(tx, repair, mirror);
+      const code = await this.codeService.nextCode(tx, {
+        direction: 'EXPENSE',
+        category,
+        branchId: repair.branchId,
+        occurredAt,
+      });
+      const entry = await tx.internalFinanceEntry.create({
+        data: {
+          code,
+          direction: 'EXPENSE',
+          amount,
+          occurredAt,
+          sourceType: LARK_APPROVAL_SOURCE_TYPE,
+          sourceId: String(mirror.id),
+          sourceKey,
+          ...care.data,
+          sourceSnapshot: {
+            formKind: mirror.formKind,
+            ...compactDetails(readPaymentVoucherDetails(form)),
+            ...care.snapshot,
+          },
+          evidenceStatus: INTERNAL_FINANCE_EVIDENCE_STATUS.COMPLETE,
+          requiresEvidence: false,
+          status: INTERNAL_FINANCE_STATUS.POSTED,
+          cashIssued: true,
+          cashIssuedAt: completedAt,
+          cashIssuedBy: userId,
+          cashIssuedReason: LARK_APPROVED_REASON,
+          posManagedAt: new Date(),
+          payerId: mirror.requesterId,
+          createdBy: userId,
+        },
+      });
+      await this.financeAudit.write(tx, {
+        action: 'FIN_ENTRY_CREATE',
+        entityType: FINANCE_AUDIT_ENTITY.ENTRY,
+        entityId: entry.id,
+        entityCode: entry.code,
+        branchId: repair.branchId,
+        actor: by,
+        params: {
+          kindLabel: entryKindLabel(category),
+          code: entry.code,
+          amount: Number(amount),
+        },
+        snapshot: { lines: entryAuditLines(entry) },
+        metadata: auditMeta,
+      });
+      await tx.larkApprovalInstance.update({
+        where: { id: mirror.id },
+        data: { entryId: entry.id },
+      });
+      return entry;
+    });
+  }
+
+  /** Các cột phiếu Chăm sóc xe (dịch vụ Sửa chữa) đọc từ đơn PHIẾU CHI. */
+  private async vehicleCareData(
+    tx: Prisma.TransactionClient,
+    repair: VehicleRepairVoucher,
+    mirror: { instanceCode: string; description: string | null },
+  ) {
+    const vehicles = await tx.vehicle.findMany({
+      where: { branchId: repair.branchId },
+      select: { id: true, label: true, plate: true },
+      orderBy: [{ isActive: 'desc' }, { id: 'asc' }],
+    });
+    // Form ghi tên xe giống POS; tên đổi thì còn nhận ra qua biển số.
+    const wanted = normalizeLabel(repair.vehicleLabel);
+    const vehicle =
+      vehicles.find((row) => normalizeLabel(row.label) === wanted) ||
+      vehicles.find((row) => {
+        const plate = normalizeLabel(row.plate);
+        return plate && (wanted === plate || wanted.startsWith(`${plate} `));
+      });
+    if (!vehicle)
+      this.logger.warn(
+        `Đơn Lark ${mirror.instanceCode}: xe "${repair.vehicleLabel}" không có trong danh sách xe POS`,
+      );
+    const label = vehicle?.label ?? repair.vehicleLabel;
+    const service = VEHICLE_SERVICE.REPAIR;
+    return {
+      data: {
+        category: INTERNAL_FINANCE_CATEGORY.VEHICLE_CARE,
+        subCategory: INTERNAL_FINANCE_SUBCATEGORY.VEHICLE_CARE,
+        branchId: repair.branchId,
+        description: `${service} - ${label}`,
+        expenseItem: WAREHOUSE_EXPENSE_ITEM.VEHICLE_CARE,
+        vehicleId: vehicle?.id ?? null,
+        vehicleName: label,
+        vehicleServiceType: service,
+        vehicleServiceTypes: [service],
+        vehicleOdo: repair.odo,
+        note:
+          [
+            mirror.description,
+            vehicle ? null : 'Xe trên đơn Lark không có trong danh sách xe POS',
+          ]
+            .filter(Boolean)
+            .join(' | ') || null,
+      },
+      snapshot: {
+        vehicle: label,
+        serviceType: service,
+        ...(repair.odo ? { odo: repair.odo } : {}),
+      },
+    };
   }
 
   /** Phiếu chi POS khác nguồn Lark, cùng quỹ, cùng số tiền, lệch tối đa 2 ngày. */
@@ -608,6 +818,13 @@ function voucherForm(formSnapshot: unknown, detailSnapshot: unknown) {
   const own = parseForm((formSnapshot as { form?: unknown } | null)?.form);
   if (own.length) return own;
   return parseForm((detailSnapshot as { form?: unknown } | null)?.form);
+}
+
+/** Form bản Lark mới nhất (người duyệt có thể sửa ô), không có thì bản lúc nhận. */
+function latestForm(formSnapshot: unknown, detailSnapshot: unknown) {
+  const latest = parseForm((detailSnapshot as { form?: unknown } | null)?.form);
+  if (latest.length) return latest;
+  return parseForm((formSnapshot as { form?: unknown } | null)?.form);
 }
 
 /** Tóm tắt phiếu cho lịch sử (loại, quỹ, số tiền, ngày, nội dung). */

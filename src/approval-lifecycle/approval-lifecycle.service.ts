@@ -631,6 +631,10 @@ export class ApprovalLifecycleService implements OnApplicationBootstrap {
         approvalCode,
         larkKind,
         actor,
+        undefined,
+        undefined,
+        undefined,
+        status,
       );
       if (ingested.requestId) {
         await this.replayOrphanEvents(ingested.requestId, instanceCode, actor);
@@ -1087,6 +1091,7 @@ export class ApprovalLifecycleService implements OnApplicationBootstrap {
     knownDetail?: any,
     inspected?: LarkMirrorResult,
     fundBranches?: number[],
+    eventStatus?: ApprovalInstanceStatus | null,
   ): Promise<{ requestId: number | null; skipReason: string | null }> {
     const detail: any = knownDetail || (await this.getInstance(instanceCode));
     const result = inspected || (await this.larkMirror.inspect(kind, detail));
@@ -1110,6 +1115,13 @@ export class ApprovalLifecycleService implements OnApplicationBootstrap {
             ? await this.ingestSalaryAdvance(instanceCode, actor, detail)
             : null;
     if (requestId) await this.larkMirror.linkRequest(instanceCode, requestId);
+    // PHIẾU CHI không qua quỹ: đơn sửa chữa xe vẫn thành phiếu Chăm sóc xe.
+    else if (kind === 'PHIEU_CHI' && !result.summary.inScope)
+      await this.larkMirror.ensureVehicleCareEntry(
+        instanceCode,
+        actor,
+        eventStatus,
+      );
     return { requestId, skipReason: result.summary.skipReason };
   }
 

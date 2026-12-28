@@ -10,6 +10,7 @@ function larkMirrorStub() {
     }),
     save: jest.fn(),
     ensureEntry: jest.fn(),
+    ensureVehicleCareEntry: jest.fn(),
     linkRequest: jest.fn(),
     hasLedgerTwin: jest.fn().mockResolvedValue(false),
     settledCodes: jest.fn().mockResolvedValue(new Set()),
@@ -2230,7 +2231,11 @@ describe('ApprovalLifecycleService', () => {
       // Công Ty → Kho SG: một đơn quỹ của Kho SG.
       const into = receiptService([
         pick('widget17863314165550001', 'Công Ty', 'mwyx7cp4-6zwzgxhro7u-1'),
-        pick('widget17863314190270001', 'Kho Sài Gòn', 'msmnlsb8-8wr2wdb09lx-0'),
+        pick(
+          'widget17863314190270001',
+          'Kho Sài Gòn',
+          'msmnlsb8-8wr2wdb09lx-0',
+        ),
         ...common('$i18n-m3sj1xiv-4ru39bef6i-1'),
       ]);
       await into.service.handleInstanceEvent(approvedEvent);
@@ -2364,6 +2369,25 @@ describe('ApprovalLifecycleService', () => {
       expect(f.requests).toHaveLength(0);
       expect(f.events[0].error).toContain('chỉ xem');
       expect(f.events[0].processedAt).toBeInstanceOf(Date);
+    });
+
+    it('hands a non-cash PHIẾU CHI and its webhook status to the vehicle slip step', async () => {
+      const f = khoService('1792000000000');
+      f.larkMirror.inspect.mockResolvedValue({
+        summary: { inScope: false, fundBranchIds: [], skipReason: 'CK' },
+        suspectDuplicateOfId: null,
+      });
+      await f.service.handleInstanceEvent({
+        ...f.event,
+        approval_code: '2A4BC15D-09F4-44FB-8B51-FD3174D5963B',
+        status: 'REVERTED',
+      });
+      expect(f.requests).toHaveLength(0);
+      expect(f.larkMirror.ensureVehicleCareEntry).toHaveBeenCalledWith(
+        'KHO-SG-1',
+        larkActor(),
+        'REVERTED',
+      );
     });
 
     it('does not re-run the fund step for an order POS already handled', async () => {
