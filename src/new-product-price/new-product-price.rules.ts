@@ -54,6 +54,7 @@ export const FIELD_KINDS: Record<string, FieldKind> = {
   costHn: 'number',
   costSg: 'number',
   misaCode: 'string',
+  productCode: 'string',
   cogsHn: 'number',
   cogsSg: 'number',
   cogsDt: 'number',
@@ -151,6 +152,8 @@ export const DATA_FIXUP_FIELDS = [
   'images',
   // Phiếu cũ chưa chọn "Được bán trực tiếp" → Phòng Dữ Liệu chọn trước khi tạo hàng hóa.
   'isDirectSale',
+  // Sản phẩm đã được tạo trước → áp dụng sẽ cập nhật sản phẩm này thay vì tạo mới.
+  'productCode',
 ];
 
 export interface RuleTicket {

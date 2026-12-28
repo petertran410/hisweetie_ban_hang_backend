@@ -528,6 +528,22 @@ export class NewProductPriceService {
       data.unit = resolved.name;
     }
 
+    if (data.productCode) {
+      const p = await this.prisma.product.findFirst({
+        where: {
+          code: { equals: data.productCode, mode: 'insensitive' },
+          isActive: true,
+        },
+        select: { code: true },
+      });
+      if (!p) {
+        throw new BadRequestException(
+          `Mã sản phẩm "${data.productCode}" không có hoặc đã ngừng kinh doanh`,
+        );
+      }
+      data.productCode = p.code;
+    }
+
     if ('costApproverId' in data) {
       if (data.costApproverId) {
         const u = await this.prisma.user.findUnique({
@@ -659,6 +675,8 @@ export class NewProductPriceService {
     if (!dto.productName?.trim())
       throw new BadRequestException('Vui lòng nhập tên hàng hóa');
     const { submit, ...fields } = dto;
+    // Mã sản phẩm đã có chỉ khai ở bước Phòng Dữ Liệu
+    delete fields.productCode;
     const { data } = await this.normalizeInput(fields, {});
     const actorName = user.name ?? null;
 

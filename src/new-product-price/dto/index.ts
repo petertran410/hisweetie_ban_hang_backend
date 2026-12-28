@@ -150,6 +150,8 @@ export class UpdateNppDto {
   @IsOptional() @IsNumber() @Min(0) costSg?: number | null;
 
   @IsOptional() @IsString() misaCode?: string | null;
+  /** Mã sản phẩm đã được tạo trước (chỉ Phòng Dữ Liệu); trống = tạo mới. */
+  @IsOptional() @IsString() @MaxLength(100) productCode?: string | null;
   @IsOptional() @IsNumber() @Min(0) cogsHn?: number | null;
   @IsOptional() @IsNumber() @Min(0) cogsSg?: number | null;
   @IsOptional() @IsNumber() @Min(0) cogsDt?: number | null;
@@ -225,6 +227,27 @@ export class NppCommentDto {
   @ValidateNested({ each: true })
   @Type(() => NppAttachmentDto)
   attachments?: NppAttachmentDto[];
+}
+
+/** Áp dụng ở bước Phòng Dữ Liệu: tạo sản phẩm mới hoặc cập nhật sản phẩm đã có. */
+export class NppApplyDto {
+  /** Mã sản phẩm đã có cần cập nhật (trống → lấy mã khai trên phiếu). */
+  @IsOptional() @IsString() @MaxLength(100) productCode?: string;
+
+  /** Các mục được tick ghi đè (key của LinkField). */
+  @IsOptional()
+  @IsArray()
+  @IsString({ each: true })
+  fields?: string[];
+
+  /** Xác nhận vẫn tạo mới dù có sản phẩm nghi trùng. */
+  @IsOptional() @IsBoolean() createNew?: boolean;
+
+  /** Các sản phẩm nghi trùng người dùng đã thấy khi xác nhận tạo mới. */
+  @IsOptional()
+  @IsArray()
+  @IsInt({ each: true })
+  seenDuplicateIds?: number[];
 }
 
 export class NppConfigDto {

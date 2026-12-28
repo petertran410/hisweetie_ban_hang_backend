@@ -32,6 +32,7 @@ function baseTicket(overrides: Record<string, any> = {}) {
     oemPriceBookId: null,
     oemPriceBookName: null,
     ceoDecision: 'APPROVED',
+    isDirectSale: null,
     productId: null,
     productCode: null,
     images: null,
@@ -77,7 +78,10 @@ function setup(ticket: any, cfg: any = config) {
     category: { findFirst: jest.fn().mockResolvedValue({ id: 1 }) },
     tradeMark: { findUnique: jest.fn().mockResolvedValue({ id: 3 }) },
     unit: { findMany: jest.fn().mockResolvedValue([{ name: 'Chai' }]) },
-    product: { count: jest.fn().mockResolvedValue(0) },
+    product: {
+      findMany: jest.fn().mockResolvedValue([]),
+      findFirst: jest.fn().mockResolvedValue(null),
+    },
     misaInventoryItem: {
       findFirst: jest.fn().mockResolvedValue({
         inventoryItemName: 'Siro Đào (Misa)',
@@ -387,5 +391,217 @@ describe('NewProductPriceApplyService', () => {
     expect(preview.issues.find((i) => i.field === 'factoryId')?.severity).toBe(
       'warning',
     );
+  });
+
+  // ───────────── Sản phẩm đã được tạo trước ─────────────
+
+  const lite = (o: Record<string, any> = {}) => ({
+    id: 900,
+    code: 'SP000900',
+    name: 'Siro  đào 750ML',
+    unit: 'Chai',
+    misa_code: '',
+    tradeMarkId: 3,
+    ...o,
+  });
+  const existing = (o: Record<string, any> = {}) => ({
+    id: 900,
+    code: 'SP000900',
+    name: 'Siro đào chai',
+    fullName: 'Siro đào chai - Vị đào',
+    description: 'Mô tả cũ',
+    parentName: 'Hàng thương hiệu',
+    middleName: 'Nhập khẩu chính ngạch',
+    childName: 'Siro',
+    tradeMarkId: 3,
+    tradeMark: { name: 'Bibi' },
+    type: 2,
+    unit: 'Hộp',
+    weight: D(0.75),
+    weightUnit: 'kg',
+    conversionValue: D(1),
+    isDirectSale: true,
+    isActive: true,
+    basePrice: D(140000),
+    misa_code: 'MS01',
+    images: [],
+    documents: [],
+    inventories: [{ branchId: 6, cost: D(90000) }],
+    priceBookDetails: [
+      { priceBookId: 11, price: D(130000) },
+      { priceBookId: 24, price: D(155000) },
+    ],
+    factory_products: [],
+    ...o,
+  });
+  const linkSetup = (
+    ticket: Record<string, any> = {},
+    product: Record<string, any> = {},
+  ) => {
+    const x: any = setup(baseTicket(ticket), {
+      ...config,
+      priceTargets: { ...config.priceTargets, SHOPEE: 24 },
+    });
+    x.prisma.product.findFirst.mockResolvedValue(existing(product));
+    x.prisma.newProductPriceTicket.findMany = jest.fn().mockResolvedValue([]);
+    x.products.update = jest.fn().mockResolvedValue({});
+    x.factoryProducts.update = jest.fn().mockResolvedValue({});
+    x.tx.inventory.upsert = jest.fn().mockResolvedValue({});
+    x.tx.productImage = { createMany: jest.fn() };
+    x.tx.productDocument = { createMany: jest.fn() };
+    return x;
+  };
+
+  it('nghi trùng tên: chưa chọn thì không tạo; xác nhận tạo mới thì được', async () => {
+    const { svc, prisma, products } = setup(baseTicket());
+    prisma.product.findMany.mockResolvedValue([lite()]);
+    const preview = await svc.preview(7);
+    expect(preview.duplicates).toEqual([
+      expect.objectContaining({
+        code: 'SP000900',
+        reasons: ['NAME'],
+        blocking: true,
+      }),
+    ]);
+    await expect(svc.apply(7, dataUser)).rejects.toThrow('Nghi trùng');
+    // Sản phẩm trùng xuất hiện sau khi mở modal → phải xem lại
+    await expect(
+      svc.apply(7, dataUser, { createNew: true, seenDuplicateIds: [1] }),
+    ).rejects.toThrow('Vừa có thêm sản phẩm nghi trùng');
+    expect(products.create).not.toHaveBeenCalled();
+    await svc.apply(7, dataUser, { createNew: true, seenDuplicateIds: [900] });
+    expect(products.create).toHaveBeenCalledTimes(1);
+  });
+
+  it('tên gần giống chỉ gợi ý, vẫn tạo mới được ngay', async () => {
+    const { svc, prisma, products } = setup(baseTicket());
+    prisma.product.findMany.mockResolvedValue([
+      lite({ name: 'Siro Đào Bibi 750ml' }),
+    ]);
+    expect((await svc.preview(7)).duplicates[0]).toMatchObject({
+      reasons: ['SIMILAR'],
+      blocking: false,
+    });
+    await svc.apply(7, dataUser);
+    expect(products.create).toHaveBeenCalled();
+  });
+
+  it('phiếu có mã: bảng so sánh chỉ gồm mục phiếu có giá trị và khác', async () => {
+    const { svc } = linkSetup({ productCode: 'SP000900' });
+    const preview = await svc.preview(7);
+    expect(preview.ok).toBe(true);
+    const fields = preview.link!.fields;
+    expect(fields.map((f) => f.key)).toEqual([
+      'name',
+      'unit',
+      'cost:HN',
+      'cost:SG',
+      'cost:DT',
+      'price:HN_RETAIL',
+    ]);
+    expect(fields.find((f) => f.key === 'unit')).toMatchObject({
+      current: 'Hộp',
+      next: 'Chai',
+      defaultOn: false,
+    });
+  });
+
+  it('phiếu có mã: chỉ ghi mục được tick, không tạo sản phẩm, không đụng mã / tồn / trường khác', async () => {
+    const x = linkSetup({ productCode: 'SP000900' });
+    await expect(x.svc.apply(7, dataUser)).rejects.toThrow('bảng so sánh');
+    await x.svc.apply(7, dataUser, {
+      // vat: không phải trường của phiếu → bỏ qua
+      fields: ['name', 'cost:HN', 'vat', 'price:SHOPEE'],
+    });
+    expect(x.products.create).not.toHaveBeenCalled();
+    expect(x.products.update).toHaveBeenCalledWith(
+      900,
+      { name: 'Siro Đào 750ml' },
+      60,
+    );
+    expect(x.tx.inventory.upsert).toHaveBeenCalledTimes(1);
+    expect(x.tx.inventory.upsert.mock.calls[0][0].update).toEqual({
+      cost: 100000,
+    });
+    expect(x.tx.product.update).not.toHaveBeenCalled();
+    expect(x.tx.priceBookDetail.upsert).not.toHaveBeenCalled();
+    expect(x.tx.newProductPriceTicket.updateMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          productId: 900,
+          productCode: 'SP000900',
+          stage: 'DONE',
+        }),
+      }),
+    );
+    expect(x.notify.sendProductCreated).toHaveBeenCalledWith(
+      7,
+      { actorId: 60, updatedFields: ['Tên hàng', 'Giá vốn Hà Nội'] },
+      [
+        { targetName: 'Giá vốn Kho Hà Nội', before: 90000, after: 100000 },
+        {
+          targetName: 'Giá Shopee',
+          before: 155000,
+          after: 155000,
+          unchanged: true,
+        },
+      ],
+    );
+  });
+
+  it('không đổi tên thì giữ nguyên tên đầy đủ', async () => {
+    const x = linkSetup({ productCode: 'SP000900' });
+    await x.svc.apply(7, dataUser, { fields: ['unit'] });
+    expect(x.products.update).toHaveBeenCalledWith(
+      900,
+      { unit: 'Chai', fullName: 'Siro đào chai - Vị đào' },
+      60,
+    );
+  });
+
+  it('phiếu có mã thì không cho tạo mới; mã sai / ngừng kinh doanh bị chặn', async () => {
+    const x = linkSetup({ productCode: 'SP000900' });
+    await expect(x.svc.apply(7, dataUser, { createNew: true })).rejects.toThrow(
+      'đã khai mã sản phẩm',
+    );
+    x.prisma.product.findFirst.mockResolvedValue(null);
+    await expect(x.svc.apply(7, dataUser, { fields: [] })).rejects.toThrow(
+      'Không tìm thấy sản phẩm',
+    );
+    x.prisma.product.findFirst.mockResolvedValue(existing({ isActive: false }));
+    await expect(x.svc.apply(7, dataUser, { fields: [] })).rejects.toThrow(
+      'ngừng kinh doanh',
+    );
+    expect(x.products.create).not.toHaveBeenCalled();
+  });
+
+  it('lỗi giữa chừng: nhả khóa, phiếu chưa gắn sản phẩm', async () => {
+    const x = linkSetup({ productCode: 'SP000900' });
+    x.products.update.mockRejectedValue(new Error('lỗi DB'));
+    await expect(
+      x.svc.apply(7, dataUser, { fields: ['name'] }),
+    ).rejects.toThrow('lỗi DB');
+    expect(x.prisma.newProductPriceTicket.updateMany).toHaveBeenLastCalledWith({
+      where: { id: 7, productId: null, appliedById: 60 },
+      data: { appliedById: null, appliedByName: null, appliedAt: null },
+    });
+    expect(x.tx.newProductPriceTicket.updateMany).not.toHaveBeenCalled();
+  });
+
+  it('nhà máy: đã có nhà máy chính khác thì gắn thêm làm dự phòng', async () => {
+    const x = linkSetup(
+      { productCode: 'SP000900', factoryId: 5, goodsPrice: D(10) },
+      {
+        factory_products: [
+          { id: 1, factoryId: 8, role: 'primary', isActive: true },
+        ],
+      },
+    );
+    await x.svc.apply(7, dataUser, { fields: ['factory'] });
+    expect(x.factoryProducts.create.mock.calls[0][0]).toMatchObject({
+      factoryId: 5,
+      productId: 900,
+      role: 'backup',
+    });
   });
 });

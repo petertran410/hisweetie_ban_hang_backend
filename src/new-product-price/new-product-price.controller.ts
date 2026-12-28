@@ -26,6 +26,7 @@ import {
   NppCommentDto,
   NppConfigDto,
   NppCustomerSearchDto,
+  NppApplyDto,
   NppDecisionDto,
   NppQueryDto,
   NppReasonDto,
@@ -193,15 +194,24 @@ export class NewProductPriceController {
 
   @Get(':id/apply-preview')
   @RequirePermissions(PERM.VIEW)
-  applyPreview(@Param('id', ParseIntPipe) id: number) {
-    return this.applyService.preview(id);
+  applyPreview(
+    @Param('id', ParseIntPipe) id: number,
+    @Query('productCode') productCode?: string,
+  ) {
+    return this.applyService.preview(id, productCode);
   }
 
   @Post(':id/apply')
   @RequirePermissions(PERM.VIEW)
-  @ApiOperation({ summary: 'Áp dụng tạo sản phẩm mới (bước Phòng Dữ Liệu)' })
-  apply(@Param('id', ParseIntPipe) id: number, @CurrentUser() user: NppUser) {
-    return this.applyService.apply(id, user);
+  @ApiOperation({
+    summary: 'Áp dụng: tạo sản phẩm mới hoặc cập nhật sản phẩm đã có',
+  })
+  apply(
+    @Param('id', ParseIntPipe) id: number,
+    @Body() dto: NppApplyDto,
+    @CurrentUser() user: NppUser,
+  ) {
+    return this.applyService.apply(id, user, dto);
   }
 
   @Post(':id/end')

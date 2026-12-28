@@ -33,6 +33,8 @@ export interface NotifyContext {
   decision?: 'APPROVED' | 'REJECTED';
   decidedByName?: string | null;
   ended?: boolean;
+  /** Có = áp dụng vào sản phẩm đã có; tên các mục đã cập nhật. */
+  updatedFields?: string[];
 }
 
 type DeliveryStatus = 'SENT' | 'NO_LARK' | 'ERROR';
@@ -173,6 +175,7 @@ export class NewProductPriceNotifyService {
       decidedByName: ctx.decidedByName,
       ended: ctx.ended,
       manufactured: isManufactured(ticket),
+      updatedFields: ctx.updatedFields,
     });
 
     const deliveries = await this.deliver(users, built, {
@@ -204,6 +207,7 @@ export class NewProductPriceNotifyService {
               ended: ctx.ended,
               manufactured: isManufactured(ticket),
               productCode: ticket.productCode,
+              updatedFields: ctx.updatedFields,
             }),
             mentioned: ownerUsers.map((u) => u.name),
             onRootBroken: (rootId, err) =>
@@ -242,7 +246,7 @@ export class NewProductPriceNotifyService {
       );
     void this.notify('PRODUCT_CREATED', ticketId, ctx)
       .catch(logError('PRODUCT_CREATED'))
-      .then(() => this.notifyShopeeTeam(ticketId, prices))
+      .then(() => this.notifyShopeeTeam(ticketId, prices, !!ctx.updatedFields))
       .catch(logError('giá vốn / giá lẻ HCM / giá Shopee'));
   }
 
@@ -251,7 +255,11 @@ export class NewProductPriceNotifyService {
    * tin Lark riêng + trong app, và tag họ trong chủ đề của phiếu ở nhóm Lark. Chỉ để biết:
    * không nút, không link; gửi đủ kể cả người vừa áp dụng.
    */
-  async notifyShopeeTeam(ticketId: number, prices: PriceNoticeChange[]) {
+  async notifyShopeeTeam(
+    ticketId: number,
+    prices: PriceNoticeChange[],
+    updated = false,
+  ) {
     if (!prices.some((p) => !p.unchanged)) return;
     const cfg = await this.nppConfig.get();
     if (!cfg.shopeeNotifyUserIds.length) return;
@@ -271,6 +279,7 @@ export class NewProductPriceNotifyService {
       createdAt: ticket.createdAt,
       appliedByName: ticket.appliedByName,
       appliedAt: ticket.appliedAt,
+      updated,
     };
     const built = buildShopeeNoticeCard(info, prices);
     const recipients = await this.deliver(users, built, {
