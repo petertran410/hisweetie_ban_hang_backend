@@ -68,6 +68,8 @@ export interface CardContext {
   decidedByName?: string | null;
   ended?: boolean;
   manufactured?: boolean;
+  /** Có = áp dụng vào sản phẩm đã có; tên các mục đã cập nhật. */
+  updatedFields?: string[];
 }
 
 export interface ReminderItem {
@@ -295,6 +297,15 @@ export function buildTicketCard(
         `**Giá bán HCM lẻ / sỉ:** ${fmtMoney(t.priceSgRetail)} / ${fmtMoney(t.priceSgWholesale)}`,
       ];
       ask = 'Sản phẩm mới đã được tạo trên POS kèm giá vốn và giá bán.';
+      if (ctx.updatedFields) {
+        // Sản phẩm có sẵn: chỉ nêu mục đã ghi, không liệt kê giá trên phiếu
+        title = 'Sản phẩm đã có được cập nhật theo phiếu';
+        lines = [
+          ...lines.slice(0, 4),
+          `**Đã cập nhật:** ${ctx.updatedFields.join(', ') || 'không có mục nào'}`,
+        ];
+        ask = 'Phiếu đã được áp dụng vào sản phẩm có sẵn trên POS.';
+      }
       break;
     default:
       title = 'Bảng giá sản phẩm mới';
@@ -345,6 +356,7 @@ export interface TopicReplyContext {
   ended?: boolean;
   manufactured?: boolean;
   productCode?: string | null;
+  updatedFields?: string[];
 }
 
 /**
@@ -389,7 +401,7 @@ export function buildTopicReply(
       done = `${by('CEO')} từ chối.`;
       break;
     case 'PRODUCT_CREATED':
-      done = `${by('Phòng Dữ Liệu')} đã tạo sản phẩm${ctx.productCode ? ` **${ctx.productCode}**` : ''} trên POS.`;
+      done = `${by('Phòng Dữ Liệu')} ${ctx.updatedFields ? 'đã cập nhật' : 'đã tạo'} sản phẩm${ctx.productCode ? ` **${ctx.productCode}**` : ''} trên POS.`;
       break;
     default:
       done = '';
@@ -424,6 +436,8 @@ export interface ShopeeNoticeInfo {
   createdAt: Date;
   appliedByName?: string | null;
   appliedAt?: Date | null;
+  /** Áp dụng vào sản phẩm đã có (không phải tạo mới). */
+  updated?: boolean;
 }
 
 const shopeeRows = (t: ShopeeNoticeInfo, changes: PriceNoticeChange[]) => [
@@ -444,7 +458,9 @@ export function buildShopeeNoticeCard(
       `**Người áp dụng:** ${text(t.appliedByName)}${t.appliedAt ? ` — ${noticeDateTime(t.appliedAt)}` : ''}`,
     ],
     rows: shopeeRows(t, changes),
-    footer: 'Sản phẩm mới đã được tạo trên POS với các giá trên.',
+    footer: t.updated
+      ? 'Giá mới đã được áp dụng cho sản phẩm có sẵn trên POS.'
+      : 'Sản phẩm mới đã được tạo trên POS với các giá trên.',
   });
 }
 
@@ -457,7 +473,7 @@ export function buildShopeeNoticeReply(
   return buildNoticeReply({
     title: SHOPEE_NOTICE_TITLE,
     mentions,
-    intro: `${actorText(t.appliedByName, 'Phòng Dữ Liệu')} đã tạo sản phẩm mới trên POS.`,
+    intro: `${actorText(t.appliedByName, 'Phòng Dữ Liệu')} ${t.updated ? 'đã cập nhật giá sản phẩm trên POS' : 'đã tạo sản phẩm mới trên POS'}.`,
     rows: shopeeRows(t, changes),
   });
 }

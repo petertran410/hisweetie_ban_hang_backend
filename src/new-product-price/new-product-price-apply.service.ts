@@ -27,6 +27,16 @@ import {
 import { computeStatus, resolveAccess } from './new-product-price.rules';
 import { toNum } from './new-product-price.calc';
 import {
+  DuplicateProduct,
+  LinkField,
+  buildLinkFields,
+  findDuplicates,
+  toGram,
+} from './new-product-price-link';
+import type { UpdateProductDto } from '../products/dto';
+import type { PriceNoticeChange } from '../lark-sync/price-notice';
+import type { NppApplyDto } from './dto';
+import {
   NewProductPriceConfigService,
   NppConfig,
 } from './new-product-price-config.service';
@@ -96,6 +106,62 @@ export interface ApplyPreview {
   issues: ApplyIssue[];
   plan: ApplyPlan;
   alreadyCreated: boolean;
+  /** Sản phẩm nghi trùng (rỗng khi phiếu đã có sản phẩm). */
+  duplicates: DuplicateProduct[];
+  /** Sản phẩm đã có sẽ được cập nhật; null = tạo mới. */
+  link: LinkInfo | null;
+}
+
+export interface LinkInfo {
+  id: number;
+  code: string;
+  name: string;
+  /** Mục phiếu khác sản phẩm — chỉ những mục này được phép ghi. */
+  fields: LinkField[];
+}
+
+/** Sản phẩm đã có kèm số liệu cần để so sánh. */
+const LINK_INCLUDE = {
+  tradeMark: { select: { name: true } },
+  images: { select: { image: true } },
+  documents: { select: { url: true } },
+  inventories: { select: { branchId: true, cost: true } },
+  priceBookDetails: {
+    where: { isActive: true },
+    select: { priceBookId: true, price: true },
+  },
+  factory_products: {
+    select: {
+      id: true,
+      factoryId: true,
+      role: true,
+      isActive: true,
+      referencePrice: true,
+      currency: true,
+      exchangeRate: true,
+      moqValue: true,
+    },
+  },
+} satisfies Prisma.ProductInclude;
+type LinkedProduct = Prisma.ProductGetPayload<{ include: typeof LINK_INCLUDE }>;
+
+function factoryText(f: {
+  name: string;
+  referencePrice: number | null;
+  currency: string;
+  exchangeRate: number | null;
+  moqValue: number | null;
+}): string {
+  const n = (v: number) =>
+    v.toLocaleString('en-US', { maximumFractionDigits: 4 });
+  return [
+    f.name,
+    f.referencePrice !== null && `${n(f.referencePrice)} ${f.currency}`,
+    f.exchangeRate !== null && `tỉ giá ${n(f.exchangeRate)}`,
+    f.moqValue !== null && `MOQ ${n(f.moqValue)} thùng`,
+  ]
+    .filter(Boolean)
+    .join(' · ');
 }
 
 /** Thời gian coi một lần áp dụng dang dở là bỏ dở (cho phép người khác áp dụng lại). */
@@ -130,17 +196,25 @@ export class NewProductPriceApplyService {
     private readonly factoryProducts: FactoryProductsService,
   ) {}
 
-  async preview(id: number): Promise<ApplyPreview> {
+  async preview(id: number, productCode?: string): Promise<ApplyPreview> {
     const [ticket, cfg] = await Promise.all([
       this.service.getTicketOrThrow(id),
       this.nppConfig.get(),
     ]);
-    return this.buildPreview(ticket, cfg);
+    return this.buildPreview(ticket, cfg, productCode);
+  }
+
+  private async loadLinked(code: string): Promise<LinkedProduct | null> {
+    return this.prisma.product.findFirst({
+      where: { code: { equals: code.trim(), mode: 'insensitive' } },
+      include: LINK_INCLUDE,
+    });
   }
 
   async buildPreview(
     ticket: NewProductPriceTicket,
     cfg: NppConfig,
+    productCode?: string,
   ): Promise<ApplyPreview> {
     const issues: ApplyIssue[] = [];
     const err = (field: string, message: string) =>
@@ -148,11 +222,28 @@ export class NewProductPriceApplyService {
     const warn = (field: string, message: string) =>
       issues.push({ field, message, severity: 'warning' });
     const alreadyCreated = !!ticket.productId;
+    // Chưa áp dụng mà có mã = sản phẩm đã được tạo trước → cập nhật, không tạo mới.
+    const linkCode = alreadyCreated
+      ? null
+      : productCode?.trim() || ticket.productCode;
+    const linked = linkCode ? await this.loadLinked(linkCode) : null;
+    if (linkCode && !linked)
+      err('productCode', `Không tìm thấy sản phẩm mã "${linkCode}"`);
+    else if (linked && !linked.isActive)
+      err('productCode', `Sản phẩm ${linked.code} đã ngừng kinh doanh`);
+    // Cập nhật sản phẩm đã có: mục nào phiếu thiếu/không hợp lệ thì bỏ qua mục đó, không chặn.
+    const invalid = new Set<string>();
+    const need = (field: string, message: string) => {
+      if (!linkCode) return err(field, message);
+      invalid.add(field);
+      warn(field, `${message} — giữ nguyên của sản phẩm`);
+    };
 
     if (ticket.stage !== NPP_STAGE.DATA) {
       err('stage', 'Phiếu chưa tới bước Phòng Dữ Liệu');
     }
-    if (!ticket.productName?.trim()) err('productName', 'Chưa có tên hàng hóa');
+    if (!ticket.productName?.trim())
+      need('productName', 'Chưa có tên hàng hóa');
 
     if (!alreadyCreated) {
       for (const [field, type, label, required] of [
@@ -162,7 +253,7 @@ export class NewProductPriceApplyService {
       ] as const) {
         const value = ticket[field];
         if (!value) {
-          if (required) err(field, `Chưa chọn ${label}`);
+          if (required) need(field, `Chưa chọn ${label}`);
           else warn(field, `Chưa chọn ${label}`);
           continue;
         }
@@ -171,11 +262,11 @@ export class NewProductPriceApplyService {
           select: { id: true },
         });
         if (!found)
-          err(field, `${label} "${value}" không có trong danh mục POS`);
+          need(field, `${label} "${value}" không có trong danh mục POS`);
       }
 
       if (!ticket.tradeMarkId) {
-        err(
+        need(
           'tradeMarkId',
           ticket.tradeMarkName
             ? `Thương hiệu "${ticket.tradeMarkName}" chưa có trong danh mục POS`
@@ -186,31 +277,22 @@ export class NewProductPriceApplyService {
           where: { id: ticket.tradeMarkId },
           select: { id: true },
         });
-        if (!tm) err('tradeMarkId', 'Thương hiệu không còn tồn tại');
+        if (!tm) need('tradeMarkId', 'Thương hiệu không còn tồn tại');
       }
 
       if (!ticket.unit) {
-        err('unit', 'Chưa chọn Đơn vị tính');
+        need('unit', 'Chưa chọn Đơn vị tính');
       } else {
         const resolved = resolveUnitFromMap(
           await loadUnitNameMap(this.prisma),
           ticket.unit,
         );
         if (resolved.unknown)
-          err(
+          need(
             'unit',
             `Đơn vị tính "${ticket.unit}" không có trong danh mục POS`,
           );
       }
-
-      const sameName = await this.prisma.product.count({
-        where: {
-          isActive: true,
-          name: { equals: ticket.productName.trim(), mode: 'insensitive' },
-        },
-      });
-      if (sameName)
-        warn('productName', `Đã có ${sameName} sản phẩm đang bán trùng tên`);
     }
 
     // Giá vốn theo nhóm chi nhánh.
@@ -227,7 +309,7 @@ export class NewProductPriceApplyService {
         .filter((bid) => branchName.has(bid))
         .map((bid) => ({ id: bid, name: branchName.get(bid)! }));
       if (cost === null)
-        err(COST_GROUP_FIELD[group], `Chưa có ${COST_GROUP_LABELS[group]}`);
+        need(COST_GROUP_FIELD[group], `Chưa có ${COST_GROUP_LABELS[group]}`);
       else if (!branches.length && group !== 'HN') {
         // POS có thể không có chi nhánh tương ứng (vd chưa có cửa hàng Diệp Trà)
         // → không chặn; giá vốn chỉ lưu trên phiếu.
@@ -278,7 +360,7 @@ export class NewProductPriceApplyService {
           priceBookName: bookName.get(target)!,
         });
       } else {
-        err(
+        need(
           'priceTargets',
           `Chưa cấu hình bảng giá nhận "${PRICE_TARGET_LABELS[key]}"`,
         );
@@ -303,7 +385,7 @@ export class NewProductPriceApplyService {
         );
       }
     }
-    if (basePrice === null && !alreadyCreated) {
+    if (basePrice === null && !alreadyCreated && !linkCode) {
       warn(
         'priceHnRetail',
         'Chưa có giá cho "Bảng giá chung" — giá bán chung sẽ là 0',
@@ -322,7 +404,7 @@ export class NewProductPriceApplyService {
         misaName = item.inventoryItemName;
         misaUnit = item.unitName;
       } else {
-        err(
+        need(
           'misaCode',
           `Mã Misa "${ticket.misaCode}" không có trong danh mục Misa — chọn lại ở "Chuẩn hóa thông tin"`,
         );
@@ -344,7 +426,7 @@ export class NewProductPriceApplyService {
         },
       });
       if (!f?.isActive) {
-        err('factoryId', 'Nhà máy đã chọn không còn hoạt động — chọn lại');
+        need('factoryId', 'Nhà máy đã chọn không còn hoạt động — chọn lại');
       } else {
         const currency = (f.currency || 'VND').toUpperCase();
         const exchangeRate =
@@ -381,27 +463,133 @@ export class NewProductPriceApplyService {
       );
     }
 
-    if (ticket.misaCode) {
-      const dup = await this.prisma.product.count({
-        where: {
-          misa_code: ticket.misaCode,
-          ...(ticket.productId ? { id: { not: ticket.productId } } : {}),
-        },
-      });
-      if (dup)
-        warn(
-          'misaCode',
-          `Mã Misa "${ticket.misaCode}" đã gán cho ${dup} sản phẩm khác`,
-        );
-    }
+    // Sản phẩm nghi trùng: người dùng quyết định cập nhật hay vẫn tạo mới.
+    const duplicates =
+      alreadyCreated || linkCode
+        ? []
+        : findDuplicates(
+            ticket,
+            await this.prisma.product.findMany({
+              where: { isActive: true },
+              select: {
+                id: true,
+                code: true,
+                name: true,
+                unit: true,
+                misa_code: true,
+                tradeMarkId: true,
+              },
+            }),
+          );
 
     const images = asList(ticket.images);
     const documents = asList(ticket.documents);
     const packing = toNum(ticket.packingSpec);
+    let link: LinkInfo | null = null;
+    if (linked) {
+      if (linked.type === 1 || linked.type === 4)
+        warn(
+          'productCode',
+          `${linked.code} là combo / hàng sản xuất — giá vốn có thể được tính lại từ thành phần`,
+        );
+      const others = await this.prisma.newProductPriceTicket.findMany({
+        where: { productId: linked.id, id: { not: ticket.id } },
+        select: { code: true },
+        take: 3,
+      });
+      if (others.length)
+        warn(
+          'productCode',
+          `Sản phẩm ${linked.code} đã gắn với phiếu ${others.map((o) => o.code).join(', ')}`,
+        );
+      const value = <T>(field: string, v: T): T | null =>
+        invalid.has(field) ? null : v;
+      const fpNow =
+        factory &&
+        linked.factory_products.find((x) => x.factoryId === factory.id);
+      const bookPrice = new Map(
+        linked.priceBookDetails.map((d) => [d.priceBookId, toNum(d.price)]),
+      );
+      link = {
+        id: linked.id,
+        code: linked.code,
+        name: linked.name,
+        fields: buildLinkFields({
+          ticket: {
+            name: value('productName', ticket.productName?.trim()),
+            description: ticket.description?.trim() || null,
+            parentName: value('parentName', ticket.parentName),
+            middleName: value('middleName', ticket.middleName),
+            childName: value('childName', ticket.childName),
+            tradeMarkId: value('tradeMarkId', ticket.tradeMarkId),
+            tradeMarkName: ticket.tradeMarkName,
+            unit: value('unit', ticket.unit),
+            weightGram: toNum(ticket.netWeightGram),
+            conversionValue: packing && packing > 0 ? packing : null,
+            isDirectSale: ticket.isDirectSale,
+            misaCode: value('misaCode', ticket.misaCode),
+            factory: factory && { id: factory.id, text: factoryText(factory) },
+            images: images.map((x) => x.url),
+            documents: documents.map((x) => x.url),
+            costs: costs.flatMap((c) =>
+              c.cost === null
+                ? []
+                : [
+                    {
+                      ...c,
+                      cost: c.cost,
+                      branchIds: c.branches.map((b) => b.id),
+                    },
+                  ],
+            ),
+            prices,
+          },
+          product: {
+            name: linked.name,
+            description: linked.description,
+            parentName: linked.parentName,
+            middleName: linked.middleName,
+            childName: linked.childName,
+            tradeMarkId: linked.tradeMarkId,
+            tradeMarkName: linked.tradeMark?.name ?? null,
+            unit: linked.unit,
+            weightGram: toGram(toNum(linked.weight), linked.weightUnit),
+            conversionValue: toNum(linked.conversionValue),
+            isDirectSale: linked.isDirectSale,
+            misaCode: linked.misa_code || null,
+            factoryText:
+              fpNow && factory
+                ? factoryText({
+                    name: factory.name,
+                    referencePrice: toNum(fpNow.referencePrice),
+                    currency: fpNow.currency || 'VND',
+                    exchangeRate: toNum(fpNow.exchangeRate),
+                    moqValue: toNum(fpNow.moqValue),
+                  })
+                : null,
+            images: linked.images.map((x) => x.image),
+            documents: linked.documents.map((x) => x.url),
+            costs: Object.fromEntries(
+              linked.inventories.map((x) => [x.branchId, toNum(x.cost)]),
+            ),
+            prices: Object.fromEntries(
+              prices.map((x) => [
+                x.key,
+                x.priceBookId === null
+                  ? toNum(linked.basePrice)
+                  : (bookPrice.get(x.priceBookId) ?? null),
+              ]),
+            ),
+          },
+        }),
+      };
+    }
     return {
       ok: !issues.some((i) => i.severity === 'error'),
       issues,
       alreadyCreated,
+      duplicates,
+      link,
       plan: {
         product: {
           code: ticket.productCode,
@@ -430,7 +618,7 @@ export class NewProductPriceApplyService {
     };
   }
 
-  async apply(id: number, user: NppUser) {
+  async apply(id: number, user: NppUser, dto: NppApplyDto = {}) {
     const [ticket, cfg] = await Promise.all([
       this.service.getTicketOrThrow(id),
       this.nppConfig.get(),
@@ -445,43 +633,42 @@ export class NewProductPriceApplyService {
         'Bạn không có quyền áp dụng tạo sản phẩm cho phiếu này',
       );
     }
-    const preview = await this.buildPreview(ticket, cfg);
+    if (dto.createNew && (dto.productCode?.trim() || ticket.productCode)) {
+      throw new BadRequestException(
+        'Phiếu đã khai mã sản phẩm có sẵn — xóa mã ở "Chuẩn hóa thông tin" nếu muốn tạo mới',
+      );
+    }
+    const preview = await this.buildPreview(ticket, cfg, dto.productCode);
     if (!preview.ok) {
       const errors = preview.issues
         .filter((i) => i.severity === 'error')
         .map((i) => i.message);
-      throw new BadRequestException(
-        `Chưa thể tạo sản phẩm: ${errors.join('; ')}`,
-      );
+      throw new BadRequestException(`Chưa thể áp dụng: ${errors.join('; ')}`);
     }
+
+    const blocking = preview.duplicates.filter((d) => d.blocking);
+    if (blocking.length) {
+      const codes = blocking.map((d) => d.code).join(', ');
+      if (!dto.createNew) {
+        throw new BadRequestException(
+          `Nghi trùng với sản phẩm ${codes} — chọn cập nhật sản phẩm đó hoặc xác nhận vẫn tạo mới`,
+        );
+      }
+      const seen = new Set(dto.seenDuplicateIds ?? []);
+      if (blocking.some((d) => !seen.has(d.id))) {
+        throw new ConflictException(
+          `Vừa có thêm sản phẩm nghi trùng (${codes}), vui lòng xem lại`,
+        );
+      }
+    }
+    if (preview.link) return this.applyToExisting(ticket, preview, user, dto);
 
     let productId = ticket.productId;
     let productCode = ticket.productCode;
 
     // Bước 1 — tạo sản phẩm (chỉ khi chưa tạo; lần áp dụng lại bỏ qua bước này).
     if (!productId) {
-      const now = new Date();
-      const claim = await this.prisma.newProductPriceTicket.updateMany({
-        where: {
-          id,
-          stage: NPP_STAGE.DATA,
-          productId: null,
-          OR: [
-            { appliedById: null },
-            { appliedAt: { lt: new Date(now.getTime() - CLAIM_TTL_MS) } },
-          ],
-        },
-        data: {
-          appliedById: user.id,
-          appliedByName: user.name ?? null,
-          appliedAt: now,
-        },
-      });
-      if (claim.count !== 1) {
-        throw new ConflictException(
-          'Phiếu đang được áp dụng, vui lòng đợi rồi tải lại',
-        );
-      }
+      await this.claim(id, user);
 
       try {
         const images = asList(ticket.images);
@@ -520,10 +707,7 @@ export class NewProductPriceApplyService {
         productId = created.id as number;
         productCode = created.code as string;
       } catch (error) {
-        await this.prisma.newProductPriceTicket.updateMany({
-          where: { id, productId: null, appliedById: user.id },
-          data: { appliedById: null, appliedByName: null, appliedAt: null },
-        });
+        await this.releaseClaim(id, user);
         throw error;
       }
 
@@ -726,5 +910,311 @@ export class NewProductPriceApplyService {
           },
     ]);
     return this.service.findOne(id, user);
+  }
+
+  /** Giành phiếu để áp dụng (chống 2 người bấm cùng lúc; tự hết hạn sau CLAIM_TTL_MS). */
+  private async claim(id: number, user: NppUser) {
+    const now = new Date();
+    const claim = await this.prisma.newProductPriceTicket.updateMany({
+      where: {
+        id,
+        stage: NPP_STAGE.DATA,
+        productId: null,
+        OR: [
+          { appliedById: null },
+          { appliedAt: { lt: new Date(now.getTime() - CLAIM_TTL_MS) } },
+        ],
+      },
+      data: {
+        appliedById: user.id,
+        appliedByName: user.name ?? null,
+        appliedAt: now,
+      },
+    });
+    if (claim.count !== 1) {
+      throw new ConflictException(
+        'Phiếu đang được áp dụng, vui lòng đợi rồi tải lại',
+      );
+    }
+  }
+
+  private async releaseClaim(id: number, user: NppUser) {
+    await this.prisma.newProductPriceTicket.updateMany({
+      where: { id, productId: null, appliedById: user.id },
+      data: { appliedById: null, appliedByName: null, appliedAt: null },
+    });
+  }
+
+  /**
+   * Áp dụng phiếu vào sản phẩm ĐÃ CÓ: chỉ ghi các mục được tick trong `link.fields`.
+   * Mã hàng, tồn kho và mọi trường phiếu không có đều giữ nguyên. Phiếu chỉ được gắn sản phẩm
+   * ở transaction cuối, nên lỗi giữa chừng thì bấm lại được.
+   */
+  private async applyToExisting(
+    ticket: NewProductPriceTicket,
+    preview: ApplyPreview,
+    user: NppUser,
+    dto: NppApplyDto,
+  ) {
+    const { plan } = preview;
+    const link = preview.link!;
+    if (!dto.fields) {
+      throw new BadRequestException(
+        'Vui lòng xem bảng so sánh và chọn các mục cần cập nhật',
+      );
+    }
+    const picked = link.fields.filter((f) => dto.fields!.includes(f.key));
+    const on = new Set(picked.map((f) => f.key));
+    const costs = plan.costs.filter((c) => on.has(`cost:${c.group}`));
+    const prices = plan.prices.filter((x) => on.has(`price:${x.key}`));
+    const productId = link.id;
+    const before = (await this.loadLinked(link.code))!;
+    const costBefore = new Map(
+      before.inventories.map((x) => [x.branchId, toNum(x.cost)]),
+    );
+    const bookBefore = new Map(
+      before.priceBookDetails.map((d) => [d.priceBookId, toNum(d.price)]),
+    );
+
+    await this.claim(ticket.id, user);
+    const now = new Date();
+    try {
+      const info: UpdateProductDto = {};
+      if (on.has('name')) info.name = ticket.productName.trim();
+      if (on.has('description')) info.description = ticket.description!.trim();
+      if (on.has('parentName')) info.parentName = ticket.parentName!;
+      if (on.has('middleName')) info.middleName = ticket.middleName!;
+      if (on.has('childName')) info.childName = ticket.childName!;
+      if (on.has('tradeMarkId')) info.tradeMarkId = ticket.tradeMarkId!;
+      if (on.has('unit')) info.unit = ticket.unit!;
+      if (on.has('weight')) {
+        info.weight = toNum(ticket.netWeightGram)!;
+        info.weightUnit = 'g';
+      }
+      if (on.has('conversionValue'))
+        info.conversionValue = plan.product.conversionValue!;
+      if (on.has('isDirectSale')) info.isDirectSale = ticket.isDirectSale!;
+      if (Object.keys(info).length) {
+        // Không đổi tên thì giữ nguyên tên đầy đủ đang có
+        if (!info.name && before.fullName) info.fullName = before.fullName;
+        await this.products.update(productId, info, user.id);
+      }
+
+      if (on.has('factory') && plan.factory) {
+        const fp = plan.factory;
+        const existing = before.factory_products.find(
+          (x) => x.factoryId === fp.id,
+        );
+        const values = {
+          referencePrice: fp.referencePrice ?? undefined,
+          currency: fp.currency,
+          exchangeRate: fp.exchangeRate ?? undefined,
+          ...(fp.moqValue !== null
+            ? {
+                moq: fp.moqValue,
+                moqValue: fp.moqValue,
+                moqUnit: 'CARTON' as const,
+                moqBasis: 'QUANTITY' as const,
+              }
+            : {}),
+          reason: `Áp dụng từ phiếu bảng giá SP mới ${ticket.code}`,
+        };
+        if (existing) {
+          await this.factoryProducts.update(
+            existing.id,
+            values,
+            user.id,
+            user.name ?? null,
+          );
+        } else {
+          const hasPrimary = before.factory_products.some(
+            (x) => x.isActive && x.role !== 'backup',
+          );
+          await this.factoryProducts.create(
+            {
+              ...values,
+              factoryId: fp.id,
+              productId,
+              role: hasPrimary ? 'backup' : 'primary',
+              priority: 0,
+            },
+            user.id,
+            user.name ?? null,
+          );
+        }
+      }
+
+      await this.prisma.$transaction(async (tx) => {
+        for (const c of costs) {
+          for (const b of c.branches) {
+            await tx.inventory.upsert({
+              where: { productId_branchId: { productId, branchId: b.id } },
+              update: { cost: c.cost! },
+              create: {
+                productId,
+                productCode: link.code,
+                productName: info.name ?? link.name,
+                branchId: b.id,
+                branchName: b.name,
+                cost: c.cost!,
+              },
+            });
+          }
+        }
+
+        const data: Prisma.ProductUpdateInput = {};
+        if (on.has('misa')) {
+          data.misa_code = ticket.misaCode!;
+          data.misa_name = plan.product.misaName ?? '';
+          data.misa_unit = plan.product.misaUnit ?? '';
+        }
+        const base = prices.find((x) => x.priceBookId === null);
+        if (base) data.basePrice = base.price;
+        if (Object.keys(data).length)
+          await tx.product.update({ where: { id: productId }, data });
+
+        for (const x of prices) {
+          if (!x.priceBookId) continue;
+          await tx.priceBookDetail.upsert({
+            where: {
+              priceBookId_productId: { priceBookId: x.priceBookId, productId },
+            },
+            create: { priceBookId: x.priceBookId, productId, price: x.price },
+            update: { price: x.price, isActive: true },
+          });
+        }
+
+        // Ảnh / tài liệu: chỉ thêm cái chưa có, không xóa cái đang có.
+        if (on.has('images')) {
+          const have = new Set(before.images.map((x) => x.image));
+          const add = asList(ticket.images).filter((x) => !have.has(x.url));
+          const main = add.findIndex((x) => x.isPrimary);
+          await tx.productImage.createMany({
+            data: add.map((x, i) => ({
+              productId,
+              image: x.url,
+              isPrimary: !have.size && i === Math.max(main, 0),
+            })),
+          });
+        }
+        if (on.has('documents')) {
+          const have = new Set(before.documents.map((x) => x.url));
+          await tx.productDocument.createMany({
+            data: asList(ticket.documents)
+              .filter((x) => !have.has(x.url))
+              .map((x) => ({
+                productId,
+                url: x.url,
+                originalName: x.originalName ?? null,
+                mimetype: x.mimetype ?? null,
+                size: x.size ?? null,
+              })),
+          });
+        }
+
+        const applyResult = {
+          mode: 'link',
+          product: { id: productId, code: link.code },
+          fields: picked.map((f) => ({
+            key: f.key,
+            label: f.label,
+            format: f.format,
+            from: f.current,
+            to: f.next,
+          })),
+          appliedAt: now,
+        };
+        const res = await tx.newProductPriceTicket.updateMany({
+          where: { id: ticket.id, stage: NPP_STAGE.DATA, productId: null },
+          data: {
+            productId,
+            productCode: link.code,
+            stage: NPP_STAGE.DONE,
+            status: computeStatus({ ...ticket, stage: NPP_STAGE.DONE } as any),
+            stageEnteredAt: now,
+            doneAt: now,
+            applyResult: applyResult as any,
+            appliedAt: now,
+            appliedById: user.id,
+            appliedByName: user.name ?? null,
+            updatedById: user.id,
+            updatedByName: user.name ?? null,
+          },
+        });
+        if (res.count !== 1)
+          throw new ConflictException(
+            'Phiếu đã được cập nhật, vui lòng tải lại',
+          );
+        await tx.newProductPriceEvent.create({
+          data: {
+            ticketId: ticket.id,
+            type: NPP_EVENT.APPLIED,
+            fromStage: NPP_STAGE.DATA,
+            toStage: NPP_STAGE.DONE,
+            content: `Cập nhật sản phẩm đã có ${link.code}`,
+            data: applyResult as any,
+            actorId: user.id,
+            actorName: user.name ?? null,
+          },
+        });
+      });
+    } catch (error) {
+      await this.releaseClaim(ticket.id, user);
+      throw error;
+    }
+
+    this.larkProductSync.enqueueSync(productId);
+    this.service.audit(
+      ticket,
+      user,
+      'new_product_price.apply',
+      `Áp dụng phiếu ${ticket.code} vào sản phẩm đã có ${link.code}${picked.length ? `: ${picked.map((f) => f.label).join(', ')}` : ''}`,
+    );
+
+    // Tin cho người theo dõi giá Shopee: chỉ giá đã ghi, luôn kèm giá Shopee.
+    const bookNow = (x: { priceBookId: number | null }) =>
+      x.priceBookId === null
+        ? toNum(before.basePrice)
+        : (bookBefore.get(x.priceBookId) ?? null);
+    const changes: PriceNoticeChange[] = costs.flatMap((c) =>
+      c.branches
+        .filter((b) => costBefore.get(b.id) !== c.cost)
+        .map((b) => ({
+          targetName: `Giá vốn ${b.name}`,
+          before: costBefore.get(b.id) ?? null,
+          after: c.cost,
+        })),
+    );
+    const sgRetail = prices.find((x) => x.key === 'SG_RETAIL');
+    if (sgRetail)
+      changes.push({
+        targetName: sgRetail.priceBookName,
+        before: bookNow(sgRetail),
+        after: sgRetail.price,
+      });
+    const shopee = prices.find((x) => x.key === 'SHOPEE');
+    if (shopee) {
+      changes.push({
+        targetName: shopee.priceBookName,
+        before: bookNow(shopee),
+        after: shopee.price,
+      });
+    } else {
+      const target = (await this.nppConfig.get()).priceTargets.SHOPEE;
+      const current =
+        typeof target === 'number' ? (bookBefore.get(target) ?? null) : null;
+      changes.push({
+        targetName: 'Giá Shopee',
+        before: current,
+        after: current,
+        unchanged: true,
+      });
+    }
+    this.notify.sendProductCreated(
+      ticket.id,
+      { actorId: user.id, updatedFields: picked.map((f) => f.label) },
+      changes,
+    );
+    return this.service.findOne(ticket.id, user);
   }
 }

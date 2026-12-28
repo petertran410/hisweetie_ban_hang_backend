@@ -206,6 +206,7 @@ export const FIELD_LABELS: Record<string, string> = {
   deliveryTerms: 'Điều kiện giao hàng',
   importName: 'Tên hàng nhập khẩu',
   isDirectSale: 'Được bán trực tiếp',
+  productCode: 'Mã sản phẩm đã có',
   arrivalDate: 'Thời gian hàng về',
   launchDate: 'Thời gian ra mắt',
   packingSpec: 'Quy cách đóng gói',
