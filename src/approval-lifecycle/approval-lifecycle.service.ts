@@ -80,6 +80,30 @@ type ApprovalEvent = {
 };
 
 /** Đơn nhân viên tạo trực tiếp trên Lark (POS nhận về với clientUuid LARK:...). */
+/** Lúc đơn bị xóa trên Lark (admin xóa sau khi duyệt vẫn giữ end_time cũ). */
+function larkDeletedAt(detail: any): Date {
+  const timeline: any[] = Array.isArray(detail?.timeline)
+    ? detail.timeline
+    : [];
+  const step = timeline.filter((item) => item?.type === 'DELETE').pop();
+  return larkTime(step?.create_time) ?? new Date();
+}
+
+/**
+ * Đơn tạo trên Lark đã duyệt rồi bị admin xóa: xử lý như thu hồi. Đơn duyệt tuần
+ * POS tạo không áp dụng.
+ */
+function isDeletedAfterApproval(
+  current: { status: string; clientUuid?: string | null },
+  next: ApprovalInstanceStatus,
+) {
+  return (
+    next === 'DELETED' &&
+    current.status === 'APPROVED' &&
+    isLarkCreated(current.clientUuid)
+  );
+}
+
 function isLarkCreated(clientUuid: string | null | undefined) {
   return String(clientUuid || '').startsWith('LARK:');
 }
@@ -1393,7 +1417,11 @@ export class ApprovalLifecycleService implements OnApplicationBootstrap {
         instanceCode,
         status,
         actor,
-        status === 'PENDING' ? undefined : larkTime(detail?.end_time),
+        status === 'PENDING'
+          ? undefined
+          : status === 'DELETED'
+            ? larkDeletedAt(detail)
+            : larkTime(detail?.end_time),
         detail,
       );
     else await this.syncLarkEntry(requestId, actor);
@@ -1436,6 +1464,108 @@ export class ApprovalLifecycleService implements OnApplicationBootstrap {
         );
       }
     }
+  }
+
+  /**
+   * Admin xóa đơn đã duyệt thì Lark không báo webhook: hỏi lại từng đơn. Đơn
+   * duyệt trong 7 ngày hỏi mỗi giờ, trong 60 ngày hỏi mỗi đêm.
+   */
+  @Cron('37 * * * *')
+  recheckRecentApprovedScheduled() {
+    return runExclusive('approval-lark-recheck', LOCK_TTL_LONG, () =>
+      this.recheckApprovedInstances(7),
+    );
+  }
+
+  @Cron('50 2 * * *', { timeZone: 'Asia/Ho_Chi_Minh' })
+  recheckApprovedScheduled() {
+    return runExclusive('approval-lark-recheck-60d', LOCK_TTL_LONG, () =>
+      this.recheckApprovedInstances(60),
+    );
+  }
+
+  async recheckApprovedInstances(days: number) {
+    const rows = await this.larkMirror.approvedSince(
+      new Date(Date.now() - days * 86400000),
+    );
+    const queue = [...rows];
+    let deleted = 0;
+    let failed = 0;
+    const worker = async () => {
+      for (let row = queue.shift(); row; row = queue.shift()) {
+        const actor = auditActor.system('CRON', 'cron:recheckApproved');
+        try {
+          if (row.status === 'DELETED') {
+            await this.closeDeletedInstance(row, actor);
+            continue;
+          }
+          const detail: any = await this.getInstance(row.instanceCode);
+          // Chỉ khi Lark nói rõ đã xóa; lỗi hay trạng thái khác thì giữ nguyên.
+          if (this.parseStatus(detail?.status) !== 'DELETED') continue;
+          await this.applyDeletedInstance(row, detail, actor);
+          deleted += 1;
+        } catch (error: any) {
+          failed += 1;
+          this.logger.warn(
+            `Không kiểm tra lại được đơn Lark ${row.instanceCode}: ${error?.message}`,
+          );
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: 4 }, worker));
+    if (deleted || failed)
+      this.logger.log(
+        `Kiểm tra lại ${rows.length} đơn Lark đã duyệt: ${deleted} đơn đã bị xóa, ${failed} lỗi`,
+      );
+    return { checked: rows.length, deleted, failed };
+  }
+
+  /** Lark báo đơn đã duyệt nay bị xóa: hủy phiếu, hoàn quỹ, cập nhật bản sao. */
+  private async applyDeletedInstance(
+    row: { instanceCode: string; approvalCode: string },
+    detail: any,
+    actor: AuditActor,
+  ) {
+    const kind = this.larkFormKind(row.approvalCode);
+    if (!kind) return;
+    const request = await this.prisma.approvalRequest.findUnique({
+      where: { instanceCode: row.instanceCode },
+      select: { id: true, clientUuid: true },
+    });
+    if (request && !isLarkCreated(request.clientUuid)) return;
+    if (request)
+      await this.applyLarkStatus(
+        request.id,
+        row.instanceCode,
+        'DELETED',
+        actor,
+        larkDeletedAt(detail),
+        detail,
+      );
+    await this.larkMirror.save({
+      instanceCode: row.instanceCode,
+      approvalCode: row.approvalCode,
+      kind,
+      detail,
+      ...(request ? { approvalRequestId: request.id } : {}),
+    });
+    await this.closeDeletedInstance(
+      {
+        instanceCode: row.instanceCode,
+        approvalRequestId: request?.id ?? null,
+      },
+      actor,
+    );
+  }
+
+  /** Hủy phiếu / dòng quỹ còn lại của đơn đã xóa; làm rồi thì không làm gì. */
+  private async closeDeletedInstance(
+    row: { instanceCode: string; approvalRequestId: number | null },
+    actor: AuditActor,
+  ) {
+    if (row.approvalRequestId)
+      await this.larkMirror.ensureEntry(row.approvalRequestId, actor);
+    else await this.larkMirror.ensureVehicleCareEntry(row.instanceCode, actor);
   }
 
   private async replayOrphanEvents(
@@ -1536,7 +1666,9 @@ export class ApprovalLifecycleService implements OnApplicationBootstrap {
             'cron:reconcilePending',
             posRequester(request),
           ),
-          this.parseEventTime(detail?.end_time || detail?.start_time),
+          status === 'DELETED'
+            ? larkDeletedAt(detail)
+            : this.parseEventTime(detail?.end_time || detail?.start_time),
           detail,
         );
       } catch (error: any) {
@@ -1670,7 +1802,7 @@ export class ApprovalLifecycleService implements OnApplicationBootstrap {
   ) {
     const hint = await this.prisma.approvalRequest.findUnique({
       where: { id: requestId },
-      select: { status: true, lastEventAt: true },
+      select: { status: true, lastEventAt: true, clientUuid: true },
     });
     if (!hint) return;
     if (
@@ -1689,13 +1821,14 @@ export class ApprovalLifecycleService implements OnApplicationBootstrap {
     if (
       nextRank === hintRank &&
       hint.status !== status &&
-      hint.status !== 'PENDING'
+      hint.status !== 'PENDING' &&
+      !isDeletedAfterApproval(hint, status)
     ) {
       return;
     }
 
     let detail = knownDetail || null;
-    if (!detail && status !== 'DELETED') {
+    if (!detail) {
       try {
         detail = await this.getInstance(instanceCode);
       } catch (error: any) {
@@ -1740,7 +1873,8 @@ export class ApprovalLifecycleService implements OnApplicationBootstrap {
       if (
         nextRank === currentRank &&
         current.status !== status &&
-        current.status !== 'PENDING'
+        current.status !== 'PENDING' &&
+        !isDeletedAfterApproval(current, status)
       ) {
         return;
       }

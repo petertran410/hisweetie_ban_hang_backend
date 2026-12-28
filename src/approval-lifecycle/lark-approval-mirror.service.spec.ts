@@ -399,6 +399,7 @@ describe('LarkApprovalMirrorService.ensureEntry', () => {
     prisma.$transaction = jest.fn(async (callback: any) => callback(prisma));
     const ledger: any = {
       lock: jest.fn(),
+      cancelPostedTransfer: jest.fn(),
       releaseCancelled: jest.fn(async (_tx: any, row: any) =>
         Object.assign(row, { status: 'CANCELLED', entryId: null }),
       ),
@@ -709,6 +710,17 @@ describe('LarkApprovalMirrorService.ensureEntry', () => {
       expect(f.entries[0].status).toBe('CANCELLED');
     });
 
+    it('cancels the transfer slip when the approved order is deleted on Lark', async () => {
+      const f = transfer();
+      await f.service.ensureVehicleCareEntry('INST-1');
+      Object.assign(f.mirror, { status: 'DELETED' });
+      await f.service.ensureVehicleCareEntry('INST-1');
+      expect(f.entries[0]).toMatchObject({
+        status: 'CANCELLED',
+        cancelReason: 'Đơn bị xóa trên Lark Approval',
+      });
+    });
+
     it('does nothing for pending, ordinary or cash vouchers', async () => {
       for (const over of [
         { status: 'PENDING' },
@@ -736,6 +748,53 @@ describe('LarkApprovalMirrorService.ensureEntry', () => {
         note: 'Thay má phanh | Xe trên đơn Lark không có trong danh sách xe POS',
       });
     });
+  });
+
+  it('cancels the entry and the receipt fund row when Lark deletes an approved receipt', async () => {
+    const f = setup({
+      request: { sourceType: 'INTERNAL_FUND_RECEIPT' },
+      mirror: { direction: 'RECEIPT', formKind: 'PHIEU_THU' },
+      fundRow: {
+        id: 71,
+        status: 'POSTED',
+        entryId: null,
+        branchId: 6,
+        occurredAt: approvedAt,
+        sourceKey: 'RECEIPT:50',
+      },
+    });
+    await f.service.ensureEntry(50);
+    const request = await f.prisma.approvalRequest.findUnique();
+    request.status = 'DELETED';
+    await f.service.ensureEntry(50);
+    expect(f.entries[0]).toMatchObject({
+      status: 'CANCELLED',
+      cancelReason: 'Đơn bị xóa trên Lark Approval',
+    });
+    expect(f.fundRow!.status).toBe('CANCELLED');
+    expect(f.ledger.releaseCancelled.mock.calls[0][3]).toBe(
+      'Đơn bị xóa trên Lark Approval',
+    );
+  });
+
+  it.each([
+    ['DELETED', 'Đơn bị xóa trên Lark Approval'],
+    ['REVERTED', 'Đơn bị thu hồi trên Lark Approval'],
+  ])('returns a fund transfer when the order is %s', async (status, reason) => {
+    const f = setup({
+      request: { sourceType: 'INTERNAL_FUND_TRANSFER', sourceId: 12, status },
+      mirror: { formKind: 'PHIEU_THU', inScope: false },
+      fundRow: null,
+    });
+    await f.service.ensureEntry(50);
+    expect(f.ledger.cancelPostedTransfer).toHaveBeenCalledWith(
+      f.prisma,
+      12,
+      9,
+      reason,
+      expect.objectContaining({ onBehalfOfUserId: 9 }),
+    );
+    expect(f.entries).toHaveLength(0);
   });
 
   it('cancels the entry and the receipt fund row when Lark revokes an approved receipt', async () => {

@@ -681,6 +681,8 @@ export class AnalyticsBcDinhKiService {
     const all = [...R, ...T]
       .filter((r) => r.to >= POS_GO_LIVE)
       .map((r) => (r.from < POS_GO_LIVE ? { ...r, from: POS_GO_LIVE } : r));
+    // Ghi rõ kiểu mảng rỗng: để TypeScript tự suy thì có lúc ra never[], lỗi build.
+    const noRows: Awaited<ReturnType<typeof this.ledgerTotals>> = [];
     const [rows, exp, overrides, pending] = all.length
       ? await Promise.all([
           this.ledgerTotals(fq, all, {
@@ -697,7 +699,7 @@ export class AnalyticsBcDinhKiService {
               })
             : { count: 0, amount: 0 },
         ])
-      : [[], [], new Map(), { count: 0, amount: 0 }];
+      : [noRows, [], new Map(), { count: 0, amount: 0 }];
 
     const groupCache = new Map<string, ExpenseGroupOrUnmapped>();
     const groupOf = (item: string) => {

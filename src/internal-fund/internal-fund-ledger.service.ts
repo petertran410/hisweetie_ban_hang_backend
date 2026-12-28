@@ -1117,6 +1117,66 @@ export class InternalFundLedgerService {
     );
   }
 
+  /**
+   * Đơn chuyển tiền giữa hai quỹ đã duyệt rồi bị thu hồi / xóa trên Lark: hủy
+   * các dòng quỹ còn hiệu lực. Chưa ghi quỹ hoặc đã hủy thì không làm gì.
+   */
+  async cancelPostedTransfer(
+    tx: Prisma.TransactionClient,
+    transferId: number,
+    userId: number,
+    reason: string,
+    actor: AuditActor,
+  ) {
+    const found = await tx.internalFundTransfer.findUnique({
+      where: { id: transferId },
+    });
+    if (!found) return;
+    await this.lock(tx, [found.sourceBranchId, found.destinationBranchId]);
+    const transfer = await tx.internalFundTransfer.findUnique({
+      where: { id: transferId },
+    });
+    if (transfer?.status !== 'POSTED') return;
+    await this.withLog(tx, async (log) => {
+      const legs = await tx.internalFundTransaction.findMany({
+        where: { transferId, status: 'POSTED' },
+        orderBy: { id: 'asc' },
+      });
+      for (const leg of legs)
+        await this.releaseCancelledInto(tx, leg, userId, reason, actor, log);
+      await tx.internalFundTransfer.update({
+        where: { id: transferId },
+        data: {
+          status: 'CANCELLED',
+          cancelledAt: new Date(),
+          cancelledBy: userId,
+          cancelReason: reason,
+        },
+      });
+      this.record(log, () => ({
+        action: 'FIN_FUND_TRANSFER_CANCEL',
+        entityType: FINANCE_AUDIT_ENTITY.FUND_TRANSFER,
+        entityId: transfer.id,
+        entityCode: transfer.code,
+        branchId: transfer.sourceBranchId,
+        actor,
+        params: { code: transfer.code, reasonSuffix: reasonSuffix(reason) },
+        changes: this.statusChange(
+          FINANCE_AUDIT_ENTITY.FUND_TRANSFER,
+          'status',
+          'POSTED',
+          'CANCELLED',
+        ),
+        metadata: {
+          statusBefore: 'POSTED',
+          approvalRequestId: transfer.approvalRequestId ?? null,
+          cancelledTransactionIds: legs.map((leg) => leg.id),
+          cancelledTransactionCodes: legs.map((leg) => leg.code),
+        },
+      }));
+    });
+  }
+
   private transferStatusEntry(
     transfer: {
       id: number;
@@ -1263,12 +1323,12 @@ export class InternalFundLedgerService {
     const by =
       actor ?? auditActor.system('LARK', LARK_TRIGGER, request.createdById);
     const key = `${kind.keyPrefix}:${request.id}`;
-    if (request.status === 'REVERTED') {
+    if (request.status === 'REVERTED' || request.status === 'DELETED') {
       await this.cancelBySource(
         tx,
         key,
         request.createdById,
-        `Đơn ${kind.label} bị thu hồi trên Lark`,
+        `Đơn ${kind.label} bị ${request.status === 'DELETED' ? 'xóa' : 'thu hồi'} trên Lark`,
         by,
       );
       return;

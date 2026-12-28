@@ -41,6 +41,11 @@ import {
 export const LARK_APPROVED_REASON = 'Đã duyệt trên Lark Approval';
 export const LARK_REVOKED_REASON = 'Đơn bị thu hồi trên Lark Approval';
 
+export const LARK_DELETED_REASON = 'Đơn bị xóa trên Lark Approval';
+
+const closedReason = (status: string) =>
+  status === 'DELETED' ? LARK_DELETED_REASON : LARK_REVOKED_REASON;
+
 const CLOSED_STATUSES = ['REVERTED', 'REJECTED', 'CANCELED', 'DELETED'];
 
 const DAY = 86400000;
@@ -288,6 +293,26 @@ export class LarkApprovalMirrorService {
   }
 
   /**
+   * Đơn POS đang ghi "Đã duyệt", duyệt từ `since`: để hỏi lại Lark xem còn
+   * không. Kèm đơn đã biết bị xóa, để làm nốt nếu lần trước hủy phiếu bị lỗi.
+   */
+  approvedSince(since: Date) {
+    return this.prisma.larkApprovalInstance.findMany({
+      where: {
+        status: { in: ['APPROVED', 'DELETED'] },
+        completedAt: { gte: since },
+      },
+      orderBy: { completedAt: 'desc' },
+      select: {
+        instanceCode: true,
+        approvalCode: true,
+        status: true,
+        approvalRequestId: true,
+      },
+    });
+  }
+
+  /**
    * Đơn tiền mặt Kho HN / Kho SG đã duyệt thành một dòng Đã chi / Đã thu ở Tài
    * chính nội bộ (gắn với dòng quỹ đã ghi, không ghi quỹ lần nữa); đơn bị thu
    * hồi thì hủy dòng đó.
@@ -310,6 +335,29 @@ export class LarkApprovalMirrorService {
         where: { id: mirror.id },
         data: { approvalRequestId: request.id },
       });
+    // Chuyển tiền giữa hai quỹ không có phiếu: thu hồi / xóa thì hoàn cả hai quỹ.
+    if (
+      request.sourceType === 'INTERNAL_FUND_TRANSFER' &&
+      request.sourceId &&
+      ['REVERTED', 'DELETED'].includes(request.status)
+    ) {
+      const transferId = request.sourceId;
+      const base = actor ?? auditActor.system('LARK', 'lark-approval');
+      await this.prisma.$transaction((tx) =>
+        this.fundLedger.cancelPostedTransfer(
+          tx,
+          transferId,
+          request.createdById,
+          closedReason(request.status),
+          {
+            ...base,
+            onBehalfOfUserId:
+              mirror.requesterId ?? base.onBehalfOfUserId ?? null,
+          },
+        ),
+      );
+      return null;
+    }
     if (!mirror.inScope || !mirror.branchId || !mirror.direction) return null;
     const amount = mirror.cashAmount ?? mirror.amount;
     if (!amount) return null;
@@ -350,7 +398,7 @@ export class LarkApprovalMirrorService {
         // PHIẾU CHI / PHIẾU CHI KHO đã hủy dòng quỹ khi thu hồi; PHIẾU THU thì chưa.
         const fundKey = fundSourceKey(request.sourceType, request.id);
         const fundRow =
-          request.status === 'REVERTED' && fundKey
+          ['REVERTED', 'DELETED'].includes(request.status) && fundKey
             ? await tx.internalFundTransaction.findUnique({
                 where: { sourceKey: fundKey },
               })
@@ -360,11 +408,12 @@ export class LarkApprovalMirrorService {
             tx,
             fundRow,
             request.createdById,
-            LARK_REVOKED_REASON,
+            closedReason(request.status),
             by,
           );
         return this.cancelEntry(tx, existing, request.createdById, by, {
           ...auditMeta,
+          approvalStatus: request.status,
           fundTransactionId: fundRow?.id ?? null,
         });
       }
@@ -523,8 +572,9 @@ export class LarkApprovalMirrorService {
     existing: InternalFinanceEntry | null,
     userId: number,
     by: AuditActor,
-    metadata: Record<string, unknown>,
+    metadata: Record<string, unknown> & { approvalStatus: string },
   ) {
+    const reason = closedReason(metadata.approvalStatus);
     if (!existing || existing.status === INTERNAL_FINANCE_STATUS.CANCELLED)
       return existing;
     // Chụp dòng trước khi hủy để ghi lịch sử.
@@ -533,7 +583,7 @@ export class LarkApprovalMirrorService {
       where: { id: existing.id },
       data: {
         status: INTERNAL_FINANCE_STATUS.CANCELLED,
-        cancelReason: LARK_REVOKED_REASON,
+        cancelReason: reason,
         cancelledAt: new Date(),
         cancelledBy: userId,
         cashIssued: false,
@@ -550,7 +600,7 @@ export class LarkApprovalMirrorService {
       params: {
         kindLabel: entryKindLabel(before.category),
         code: before.code,
-        reasonSuffix: reasonSuffix(LARK_REVOKED_REASON),
+        reasonSuffix: reasonSuffix(reason),
       },
       changes: [
         ...this.financeAudit.diff(
@@ -606,9 +656,11 @@ export class LarkApprovalMirrorService {
       reverted?: boolean;
     } | null;
     const status =
-      eventStatus === 'REVERTED' || detail?.reverted === true
-        ? 'REVERTED'
-        : mirror.status;
+      eventStatus === 'DELETED' || mirror.status === 'DELETED'
+        ? 'DELETED'
+        : eventStatus === 'REVERTED' || detail?.reverted === true
+          ? 'REVERTED'
+          : mirror.status;
     const closed = CLOSED_STATUSES.includes(status);
     if (!closed && status !== 'APPROVED') return null;
     const form = parseForm(detail?.form);
