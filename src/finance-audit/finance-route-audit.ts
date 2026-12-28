@@ -158,6 +158,10 @@ const ROUTES = {
   'InternalFinanceController.cancelFuelAdvanceEntry': [
     'FIN_FUEL_ADVANCE_CANCEL',
   ],
+  'InternalFinanceController.setFuelAdvanceExcluded': [
+    'FIN_FUEL_ADVANCE_EXCLUDE',
+    'FIN_FUEL_ADVANCE_INCLUDE',
+  ],
   'InternalFinanceController.updateVehicleEntry': ['FIN_ENTRY_UPDATE'],
   // cancelExpenseInTx
   'InternalFinanceController.cancelVehicleEntry': [

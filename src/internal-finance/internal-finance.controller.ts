@@ -46,6 +46,7 @@ import {
   UpdateVehicleEntryDto,
   CreateFuelAdvanceEntryDto,
   FuelAdvanceQueryDto,
+  SetFuelAdvanceExcludedDto,
   VehicleEntryQueryDto,
 } from './dto';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
@@ -518,6 +519,18 @@ export class InternalFinanceController {
     @CurrentUser() user: any,
   ) {
     return this.service.cancelFuelAdvanceEntry(id, dto.reason, user);
+  }
+
+  @Patch('fuel-advance/usages/:id')
+  @ApiOperation({
+    summary: 'Move one Kho HN fuel expense to weekly approval, or back',
+  })
+  setFuelAdvanceExcluded(
+    @Param('id', ParseIntPipe) id: number,
+    @Body() dto: SetFuelAdvanceExcludedDto,
+    @CurrentUser() user: any,
+  ) {
+    return this.service.setFuelAdvanceExcluded(id, dto, user);
   }
 
   @Patch('vehicle-entries/:id')

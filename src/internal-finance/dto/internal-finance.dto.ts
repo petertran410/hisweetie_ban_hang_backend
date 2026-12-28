@@ -487,6 +487,18 @@ export class CreateFuelAdvanceEntryDto {
   note?: string;
 }
 
+/** Tách phiếu xăng khỏi tiền ứng để vào Approval tuần, hoặc trả về. */
+export class SetFuelAdvanceExcludedDto {
+  /** true: vào Approval tuần; false: trả về tiền ứng xăng. */
+  @IsBoolean()
+  excluded: boolean;
+
+  @IsString()
+  @MinLength(1)
+  @MaxLength(500)
+  reason: string;
+}
+
 export class ReviewInternalFinanceDto {
   @IsIn(Object.values(INTERNAL_FINANCE_REVIEW_DECISION))
   decision: string;

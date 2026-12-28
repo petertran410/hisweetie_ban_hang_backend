@@ -6,13 +6,16 @@ import {
   fuelAdvanceEntryWhere,
   fuelAdvanceFromManual,
   fuelAdvanceFromVoucher,
+  fuelAdvancePeriodsOf,
   fuelAdvanceUsedWhere,
   fuelApprovedAt,
   isFuelAdvanceEntry,
+  isFuelAdvanceExcluded,
   isKhoHnFuelVoucher,
   loadFuelAdvancePeriods,
   resolveFuelAdvanceConfig,
   serializeFuelAdvanceConfig,
+  setFuelAdvanceExcluded,
 } from './fuel-advance';
 
 /** Chưa từng bấm công tắc: đang bật từ 14/11/2026 cho mọi xe Kho HN. */
@@ -135,6 +138,7 @@ describe('Kho HN fuel advance', () => {
     expect(
       isFuelAdvanceEntry(
         {
+          id: 1,
           branchId: 6,
           category: 'FUEL',
           occurredAt: FUEL_ADVANCE_FROM,
@@ -146,6 +150,7 @@ describe('Kho HN fuel advance', () => {
     expect(
       isFuelAdvanceEntry(
         {
+          id: 1,
           branchId: 6,
           category: 'FUEL',
           occurredAt: at('2026-11-13T16:59:59.000Z'),
@@ -157,6 +162,7 @@ describe('Kho HN fuel advance', () => {
     expect(
       isFuelAdvanceEntry(
         {
+          id: 1,
           branchId: 1,
           category: 'FUEL',
           occurredAt: at('2026-11-20T00:00:00.000Z'),
@@ -168,6 +174,7 @@ describe('Kho HN fuel advance', () => {
     expect(
       isFuelAdvanceEntry(
         {
+          id: 1,
           branchId: 6,
           category: 'VEHICLE_CARE',
           occurredAt: at('2026-11-20T00:00:00.000Z'),
@@ -182,6 +189,7 @@ describe('Kho HN fuel advance', () => {
     expect(DEFAULT_CONFIG).toEqual({
       vehicleIds: null,
       periods: [{ from: FUEL_ADVANCE_FROM, to: null, vehicleIds: null }],
+      excludedEntryIds: [],
     });
     expect(fuelAdvanceEnabled(DEFAULT_PERIODS)).toBe(true);
     // Dòng sai dạng bị bỏ, còn lại sắp theo thời gian; xe bỏ trùng, sắp tăng.
@@ -208,6 +216,7 @@ describe('Kho HN fuel advance', () => {
           vehicleIds: [3, 9],
         },
       ],
+      excludedEntryIds: [],
     });
   });
 
@@ -225,6 +234,7 @@ describe('Kho HN fuel advance', () => {
           vehicleIds: null,
         },
       ],
+      excludedEntryIds: [],
     });
   });
 
@@ -261,6 +271,7 @@ describe('Kho HN fuel advance', () => {
     expect(afterOff).toEqual({
       vehicleIds: null,
       periods: [{ from: FUEL_ADVANCE_FROM, to: off, vehicleIds: null }],
+      excludedEntryIds: [],
     });
     expect(fuelAdvanceEnabled(afterOff.periods)).toBe(false);
     // Bấm tắt lần nữa: không đổi.
@@ -279,6 +290,7 @@ describe('Kho HN fuel advance', () => {
         { from: FUEL_ADVANCE_FROM, to: off, vehicleIds: null },
         { from: on, to: null, vehicleIds: [3, 9] },
       ],
+      excludedEntryIds: [],
     });
     // Lưu rồi đọc lại ra đúng cấu hình.
     expect(
@@ -302,6 +314,7 @@ describe('Kho HN fuel advance', () => {
         { from: FUEL_ADVANCE_FROM, to: pick, vehicleIds: null },
         { from: pick, to: null, vehicleIds: [3, 9] },
       ],
+      excludedEntryIds: [],
     });
     // Cùng danh sách (thứ tự khác): không đổi.
     expect(
@@ -327,7 +340,11 @@ describe('Kho HN fuel advance', () => {
       off,
     );
     const picked = changeFuelAdvanceConfig(afterOff, { vehicleIds: [3] }, pick);
-    expect(picked).toEqual({ vehicleIds: [3], periods: afterOff.periods });
+    expect(picked).toEqual({
+      vehicleIds: [3],
+      periods: afterOff.periods,
+      excludedEntryIds: [],
+    });
 
     expect(
       changeFuelAdvanceConfig(picked, { enabled: true }, on).periods,
@@ -346,6 +363,7 @@ describe('Kho HN fuel advance', () => {
       on,
     );
     const fuel = (iso: string, vehicleId: number | null = 3) => ({
+      id: 1,
       branchId: 6,
       category: 'FUEL',
       occurredAt: new Date(iso),
@@ -405,6 +423,64 @@ describe('Kho HN fuel advance', () => {
       category: 'FUEL',
       id: { in: [] },
     });
+  });
+
+  it('moves a single slip out of the advance and back, leaving the others', async () => {
+    const config = setFuelAdvanceExcluded(DEFAULT_CONFIG, 41, true);
+    const periods = fuelAdvancePeriodsOf(config);
+    const fuel = (id: number, iso = '2026-11-20T00:00:00.000Z') => ({
+      id,
+      branchId: 6,
+      category: 'FUEL',
+      occurredAt: new Date(iso),
+      vehicleId: 7,
+    });
+
+    expect(isFuelAdvanceEntry(fuel(41), periods)).toBe(false);
+    expect(isFuelAdvanceExcluded(fuel(41), periods)).toBe(true);
+    // Phiếu khác cùng xe, cùng ngày vẫn trừ tiền ứng.
+    expect(isFuelAdvanceEntry(fuel(42), periods)).toBe(true);
+    expect(isFuelAdvanceExcluded(fuel(42), periods)).toBe(false);
+    // Đổ ngoài khoảng bật: vốn không trừ tiền ứng, không tính là phiếu tách.
+    expect(
+      isFuelAdvanceExcluded(fuel(41, '2026-11-01T00:00:00.000Z'), periods),
+    ).toBe(false);
+    expect(fuelAdvanceEntryWhere(periods)).toEqual({
+      branchId: 6,
+      category: 'FUEL',
+      OR: [{ occurredAt: { gte: FUEL_ADVANCE_FROM } }],
+      id: { notIn: [41] },
+    });
+
+    // Lưu rồi đọc lại qua cài đặt vẫn còn phiếu tách.
+    const stored = JSON.parse(
+      JSON.stringify(serializeFuelAdvanceConfig(config)),
+    );
+    expect(
+      await loadFuelAdvancePeriods({
+        settings: {
+          findFirst: jest
+            .fn()
+            .mockResolvedValue({ fuelAdvancePeriods: stored }),
+        },
+      } as any),
+    ).toEqual(periods);
+
+    expect(setFuelAdvanceExcluded(config, 41, true)).toEqual(config);
+    expect(setFuelAdvanceExcluded(config, 41, false)).toEqual(DEFAULT_CONFIG);
+  });
+
+  it('keeps the moved slips when the toggle or the vehicles change', () => {
+    const config = setFuelAdvanceExcluded(DEFAULT_CONFIG, 41, true);
+    const at = new Date('2026-12-10T08:00:00.000Z');
+    const off = changeFuelAdvanceConfig(config, { enabled: false }, at);
+    expect(off.excludedEntryIds).toEqual([41]);
+    expect(
+      changeFuelAdvanceConfig(off, { vehicleIds: [3] }, at).excludedEntryIds,
+    ).toEqual([41]);
+    expect(
+      changeFuelAdvanceConfig(config, { vehicleIds: [3] }, at).excludedEntryIds,
+    ).toEqual([41]);
   });
 
   it('keeps both the period OR and the weekly batch OR in the used where', () => {

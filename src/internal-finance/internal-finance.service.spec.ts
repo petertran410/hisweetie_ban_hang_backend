@@ -345,6 +345,176 @@ describe('InternalFinanceService', () => {
     ).rejects.toThrow('đã hủy');
   });
 
+  describe('moving one fuel slip between the advance and weekly approval', () => {
+    const user = { id: 7 };
+    const slip = {
+      id: 41,
+      code: 'TCNB-CHI-HN-41',
+      branchId: 6,
+      direction: 'EXPENSE',
+      category: 'FUEL',
+      vehicleId: 7,
+      occurredAt: new Date('2026-11-20T00:00:00.000Z'),
+      amount: 500000,
+      status: 'MANAGER_APPROVED',
+      cashIssued: false,
+      cashFlowId: null,
+      weeklyBatchId: null,
+    };
+    const setup = (
+      patch: Record<string, unknown> = {},
+      excluded?: number[],
+    ) => {
+      const update = jest.fn().mockResolvedValue({});
+      const queryRaw = jest.fn().mockResolvedValue([{ id: 1 }]);
+      const made = makeService({
+        $queryRaw: queryRaw,
+        settings: {
+          findFirst: jest.fn().mockResolvedValue({
+            id: 1,
+            fuelAdvancePeriods: excluded
+              ? {
+                  vehicleIds: null,
+                  periods: [
+                    {
+                      from: '2026-11-13T17:00:00.000Z',
+                      to: null,
+                      vehicleIds: null,
+                    },
+                  ],
+                  excludedEntryIds: excluded,
+                }
+              : null,
+          }),
+          update,
+        },
+        internalFinanceEntry: {
+          findUnique: jest.fn().mockResolvedValue({ ...slip, ...patch }),
+        },
+      });
+      return { ...made, update, queryRaw };
+    };
+    const saved = (update: jest.Mock) =>
+      update.mock.calls[0][0].data.fuelAdvancePeriods.excludedEntryIds;
+
+    it('moves the slip out with the manage permission, locks and logs the reason', async () => {
+      const { service, vehicles, internalFund, update, queryRaw, auditWrite } =
+        setup();
+      await service.setFuelAdvanceExcluded(
+        41,
+        { excluded: true, reason: ' Trả bằng tiền kho ' },
+        user,
+      );
+      expect(vehicles.assertPermission).toHaveBeenCalledWith(user, 6, 'manage');
+      expect(internalFund.lockBranch).toHaveBeenCalledWith(
+        expect.anything(),
+        [6],
+      );
+      expect(queryRaw.mock.calls[0][0].join('')).toContain('FOR UPDATE');
+      expect(saved(update)).toEqual([41]);
+      expect(auditWrite.mock.calls[0][1]).toMatchObject({
+        action: 'FIN_FUEL_ADVANCE_EXCLUDE',
+        entityId: 41,
+        params: {
+          code: 'TCNB-CHI-HN-41',
+          amount: 500000,
+          reasonSuffix: ': Trả bằng tiền kho',
+        },
+      });
+    });
+
+    it('returns only that slip to the advance', async () => {
+      const { service, update, auditWrite } = setup({}, [40, 41]);
+      await service.setFuelAdvanceExcluded(
+        41,
+        { excluded: false, reason: 'Bấm nhầm' },
+        user,
+      );
+      expect(saved(update)).toEqual([40]);
+      expect(auditWrite.mock.calls[0][1]).toMatchObject({
+        action: 'FIN_FUEL_ADVANCE_INCLUDE',
+      });
+    });
+
+    it.each([
+      ['not fuel', { category: 'VEHICLE_CARE' }, 'không trừ vào tiền ứng'],
+      ['another warehouse', { branchId: 1 }, 'không trừ vào tiền ứng'],
+      ['cancelled', { status: 'CANCELLED' }, 'đã hủy'],
+      ['issued', { cashIssued: true }, 'đã chi'],
+      ['posted', { cashFlowId: 9 }, 'đã chi'],
+      ['in a weekly batch', { weeklyBatchId: 4 }, 'Approval tuần'],
+    ])('refuses a slip that is %s', async (_name, patch, message) => {
+      const { service, update } = setup(patch);
+      await expect(
+        service.setFuelAdvanceExcluded(
+          41,
+          { excluded: true, reason: 'x' },
+          user,
+        ),
+      ).rejects.toThrow(message);
+      expect(update).not.toHaveBeenCalled();
+    });
+
+    it('refuses to return a gathered slip, to repeat a move, or to go without a reason or permission', async () => {
+      const gathered = setup({ weeklyBatchId: 4 }, [41]);
+      await expect(
+        gathered.service.setFuelAdvanceExcluded(
+          41,
+          { excluded: false, reason: 'x' },
+          user,
+        ),
+      ).rejects.toThrow('Approval tuần');
+      const moved = setup({}, [41]);
+      await expect(
+        moved.service.setFuelAdvanceExcluded(
+          41,
+          { excluded: true, reason: 'x' },
+          user,
+        ),
+      ).rejects.toThrow('không trừ vào tiền ứng');
+      const plain = setup();
+      await expect(
+        plain.service.setFuelAdvanceExcluded(
+          41,
+          { excluded: false, reason: 'x' },
+          user,
+        ),
+      ).rejects.toThrow('chưa được tách');
+      await expect(
+        plain.service.setFuelAdvanceExcluded(
+          41,
+          { excluded: true, reason: '  ' },
+          user,
+        ),
+      ).rejects.toThrow('lý do');
+      plain.vehicles.assertPermission.mockRejectedValue(
+        new Error('Không quyền'),
+      );
+      await expect(
+        plain.service.setFuelAdvanceExcluded(
+          41,
+          { excluded: true, reason: 'x' },
+          user,
+        ),
+      ).rejects.toThrow('Không quyền');
+      for (const { update } of [gathered, moved, plain])
+        expect(update).not.toHaveBeenCalled();
+    });
+
+    it('lets carry-over pick up the moved slip', async () => {
+      const { service, prisma } = setup({}, [41]);
+      prisma.internalFinanceEntry.findMany = jest.fn().mockResolvedValue([]);
+      jest
+        .spyOn(service as any, 'assertWeeklyApprovalPermission')
+        .mockResolvedValue(undefined);
+      await service.warehouseCarryOver(user, 6, '2026-11-23');
+      // NOT(... id notIn [41]): phiếu 41 không bị loại khỏi phiếu sót.
+      expect(
+        prisma.internalFinanceEntry.findMany.mock.calls[0][0].where.NOT,
+      ).toMatchObject({ category: 'FUEL', id: { notIn: [41] } });
+    });
+  });
+
   describe('entries ticked after the last prepare (late entries)', () => {
     const batch = {
       id: 4,

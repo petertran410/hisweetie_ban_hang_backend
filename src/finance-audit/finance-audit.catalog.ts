@@ -357,6 +357,20 @@ export const FINANCE_AUDIT_CATALOG = {
     actionType: 'DELETE',
     template: 'Hủy khoản ứng xăng {amount}{reasonSuffix}',
   },
+  FIN_FUEL_ADVANCE_EXCLUDE: {
+    entityType: ENTRY,
+    severity: 'warning',
+    actionType: 'PUT',
+    template:
+      'Đưa phiếu xăng {code} ({amount}) vào Approval tuần, không trừ tiền ứng xăng{reasonSuffix}',
+  },
+  FIN_FUEL_ADVANCE_INCLUDE: {
+    entityType: ENTRY,
+    severity: 'warning',
+    actionType: 'PUT',
+    template:
+      'Trả phiếu xăng {code} ({amount}) về trừ tiền ứng xăng{reasonSuffix}',
+  },
 
   // Quỹ VPSG từ Biến động số dư
   FIN_VPSG_RECORD: {

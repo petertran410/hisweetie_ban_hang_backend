@@ -59,6 +59,7 @@ import {
   CreateWarehouseExpenseDto,
   CreateFuelAdvanceEntryDto,
   FuelAdvanceQueryDto,
+  SetFuelAdvanceExcludedDto,
   InternalFinanceQueryDto,
   LarkApprovalQueryDto,
   SalaryAdvanceQueryDto,
@@ -89,7 +90,12 @@ import {
   fuelApprovedAt,
   loadFuelAdvancePeriods,
   type FuelAdvancePeriod,
+  fuelAdvancePeriodsOf,
   isFuelAdvanceEntry,
+  isFuelAdvanceExcluded,
+  lockFuelAdvanceConfig,
+  serializeFuelAdvanceConfig,
+  setFuelAdvanceExcluded,
   type FuelAdvanceIn,
 } from './fuel-advance';
 import { INVOICE_STATUS } from '../invoices/dto/invoice-status.constants';
@@ -1092,6 +1098,8 @@ export class InternalFinanceService {
       data: data.map((row) => ({
         ...row,
         fuelAdvance: isFuelAdvanceEntry(row, periods),
+        // Đã tách khỏi tiền ứng, vào Approval tuần (nút trả về).
+        fuelAdvanceExcluded: isFuelAdvanceExcluded(row, periods),
       })),
       total,
       page,
@@ -2722,6 +2730,73 @@ export class InternalFinanceService {
         },
       });
       return updated;
+    });
+  }
+
+  /**
+   * Tách một phiếu xăng Kho HN khỏi tiền ứng để vào Approval tuần, hoặc trả về.
+   * Chỉ phiếu này đổi luồng; khoảng bật và phiếu khác giữ nguyên.
+   */
+  async setFuelAdvanceExcluded(
+    id: number,
+    dto: SetFuelAdvanceExcludedDto,
+    user: any,
+  ) {
+    await this.vehicles.assertPermission(
+      user,
+      FUEL_ADVANCE_BRANCH_ID,
+      'manage',
+    );
+    const reason = dto.reason?.trim();
+    if (!reason) throw new BadRequestException('Cần nhập lý do');
+    return this.prisma.$transaction(async (tx) => {
+      // Cùng khóa với gom tuần / gửi Approval / Đã chi.
+      await this.internalFund.lockBranch(tx, [FUEL_ADVANCE_BRANCH_ID]);
+      const locked = await lockFuelAdvanceConfig(tx);
+      if (!locked) throw new BadRequestException('Chưa có cài đặt hệ thống');
+      const entry = await tx.internalFinanceEntry.findUnique({
+        where: { id },
+      });
+      if (!entry) throw new NotFoundException('Không tìm thấy phiếu xăng');
+      const periods = fuelAdvancePeriodsOf(locked.config);
+      if (dto.excluded && !isFuelAdvanceEntry(entry, periods))
+        throw new BadRequestException('Phiếu này không trừ vào tiền ứng xăng');
+      if (!dto.excluded && !isFuelAdvanceExcluded(entry, periods))
+        throw new BadRequestException(
+          'Phiếu này chưa được tách khỏi tiền ứng xăng',
+        );
+      if (
+        entry.status === INTERNAL_FINANCE_STATUS.CANCELLED ||
+        entry.status === INTERNAL_FINANCE_STATUS.REJECTED
+      )
+        throw new BadRequestException('Phiếu đã hủy hoặc bị từ chối');
+      if (entry.cashIssued || entry.cashFlowId)
+        throw new BadRequestException('Phiếu đã chi, không đổi được luồng');
+      if (entry.weeklyBatchId)
+        throw new BadRequestException(
+          'Phiếu đang nằm trong Approval tuần: bỏ phiếu khỏi tuần trước',
+        );
+      await tx.settings.update({
+        where: { id: locked.settingsId },
+        data: {
+          fuelAdvancePeriods: serializeFuelAdvanceConfig(
+            setFuelAdvanceExcluded(locked.config, id, dto.excluded),
+          ),
+        },
+      });
+      await this.financeAudit.write(tx, {
+        action: dto.excluded
+          ? 'FIN_FUEL_ADVANCE_EXCLUDE'
+          : 'FIN_FUEL_ADVANCE_INCLUDE',
+        ...this.entryAudit(entry, auditActor.user(user)),
+        params: {
+          code: entry.code,
+          amount: Number(entry.amount),
+          reasonSuffix: reasonSuffix(reason),
+        },
+        snapshot: this.entrySnapshot(entry),
+      });
+      return { id, excluded: dto.excluded };
     });
   }
 
