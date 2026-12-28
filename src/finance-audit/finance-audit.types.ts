@@ -31,7 +31,7 @@ export interface AuditActor {
   kind: AuditActorKind;
   /**
    * 'http' | 'packing-slip' | 'lark-webhook' | 'cron:reconcilePending' |
-   * 'cron:syncRecentLarkInstances' | 'bootstrap:repairImportedWeeks' |
+   * 'cron:syncRecentLarkInstances' | 'cron:recheckApproved' | 'bootstrap:repairImportedWeeks' |
    * 'script:<name>'
    */
   trigger?: string;

@@ -943,6 +943,14 @@ export class InternalFinanceService {
           category: { in: ['DELIVERY_FEE', 'FUEL', 'VEHICLE_CARE'] },
         },
       },
+      // Sửa chữa xe từ đơn PHIẾU CHI Lark chỉ xem ở Xe cộ: tiền đã đi theo đơn
+      // Lark (quỹ hoặc chuyển khoản), không phải khoản kho chờ chi.
+      {
+        NOT: {
+          category: INTERNAL_FINANCE_CATEGORY.VEHICLE_CARE,
+          sourceType: LARK_APPROVAL_SOURCE_TYPE,
+        },
+      },
     ];
     if (query.category) conditions.push({ category: query.category });
     if (query.status) conditions.push({ status: query.status });

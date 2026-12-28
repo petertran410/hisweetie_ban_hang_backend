@@ -3834,6 +3834,10 @@ describe('InternalFinanceService', () => {
         'export',
       );
       expect(conditions).toContainEqual({ branchId: { in: [1] } });
+      // Phiếu sửa chữa xe từ đơn Lark chỉ xem ở Xe cộ.
+      expect(conditions).toContainEqual({
+        NOT: { category: 'VEHICLE_CARE', sourceType: 'LARK_APPROVAL' },
+      });
     });
   });
 

@@ -197,7 +197,11 @@ export async function expenseTotals(
       WHERE l.form_kind = 'PHIEU_CHI' AND l.status = 'APPROVED'
         AND l.suspect_duplicate_of_id IS NULL AND l.occurred_at IS NOT NULL
         AND (l.occurred_at + interval '7 hour')::date BETWEEN ${minFrom}::date AND ${maxTo}::date
-        AND (NOT l.in_scope OR l.amount > COALESCE(l.cash_amount, 0))`,
+        AND (NOT l.in_scope OR l.amount > COALESCE(l.cash_amount, 0))
+        -- Đơn sửa chữa xe đã thành phiếu Chăm sóc xe ghi đủ tổng tiền (nguồn 1).
+        AND NOT EXISTS (
+          SELECT 1 FROM internal_finance_entries e
+          WHERE e.id = l.entry_id AND e.category = 'VEHICLE_CARE')`,
     // Hàng hủy + xuất dùng nội bộ (giá vốn lưu trên phiếu), trừ phần xuất dùng đã nhập lại kho.
     prisma.$queryRaw<{ k: string; item: string; n: number; amount: number }[]>`
       SELECT rr.k, 'Hàng hủy' AS item, COUNT(*)::int AS n, SUM(d."totalValue")::float8 AS amount

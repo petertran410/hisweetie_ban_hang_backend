@@ -1,5 +1,8 @@
 import { FinanceAuditService, auditActor } from '../finance-audit';
-import { summarizeLarkInstance } from './approval-lifecycle.constants';
+import {
+  readVehicleRepairVoucher,
+  summarizeLarkInstance,
+} from './approval-lifecycle.constants';
 import { LarkApprovalMirrorService } from './lark-approval-mirror.service';
 
 const voucher = (method: string, source: string, cashAmount?: number) => [
@@ -213,6 +216,76 @@ describe('summarizeLarkInstance – TẠM ỨNG LƯƠNG', () => {
   });
 });
 
+/** Phần xe của đơn PHIẾU CHI sửa chữa xe kho. */
+const repairForm = (
+  over: Partial<{
+    department: string;
+    type: string;
+    item: string;
+    hn: string;
+    sg: string;
+    odo: unknown;
+  }> = {},
+) => {
+  const v = {
+    department: 'Kho Hà Nội',
+    type: 'Chi phí kho',
+    item: 'Sửa chữa, bảo dưỡng; oto xe máy',
+    hn: '29K - 053.80 - Dầu',
+    sg: undefined as string | undefined,
+    odo: 123456 as unknown,
+    ...over,
+  };
+  const field = (id: string, name: string, value: unknown) =>
+    value === undefined || value === '' ? [] : [{ id, name, type: 'x', value }];
+  return [
+    ...field('w-pb', 'Chi phí thuộc phòng ban', v.department),
+    ...field('w-loai', 'Loại chi phí', v.type),
+    ...field('w-khoan', 'Khoản mục chi phí', v.item),
+    ...field('widget17984377804670001', 'Xe Hà Nội', v.hn),
+    ...field('widget17984380944790001', 'Xe Sài Gòn', v.sg),
+    ...field('widget17984381514270001', 'Odo hiện tại', v.odo),
+  ];
+};
+
+describe('readVehicleRepairVoucher', () => {
+  it('reads the vehicle and odo of the chosen warehouse', () => {
+    expect(readVehicleRepairVoucher(repairForm())).toEqual({
+      branchId: 6,
+      vehicleLabel: '29K - 053.80 - Dầu',
+      odo: 123456,
+    });
+    expect(
+      readVehicleRepairVoucher(
+        repairForm({
+          department: 'Kho Sài Gòn',
+          hn: '',
+          sg: '29D - 132.16',
+          odo: '88000',
+        }),
+      ),
+    ).toEqual({ branchId: 1, vehicleLabel: '29D - 132.16', odo: 88000 });
+  });
+
+  it('finds the fields by name when Lark recreates them with new ids', () => {
+    const form = repairForm().map((item, i) => ({ ...item, id: `new-${i}` }));
+    expect(readVehicleRepairVoucher(form)).toMatchObject({
+      branchId: 6,
+      odo: 123456,
+    });
+  });
+
+  it.each([
+    ['another department', { department: 'Lái Xe' }],
+    ['another expense type', { type: 'Tạm ứng' }],
+    ['another expense item', { item: 'Xăng xe' }],
+    ['no vehicle', { hn: '' }],
+    ['only the other warehouse vehicle', { hn: '', sg: '29D - 132.16' }],
+  ])('ignores a voucher with %s', (_name, over) => {
+    expect(readVehicleRepairVoucher(repairForm(over))).toBeNull();
+  });
+});
+
 describe('LarkApprovalMirrorService.ensureEntry', () => {
   function setup(options: {
     request: Record<string, any>;
@@ -293,6 +366,24 @@ describe('LarkApprovalMirrorService.ensureEntry', () => {
       internalFinanceCodeCounter: {
         upsert: jest.fn().mockResolvedValue({ nextNumber: 2 }),
       },
+      vehicle: {
+        findMany: jest.fn(async ({ where }: any) =>
+          [
+            {
+              id: 10,
+              branchId: 6,
+              label: '29K - 053.80 - Dầu',
+              plate: '29K - 053.80',
+            },
+            {
+              id: 2,
+              branchId: 1,
+              label: '29D - 132.16',
+              plate: '29D - 132.16',
+            },
+          ].filter((row) => row.branchId === where.branchId),
+        ),
+      },
       user: {
         findMany: jest.fn(async ({ where }: any) =>
           where.id.in.map((id: number) => ({
@@ -308,6 +399,7 @@ describe('LarkApprovalMirrorService.ensureEntry', () => {
     prisma.$transaction = jest.fn(async (callback: any) => callback(prisma));
     const ledger: any = {
       lock: jest.fn(),
+      cancelPostedTransfer: jest.fn(),
       releaseCancelled: jest.fn(async (_tx: any, row: any) =>
         Object.assign(row, { status: 'CANCELLED', entryId: null }),
       ),
@@ -510,6 +602,199 @@ describe('LarkApprovalMirrorService.ensureEntry', () => {
     });
     expect(f.entries[0].sourceSnapshot.larkLedgerRecorded).toBeUndefined();
     expect(f.fundRow!.entryId).toBe(900);
+  });
+
+  describe('vehicle repair vouchers', () => {
+    const detail = (form: unknown[], extra = {}) => ({
+      detailSnapshot: { form: JSON.stringify(form), ...extra },
+    });
+    const transfer = (over: Record<string, any> = {}) =>
+      setup({
+        request: {},
+        fundRow: null,
+        mirror: {
+          status: 'APPROVED',
+          inScope: false,
+          branchId: null,
+          cashAmount: null,
+          amount: 2500000,
+          description: 'Thay má phanh',
+          ...detail(repairForm()),
+          ...over,
+        },
+      });
+    const care = {
+      category: 'VEHICLE_CARE',
+      subCategory: 'VEHICLE_CARE',
+      sourceType: 'LARK_APPROVAL',
+      sourceKey: 'LARK_APPROVAL:INST-1',
+      branchId: 6,
+      vehicleId: 10,
+      vehicleName: '29K - 053.80 - Dầu',
+      vehicleServiceType: 'Sửa chữa',
+      vehicleServiceTypes: ['Sửa chữa'],
+      vehicleOdo: 123456,
+      description: 'Sửa chữa - 29K - 053.80 - Dầu',
+      status: 'POSTED',
+      cashIssued: true,
+      payerId: 9,
+    };
+
+    it('replaces the cash entry and keeps the single fund row', async () => {
+      const f = setup({
+        request: {},
+        mirror: { ...detail(repairForm()), description: 'Thay má phanh' },
+      });
+      await f.service.ensureEntry(50);
+      await f.service.ensureEntry(50);
+      expect(f.entries).toHaveLength(1);
+      expect(f.entries[0]).toMatchObject({
+        ...care,
+        amount: 500000,
+        note: 'Thay má phanh',
+      });
+      expect(f.fundRow!.entryId).toBe(900);
+      expect(f.mirror.entryId).toBe(900);
+    });
+
+    it('files the slip under the vehicle warehouse when an office fund pays part in cash', async () => {
+      const paid = new Date('2026-12-28T03:00:00Z');
+      const f = setup({
+        request: { completedAt: paid },
+        mirror: {
+          ...detail(repairForm()),
+          branchId: 4,
+          amount: 2500000,
+          cashAmount: 1000000,
+          completedAt: paid,
+          occurredAt: paid,
+        },
+        fundRow: {
+          id: 70,
+          status: 'POSTED',
+          entryId: null,
+          branchId: 4,
+          occurredAt: paid,
+          sourceKey: 'PAYMENT_VOUCHER:50',
+        },
+      });
+      await f.service.ensureEntry(50);
+      expect(f.ledger.lock).toHaveBeenCalledWith(expect.anything(), [4, 6]);
+      expect(f.entries[0]).toMatchObject({ ...care, amount: 2500000 });
+      expect(f.fundRow).toMatchObject({ branchId: 4, entryId: 900 });
+      expect(f.auditRows()[0]).toMatchObject({ branchId: 6 });
+    });
+
+    it('creates one slip for a bank transfer without touching any fund', async () => {
+      const f = transfer();
+      await f.service.ensureVehicleCareEntry('INST-1');
+      await f.service.ensureVehicleCareEntry('INST-1');
+      expect(f.entries).toHaveLength(1);
+      expect(f.entries[0]).toMatchObject({ ...care, amount: 2500000 });
+      expect(f.mirror.entryId).toBe(900);
+      expect(f.prisma.internalFundTransaction.update).not.toHaveBeenCalled();
+      expect(f.auditRows()).toHaveLength(1);
+    });
+
+    it('cancels the transfer slip when Lark revokes it and never recreates it', async () => {
+      const f = transfer();
+      await f.service.ensureVehicleCareEntry('INST-1');
+      // Lark vẫn ghi status APPROVED trong chi tiết đơn đã thu hồi.
+      await f.service.ensureVehicleCareEntry('INST-1', undefined, 'REVERTED');
+      expect(f.entries[0]).toMatchObject({
+        status: 'CANCELLED',
+        cashIssued: false,
+      });
+      await f.service.ensureVehicleCareEntry('INST-1');
+      expect(f.entries).toHaveLength(1);
+      expect(f.entries[0].status).toBe('CANCELLED');
+    });
+
+    it('cancels the transfer slip when the approved order is deleted on Lark', async () => {
+      const f = transfer();
+      await f.service.ensureVehicleCareEntry('INST-1');
+      Object.assign(f.mirror, { status: 'DELETED' });
+      await f.service.ensureVehicleCareEntry('INST-1');
+      expect(f.entries[0]).toMatchObject({
+        status: 'CANCELLED',
+        cancelReason: 'Đơn bị xóa trên Lark Approval',
+      });
+    });
+
+    it('does nothing for pending, ordinary or cash vouchers', async () => {
+      for (const over of [
+        { status: 'PENDING' },
+        { status: 'REJECTED' },
+        detail(repairForm({ item: 'Cước mạng' })),
+        { inScope: true },
+        { formKind: 'TAM_UNG_LUONG' },
+      ]) {
+        const f = transfer(over);
+        await f.service.ensureVehicleCareEntry('INST-1');
+        expect(f.entries).toHaveLength(0);
+      }
+    });
+
+    it('matches by plate, and keeps the Lark name when no vehicle matches', async () => {
+      const renamed = transfer(detail(repairForm({ hn: '29K-053.80 (mới)' })));
+      await renamed.service.ensureVehicleCareEntry('INST-1');
+      expect(renamed.entries[0].vehicleId).toBe(10);
+
+      const unknown = transfer(detail(repairForm({ hn: '99A - 111.11' })));
+      await unknown.service.ensureVehicleCareEntry('INST-1');
+      expect(unknown.entries[0]).toMatchObject({
+        vehicleId: null,
+        vehicleName: '99A - 111.11',
+        note: 'Thay má phanh | Xe trên đơn Lark không có trong danh sách xe POS',
+      });
+    });
+  });
+
+  it('cancels the entry and the receipt fund row when Lark deletes an approved receipt', async () => {
+    const f = setup({
+      request: { sourceType: 'INTERNAL_FUND_RECEIPT' },
+      mirror: { direction: 'RECEIPT', formKind: 'PHIEU_THU' },
+      fundRow: {
+        id: 71,
+        status: 'POSTED',
+        entryId: null,
+        branchId: 6,
+        occurredAt: approvedAt,
+        sourceKey: 'RECEIPT:50',
+      },
+    });
+    await f.service.ensureEntry(50);
+    const request = await f.prisma.approvalRequest.findUnique();
+    request.status = 'DELETED';
+    await f.service.ensureEntry(50);
+    expect(f.entries[0]).toMatchObject({
+      status: 'CANCELLED',
+      cancelReason: 'Đơn bị xóa trên Lark Approval',
+    });
+    expect(f.fundRow!.status).toBe('CANCELLED');
+    expect(f.ledger.releaseCancelled.mock.calls[0][3]).toBe(
+      'Đơn bị xóa trên Lark Approval',
+    );
+  });
+
+  it.each([
+    ['DELETED', 'Đơn bị xóa trên Lark Approval'],
+    ['REVERTED', 'Đơn bị thu hồi trên Lark Approval'],
+  ])('returns a fund transfer when the order is %s', async (status, reason) => {
+    const f = setup({
+      request: { sourceType: 'INTERNAL_FUND_TRANSFER', sourceId: 12, status },
+      mirror: { formKind: 'PHIEU_THU', inScope: false },
+      fundRow: null,
+    });
+    await f.service.ensureEntry(50);
+    expect(f.ledger.cancelPostedTransfer).toHaveBeenCalledWith(
+      f.prisma,
+      12,
+      9,
+      reason,
+      expect.objectContaining({ onBehalfOfUserId: 9 }),
+    );
+    expect(f.entries).toHaveLength(0);
   });
 
   it('cancels the entry and the receipt fund row when Lark revokes an approved receipt', async () => {

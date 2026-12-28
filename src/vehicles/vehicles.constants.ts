@@ -2,13 +2,14 @@ export const VEHICLE_SERVICE = {
   REGISTRATION: 'Đăng kiểm xe',
   INSURANCE: 'Mua bảo hiểm bắt buộc',
   OIL_CHANGE: 'Thay nhớt',
+  REPAIR: 'Sửa chữa',
 } as const;
 
 export const VEHICLE_SERVICE_TYPES = [
   'Rửa xe',
   'Bảo dưỡng',
   VEHICLE_SERVICE.OIL_CHANGE,
-  'Sửa chữa',
+  VEHICLE_SERVICE.REPAIR,
   'Chăm sóc xe',
   VEHICLE_SERVICE.REGISTRATION,
   VEHICLE_SERVICE.INSURANCE,

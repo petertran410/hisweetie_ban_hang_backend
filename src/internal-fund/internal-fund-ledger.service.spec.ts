@@ -271,19 +271,22 @@ function fakeTx(
       findMany: jest.fn(
         (args: {
           where: {
-            approvalRequestId: number;
+            approvalRequestId?: number;
+            transferId?: number;
             status: string;
-            entry: { weeklyBatchId: number };
+            entry?: { weeklyBatchId: number };
           };
         }) =>
           Promise.resolve(
             txns
-              .filter(
-                (row) =>
-                  row.approvalRequestId === args.where.approvalRequestId &&
-                  row.status === args.where.status &&
-                  findEntry(row.entryId ?? 0)?.weeklyBatchId ===
-                    args.where.entry.weeklyBatchId,
+              .filter((row) =>
+                args.where.transferId !== undefined
+                  ? row.transferId === args.where.transferId &&
+                    row.status === args.where.status
+                  : row.approvalRequestId === args.where.approvalRequestId &&
+                    row.status === args.where.status &&
+                    findEntry(row.entryId ?? 0)?.weeklyBatchId ===
+                      args.where.entry?.weeklyBatchId,
               )
               .map((row) => ({ ...row })),
           ),
@@ -755,6 +758,64 @@ describe('InternalFundLedgerService fund history', () => {
         'Hủy dòng quỹ QF-CHI-6 100.000 đ: Đơn PHIẾU CHI bị thu hồi trên Lark',
       userName: 'Hệ thống (Lark Approval)',
     });
+  });
+
+  it('cancels the voucher fund row when Lark deletes the approved order', async () => {
+    const f = fakeTx({
+      txns: [fundRow(6, { sourceKey: 'PAYMENT_VOUCHER:90' })],
+    });
+    await ledger().applyPaymentVoucher(f.tx, {
+      id: 90,
+      status: 'DELETED',
+      branchId: 6,
+      createdById: 3,
+      completedAt: null,
+      formSnapshot: null,
+    });
+    expect(f.txns[0]).toMatchObject({
+      status: 'CANCELLED',
+      cancelReason: 'Đơn PHIẾU CHI bị xóa trên Lark',
+    });
+  });
+
+  it('gives both funds their money back once when a posted transfer is deleted', async () => {
+    const f = fakeTx({
+      transfers: [
+        {
+          id: 12,
+          code: 'QF-CQ-12',
+          status: 'POSTED',
+          sourceBranchId: 6,
+          destinationBranchId: 1,
+          amount: new Prisma.Decimal(100000),
+          occurredAt: DAY,
+          approvalRequestId: 90,
+        } as TransferRow,
+      ],
+      txns: [
+        fundRow(1, { transferId: 12, transactionType: 'TRANSFER_OUT' }),
+        fundRow(2, {
+          transferId: 12,
+          transactionType: 'TRANSFER_IN',
+          branchId: 1,
+        }),
+        fundRow(3),
+      ],
+    });
+    const by = auditActor.system('CRON', 'cron:recheckApproved');
+    await ledger().cancelPostedTransfer(f.tx, 12, 3, 'Đơn bị xóa', by);
+    await ledger().cancelPostedTransfer(f.tx, 12, 3, 'Đơn bị xóa', by);
+    expect(f.txns.map((row) => row.status)).toEqual([
+      'CANCELLED',
+      'CANCELLED',
+      'POSTED',
+    ]);
+    expect(f.transfers[0].status).toBe('CANCELLED');
+    expect(f.audit.map((log) => log.actionCode)).toEqual([
+      'FIN_FUND_TXN_CANCEL',
+      'FIN_FUND_TXN_CANCEL',
+      'FIN_FUND_TRANSFER_CANCEL',
+    ]);
   });
 
   it('skips history entirely when constructed without FinanceAuditService', async () => {

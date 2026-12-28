@@ -10,9 +10,11 @@ function larkMirrorStub() {
     }),
     save: jest.fn(),
     ensureEntry: jest.fn(),
+    ensureVehicleCareEntry: jest.fn(),
     linkRequest: jest.fn(),
     hasLedgerTwin: jest.fn().mockResolvedValue(false),
     settledCodes: jest.fn().mockResolvedValue(new Set()),
+    approvedSince: jest.fn().mockResolvedValue([]),
   };
 }
 
@@ -1870,6 +1872,131 @@ describe('ApprovalLifecycleService', () => {
       instance_operate_time: '1792000000000',
     };
 
+    describe('approved orders deleted by a Lark admin', () => {
+      const deletedDetail = {
+        status: 'DELETED',
+        end_time: '1792000000000',
+        timeline: [{ type: 'DELETE', create_time: '1792500000000' }],
+        form: '[]',
+      };
+      const approvedRequest = (over = {}) => ({
+        id: 50,
+        kind: 'PAYMENT_VOUCHER',
+        sourceType: 'LARK_PAYMENT_VOUCHER',
+        clientUuid: 'LARK:D2688DAB',
+        instanceCode: 'D2688DAB',
+        approvalCode: voucherCode,
+        branchId: 6,
+        createdById: 9,
+        status: 'APPROVED',
+        lastEventAt: new Date(1792000000000),
+        ...over,
+      });
+      const row = (over = {}) => ({
+        instanceCode: 'D2688DAB',
+        approvalCode: voucherCode,
+        status: 'APPROVED',
+        approvalRequestId: 50,
+        ...over,
+      });
+      const lark = (f: any, result: any) =>
+        result instanceof Error
+          ? f.larkClient.approval.v4.instance.get.mockRejectedValue(result)
+          : f.larkClient.approval.v4.instance.get.mockResolvedValue({
+              code: 0,
+              data: result,
+            });
+
+      it('finds the deletion by asking Lark again and undoes the order', async () => {
+        const f = voucherService([]);
+        f.requests.push(approvedRequest());
+        f.larkMirror.approvedSince.mockResolvedValue([row()]);
+        lark(f, deletedDetail);
+        expect(await f.service.recheckApprovedInstances(7)).toEqual({
+          checked: 1,
+          deleted: 1,
+          failed: 0,
+        });
+        expect(f.requests[0]).toMatchObject({
+          status: 'DELETED',
+          lastEventAt: new Date(1792500000000),
+        });
+        expect(f.fundLedger.applyPaymentVoucher).toHaveBeenCalledWith(
+          f.prisma,
+          expect.objectContaining({ id: 50, status: 'DELETED' }),
+          expect.objectContaining({ kind: 'CRON' }),
+        );
+        expect(f.larkMirror.save).toHaveBeenCalledWith(
+          expect.objectContaining({ detail: deletedDetail }),
+        );
+        expect(f.larkMirror.ensureEntry).toHaveBeenCalledWith(
+          50,
+          expect.anything(),
+        );
+      });
+
+      it('changes nothing when Lark fails or still has the order', async () => {
+        for (const [result, failed] of [
+          [new Error('instance code not found'), 1],
+          [{ status: 'APPROVED', form: '[]' }, 0],
+        ] as const) {
+          const f = voucherService([]);
+          f.requests.push(approvedRequest());
+          f.larkMirror.approvedSince.mockResolvedValue([row()]);
+          lark(f, result);
+          expect(await f.service.recheckApprovedInstances(7)).toMatchObject({
+            deleted: 0,
+            failed,
+          });
+          expect(f.requests[0].status).toBe('APPROVED');
+          expect(f.larkMirror.save).not.toHaveBeenCalled();
+          expect(f.larkMirror.ensureEntry).not.toHaveBeenCalled();
+        }
+      });
+
+      it('updates an order without a fund request and its vehicle slip', async () => {
+        const f = voucherService([]);
+        f.larkMirror.approvedSince.mockResolvedValue([
+          row({ approvalRequestId: null }),
+        ]);
+        lark(f, deletedDetail);
+        await f.service.recheckApprovedInstances(60);
+        expect(f.requests).toHaveLength(0);
+        expect(f.larkMirror.save).toHaveBeenCalledTimes(1);
+        expect(f.larkMirror.ensureVehicleCareEntry).toHaveBeenCalledWith(
+          'D2688DAB',
+          expect.objectContaining({ kind: 'CRON' }),
+        );
+      });
+
+      it('finishes an order already known as deleted without asking Lark', async () => {
+        const f = voucherService([]);
+        f.larkMirror.approvedSince.mockResolvedValue([
+          row({ status: 'DELETED' }),
+        ]);
+        await f.service.recheckApprovedInstances(7);
+        expect(f.larkClient.approval.v4.instance.get).not.toHaveBeenCalled();
+        expect(f.larkMirror.ensureEntry).toHaveBeenCalledTimes(1);
+      });
+
+      it('accepts a DELETED webhook after approval only for Lark-made orders', async () => {
+        for (const [clientUuid, status] of [
+          ['LARK:D2688DAB', 'DELETED'],
+          ['INTERNAL_FINANCE_WEEK:4', 'APPROVED'],
+        ]) {
+          const f = voucherService([]);
+          f.requests.push(approvedRequest({ clientUuid }));
+          lark(f, deletedDetail);
+          await f.service.handleInstanceEvent({
+            ...approvedEvent,
+            status: 'DELETED',
+            instance_operate_time: '1792500000000',
+          });
+          expect(f.requests[0].status).toBe(status);
+        }
+      });
+    });
+
     it('ingests an approved cash voucher and posts it to the warehouse fund', async () => {
       const f = voucherService(voucherForm('Tiền Mặt', 'Tiền Mặt Kho HN'));
       // Bản sao Lark đã gắn người đề xuất với tài khoản POS #9.
@@ -2230,7 +2357,11 @@ describe('ApprovalLifecycleService', () => {
       // Công Ty → Kho SG: một đơn quỹ của Kho SG.
       const into = receiptService([
         pick('widget17863314165550001', 'Công Ty', 'mwyx7cp4-6zwzgxhro7u-1'),
-        pick('widget17863314190270001', 'Kho Sài Gòn', 'msmnlsb8-8wr2wdb09lx-0'),
+        pick(
+          'widget17863314190270001',
+          'Kho Sài Gòn',
+          'msmnlsb8-8wr2wdb09lx-0',
+        ),
         ...common('$i18n-m3sj1xiv-4ru39bef6i-1'),
       ]);
       await into.service.handleInstanceEvent(approvedEvent);
@@ -2364,6 +2495,25 @@ describe('ApprovalLifecycleService', () => {
       expect(f.requests).toHaveLength(0);
       expect(f.events[0].error).toContain('chỉ xem');
       expect(f.events[0].processedAt).toBeInstanceOf(Date);
+    });
+
+    it('hands a non-cash PHIẾU CHI and its webhook status to the vehicle slip step', async () => {
+      const f = khoService('1792000000000');
+      f.larkMirror.inspect.mockResolvedValue({
+        summary: { inScope: false, fundBranchIds: [], skipReason: 'CK' },
+        suspectDuplicateOfId: null,
+      });
+      await f.service.handleInstanceEvent({
+        ...f.event,
+        approval_code: '2A4BC15D-09F4-44FB-8B51-FD3174D5963B',
+        status: 'REVERTED',
+      });
+      expect(f.requests).toHaveLength(0);
+      expect(f.larkMirror.ensureVehicleCareEntry).toHaveBeenCalledWith(
+        'KHO-SG-1',
+        larkActor(),
+        'REVERTED',
+      );
     });
 
     it('does not re-run the fund step for an order POS already handled', async () => {
