@@ -15,7 +15,7 @@ describe('finance audit catalog', () => {
   const entityTypes = new Set<string>(Object.values(FINANCE_AUDIT_ENTITY));
 
   it('defines every code with a valid entity, severity, type and template', () => {
-    expect(FINANCE_AUDIT_ACTIONS.length).toBe(55);
+    expect(FINANCE_AUDIT_ACTIONS.length).toBe(57);
     for (const code of FINANCE_AUDIT_ACTIONS) {
       const item = FINANCE_AUDIT_CATALOG[code];
       expect(code).toMatch(/^FIN_[A-Z_]+$/);

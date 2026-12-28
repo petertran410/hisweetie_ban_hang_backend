@@ -5,9 +5,9 @@ import {
   FUEL_ADVANCE_BRANCH_ID,
   changeFuelAdvanceConfig,
   fuelAdvanceEnabled,
+  lockFuelAdvanceConfig,
   resolveFuelAdvanceConfig,
   serializeFuelAdvanceConfig,
-  type FuelAdvanceConfig,
 } from '../internal-finance/fuel-advance';
 import { UpdateSettingsDto } from './dto';
 import { AuditLogsService } from 'src/audit-logs/audit-logs.service';
@@ -83,25 +83,9 @@ export class SettingsService {
       fuelAdvanceVehicleIds: settings.fuelAdvanceVehicleIds,
     };
 
-    // Bật/tắt / đổi xe trừ tiền ứng xăng: đóng / mở khoảng tại lúc lưu; không đổi thì giữ nguyên.
-    const fuelAdvance: FuelAdvanceConfig = {
-      vehicleIds: settings.fuelAdvanceVehicleIds,
-      periods: settings.fuelAdvancePeriods,
-    };
-    const nextFuelAdvance = changeFuelAdvanceConfig(
-      fuelAdvance,
-      {
-        enabled: dto.fuelAdvanceEnabled,
-        vehicleIds: await this.normalizeFuelAdvanceVehicles(
-          dto.fuelAdvanceVehicleIds,
-        ),
-      },
-      new Date(),
+    const fuelAdvanceVehicleIds = await this.normalizeFuelAdvanceVehicles(
+      dto.fuelAdvanceVehicleIds,
     );
-    const fuelAdvancePeriods =
-      nextFuelAdvance === fuelAdvance
-        ? undefined
-        : serializeFuelAdvanceConfig(nextFuelAdvance);
 
     const larkTaxCodeNotifyUserIds = await this.normalizeLarkRecipients(
       dto.larkTaxCodeNotifyUserIds,
@@ -110,24 +94,48 @@ export class SettingsService {
       dto.larkNewCustomerTaskUserIds,
     );
 
-    const updated = await this.prisma.settings.update({
-      where: { id: settings.id },
-      data: {
-        managerCustomerByBranch: dto.managerCustomerByBranch,
-        allowOrderWhenOutStock: dto.allowOrderWhenOutStock,
-        allowSellWhenOrderOutStock: dto.allowSellWhenOrderOutStock,
-        allowSellWhenOutStock: dto.allowSellWhenOutStock,
-        syncKiotEnabled: dto.syncKiotEnabled,
-        sepayFilterByAccount: dto.sepayFilterByAccount,
-        larkProductRetryCronEnabled: dto.larkProductRetryCronEnabled,
-        misaDictionaryCronEnabled: dto.misaDictionaryCronEnabled,
-        misaTransferAutoPushEnabled: dto.misaTransferAutoPushEnabled,
-        contractDocumensoSyncCronEnabled: dto.contractDocumensoSyncCronEnabled,
-        larkTaxCodeNotifyUserIds,
-        larkNewCustomerTaskUserIds,
-        larkNewCustomerTaskDueDays: dto.larkNewCustomerTaskDueDays,
-        fuelAdvancePeriods,
-      },
+    const updated = await this.prisma.$transaction(async (tx) => {
+      // Bật/tắt / đổi xe trừ tiền ứng xăng: đóng / mở khoảng tại lúc lưu; không
+      // đổi thì giữ nguyên. Đọc lại sau khi khóa để giữ phiếu vừa được tách.
+      let fuelAdvancePeriods: Prisma.InputJsonValue | undefined;
+      if (
+        dto.fuelAdvanceEnabled !== undefined ||
+        fuelAdvanceVehicleIds !== undefined
+      ) {
+        const locked = await lockFuelAdvanceConfig(tx);
+        if (locked) {
+          const next = changeFuelAdvanceConfig(
+            locked.config,
+            {
+              enabled: dto.fuelAdvanceEnabled,
+              vehicleIds: fuelAdvanceVehicleIds,
+            },
+            new Date(),
+          );
+          if (next !== locked.config)
+            fuelAdvancePeriods = serializeFuelAdvanceConfig(next);
+        }
+      }
+      return tx.settings.update({
+        where: { id: settings.id },
+        data: {
+          managerCustomerByBranch: dto.managerCustomerByBranch,
+          allowOrderWhenOutStock: dto.allowOrderWhenOutStock,
+          allowSellWhenOrderOutStock: dto.allowSellWhenOrderOutStock,
+          allowSellWhenOutStock: dto.allowSellWhenOutStock,
+          syncKiotEnabled: dto.syncKiotEnabled,
+          sepayFilterByAccount: dto.sepayFilterByAccount,
+          larkProductRetryCronEnabled: dto.larkProductRetryCronEnabled,
+          misaDictionaryCronEnabled: dto.misaDictionaryCronEnabled,
+          misaTransferAutoPushEnabled: dto.misaTransferAutoPushEnabled,
+          contractDocumensoSyncCronEnabled:
+            dto.contractDocumensoSyncCronEnabled,
+          larkTaxCodeNotifyUserIds,
+          larkNewCustomerTaskUserIds,
+          larkNewCustomerTaskDueDays: dto.larkNewCustomerTaskDueDays,
+          fuelAdvancePeriods,
+        },
+      });
     });
 
     if (userId) {

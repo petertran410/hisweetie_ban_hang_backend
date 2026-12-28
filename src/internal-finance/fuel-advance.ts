@@ -19,7 +19,8 @@ import {
  * không vào Approval tuần, không trừ quỹ (quỹ đã trừ lúc chi đơn PHIẾU CHI).
  * Chỉ phiếu có ngày giờ đổ nằm trong một khoảng đang bật, của xe thuộc danh
  * sách áp dụng của khoảng đó (Cài đặt › Tài chính nội bộ), mới theo luồng này;
- * còn lại: vào Approval tuần như phiếu khác.
+ * còn lại: vào Approval tuần như phiếu khác. Phiếu được tách riêng (nút "Đưa
+ * vào Approval tuần" ở Phiếu chi kho) cũng vào Approval tuần.
  */
 export const FUEL_ADVANCE_BRANCH_ID = 6;
 
@@ -46,6 +47,11 @@ export interface FuelAdvancePeriod {
   to: Date | null;
   /** null: mọi xe Kho HN (khoảng mặc định trước khi chọn xe). */
   vehicleIds: number[] | null;
+  /**
+   * Phiếu được tách khỏi tiền ứng: `loadFuelAdvancePeriods` gắn vào mọi khoảng
+   * từ `FuelAdvanceConfig.excludedEntryIds`, không lưu theo khoảng.
+   */
+  excludedEntryIds?: number[];
 }
 
 /** Cột `settings.fuel_advance_periods`. */
@@ -56,10 +62,12 @@ export interface FuelAdvanceConfig {
    */
   vehicleIds: number[] | null;
   periods: FuelAdvancePeriod[];
+  /** Id phiếu xăng được tách khỏi tiền ứng, vào Approval tuần. */
+  excludedEntryIds: number[];
 }
 
 /** Bỏ trùng, chỉ giữ số nguyên dương, sắp tăng dần; không phải mảng: null. */
-function normalizeVehicleIds(raw: unknown): number[] | null {
+function normalizeIds(raw: unknown): number[] | null {
   if (!Array.isArray(raw)) return null;
   const ids = raw.filter(
     (id): id is number => Number.isInteger(id) && (id as number) > 0,
@@ -89,7 +97,7 @@ function resolvePeriods(raw: unknown): FuelAdvancePeriod[] {
     periods.push({
       from,
       to,
-      vehicleIds: normalizeVehicleIds(item.vehicleIds),
+      vehicleIds: normalizeIds(item.vehicleIds),
     });
   }
   return periods.sort((a, b) => a.from.getTime() - b.from.getTime());
@@ -105,19 +113,36 @@ export function resolveFuelAdvanceConfig(raw: unknown): FuelAdvanceConfig {
     return {
       vehicleIds: periods[periods.length - 1]?.vehicleIds ?? null,
       periods,
+      excludedEntryIds: [],
     };
   }
   if (raw && typeof raw === 'object') {
-    const value = raw as { vehicleIds?: unknown; periods?: unknown };
+    const value = raw as {
+      vehicleIds?: unknown;
+      periods?: unknown;
+      excludedEntryIds?: unknown;
+    };
     return {
-      vehicleIds: normalizeVehicleIds(value.vehicleIds),
+      vehicleIds: normalizeIds(value.vehicleIds),
       periods: resolvePeriods(value.periods),
+      excludedEntryIds: normalizeIds(value.excludedEntryIds) ?? [],
     };
   }
   return {
     vehicleIds: null,
     periods: [{ from: FUEL_ADVANCE_FROM, to: null, vehicleIds: null }],
+    excludedEntryIds: [],
   };
+}
+
+/** Các khoảng bật, kèm danh sách phiếu được tách (nếu có). */
+export function fuelAdvancePeriodsOf(
+  config: FuelAdvanceConfig,
+): FuelAdvancePeriod[] {
+  const { periods, excludedEntryIds } = config;
+  return excludedEntryIds.length
+    ? periods.map((period) => ({ ...period, excludedEntryIds }))
+    : periods;
 }
 
 /** Đọc các khoảng bật từ cài đặt (một dòng, không cache). */
@@ -127,7 +152,25 @@ export async function loadFuelAdvancePeriods(
   const settings = await db.settings.findFirst({
     select: { fuelAdvancePeriods: true },
   });
-  return resolveFuelAdvanceConfig(settings?.fuelAdvancePeriods ?? null).periods;
+  return fuelAdvancePeriodsOf(
+    resolveFuelAdvanceConfig(settings?.fuelAdvancePeriods ?? null),
+  );
+}
+
+/**
+ * Khóa dòng cài đặt rồi đọc cấu hình mới nhất. Mọi nơi sửa cột này (đổi xe /
+ * công tắc, tách phiếu) phải đọc qua đây để không ghi đè lẫn nhau.
+ */
+export async function lockFuelAdvanceConfig(tx: Prisma.TransactionClient) {
+  await tx.$queryRaw`SELECT id FROM settings FOR UPDATE`;
+  const settings = await tx.settings.findFirst({
+    select: { id: true, fuelAdvancePeriods: true },
+  });
+  if (!settings) return null;
+  return {
+    settingsId: settings.id,
+    config: resolveFuelAdvanceConfig(settings.fuelAdvancePeriods),
+  };
 }
 
 export function fuelAdvanceEnabled(periods: FuelAdvancePeriod[]) {
@@ -150,7 +193,7 @@ export function changeFuelAdvanceConfig(
   const vehicleIds =
     change.vehicleIds === undefined
       ? config.vehicleIds
-      : normalizeVehicleIds(change.vehicleIds);
+      : normalizeIds(change.vehicleIds);
   const open = config.periods.find((period) => period.to === null);
   const enabled = change.enabled ?? Boolean(open);
   const keepOpen =
@@ -164,7 +207,22 @@ export function changeFuelAdvanceConfig(
     period === open ? { ...period, to: now } : period,
   );
   if (enabled) periods.push({ from: now, to: null, vehicleIds });
-  return { vehicleIds, periods };
+  return { ...config, vehicleIds, periods };
+}
+
+/** Tách một phiếu khỏi tiền ứng (excluded) hoặc trả về; khoảng bật giữ nguyên. */
+export function setFuelAdvanceExcluded(
+  config: FuelAdvanceConfig,
+  entryId: number,
+  excluded: boolean,
+): FuelAdvanceConfig {
+  const others = config.excludedEntryIds.filter((id) => id !== entryId);
+  return {
+    ...config,
+    excludedEntryIds: excluded
+      ? [...others, entryId].sort((a, b) => a - b)
+      : others,
+  };
 }
 
 /** Dạng lưu vào cột JSON. */
@@ -176,6 +234,7 @@ export function serializeFuelAdvanceConfig(config: FuelAdvanceConfig) {
       to: period.to ? period.to.toISOString() : null,
       vehicleIds: period.vehicleIds,
     })),
+    excludedEntryIds: config.excludedEntryIds,
   };
 }
 
@@ -183,6 +242,7 @@ export function serializeFuelAdvanceConfig(config: FuelAdvanceConfig) {
 export function fuelAdvanceEntryWhere(
   periods: FuelAdvancePeriod[],
 ): Prisma.InternalFinanceEntryWhereInput {
+  const excludedEntryIds = periods[0]?.excludedEntryIds ?? [];
   return {
     branchId: FUEL_ADVANCE_BRANCH_ID,
     category: INTERNAL_FINANCE_CATEGORY.FUEL,
@@ -198,19 +258,45 @@ export function fuelAdvanceEntryWhere(
               ? { vehicleId: { in: period.vehicleIds } }
               : {}),
           })),
+          ...(excludedEntryIds.length
+            ? { id: { notIn: excludedEntryIds } }
+            : {}),
         }
       : { id: { in: [] } }),
   };
 }
 
+type FuelAdvanceCandidate = {
+  /** Bắt buộc có trong select: phiếu có thể được tách riêng. */
+  id: number;
+  branchId?: number | null;
+  category?: string | null;
+  occurredAt?: Date | string | null;
+  /** Bắt buộc có trong select: khoảng bật chỉ áp dụng cho xe đã chọn. */
+  vehicleId: number | null;
+};
+
+const isExcluded = (id: number, periods: FuelAdvancePeriod[]) =>
+  Boolean(periods[0]?.excludedEntryIds?.includes(id));
+
 export function isFuelAdvanceEntry(
-  entry: {
-    branchId?: number | null;
-    category?: string | null;
-    occurredAt?: Date | string | null;
-    /** Bắt buộc có trong select: khoảng bật chỉ áp dụng cho xe đã chọn. */
-    vehicleId: number | null;
-  },
+  entry: FuelAdvanceCandidate,
+  periods: FuelAdvancePeriod[],
+) {
+  return !isExcluded(entry.id, periods) && inFuelAdvancePeriod(entry, periods);
+}
+
+/** Phiếu đáng lẽ trừ tiền ứng nhưng đã được tách sang Approval tuần. */
+export function isFuelAdvanceExcluded(
+  entry: FuelAdvanceCandidate,
+  periods: FuelAdvancePeriod[],
+) {
+  return isExcluded(entry.id, periods) && inFuelAdvancePeriod(entry, periods);
+}
+
+/** Phiếu xăng Kho HN đổ trong một khoảng bật, của xe thuộc khoảng đó. */
+function inFuelAdvancePeriod(
+  entry: FuelAdvanceCandidate,
   periods: FuelAdvancePeriod[],
 ) {
   if (
