@@ -127,9 +127,10 @@ export interface ClosingImpact {
 const cents = (value: number | Prisma.Decimal) =>
   Math.round(Number(value) * 100);
 
-/** Chốt sổ khớp khi số cuối kỳ thực tế bằng số hệ thống (như tab Chốt sổ). */
+/** Chốt sổ khớp khi cuối kỳ thực tế bằng số hệ thống, tròn đồng (như tab Chốt sổ). */
 export const closingMatched = (actual: number | null, system: number) =>
-  actual !== null && cents(actual) === cents(system);
+  actual !== null &&
+  new Prisma.Decimal(actual).round().equals(new Prisma.Decimal(system).round());
 
 /**
  * Các chốt sổ có số cuối kỳ hệ thống đổi khi dời ngày: số hiện tại và số sau

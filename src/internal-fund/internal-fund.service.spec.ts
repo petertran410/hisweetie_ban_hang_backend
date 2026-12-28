@@ -1064,6 +1064,60 @@ describe('Internal fund ledger', () => {
     expect(result.data[0].checkedStatus).toBe('MISMATCHED');
   });
 
+  it.each([
+    [150.32, 'MATCHED'],
+    [150.5, 'MISMATCHED'],
+    [151, 'MISMATCHED'],
+  ])(
+    'compares closings to the whole đồng: system receipt %s is %s',
+    async (receipt, status) => {
+      const f = fixture();
+      (f.prisma as any).$queryRaw = jest
+        .fn()
+        .mockResolvedValue([
+          { branchId: 6, day: '2026-10-05', receipt, expense: 0 },
+        ]);
+      f.prisma.internalFundDailyClosing.findMany.mockResolvedValue([
+        {
+          id: 3,
+          branchId: 6,
+          closingDate: new Date('2026-10-05T00:00:00Z'),
+          actualClosingBalance: new Prisma.Decimal(150),
+        },
+      ]);
+      const { data } = await f.service.listDailyClosings(
+        { branchId: 6, page: 1, limit: 30 },
+        { id: 7 },
+      );
+      expect(data[0].reconciliationStatus).toBe(status);
+      expect(data[0].checkedStatus).toBe(status);
+      // Số lẻ vẫn giữ nguyên trong dữ liệu.
+      expect(String(data[0].systemClosingBalance)).toBe(String(receipt));
+
+      f.prisma.internalFundTransaction.groupBy.mockResolvedValue([]);
+      f.prisma.internalFundTransaction.findMany.mockResolvedValue([
+        {
+          id: 2,
+          code: 'A',
+          transactionType: 'RECEIPT',
+          amount: new Prisma.Decimal(receipt),
+          occurredAt: fundDayStart('2026-10-05'),
+        },
+      ]);
+      const closing = await f.service.closeDay(
+        {
+          branchId: 6,
+          closingDate: '2026-10-05',
+          actualOpeningBalance: 0,
+          actualReceipt: 150,
+          actualExpense: 0,
+        },
+        7,
+      );
+      expect(closing.reconciliationStatus).toBe(status);
+    },
+  );
+
   // Phiếu đủ hai tick nhưng Approval tuần chưa duyệt: quỹ chưa trừ.
   const pendingEntries = [
     {

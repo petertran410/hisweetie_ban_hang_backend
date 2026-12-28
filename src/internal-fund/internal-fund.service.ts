@@ -1456,9 +1456,13 @@ export class InternalFundService {
     const from = query.fromDate ? fundDateKey(query.fromDate) : null;
     const to = query.toDate ? fundDateKey(query.toDate) : null;
     const rows: Array<Record<string, unknown> & { closingDate: string }> = [];
-    // Giống bảng chốt sổ cũ: chỉ so số cuối kỳ.
+    // Giống bảng chốt sổ cũ: chỉ so số cuối kỳ, tròn tới đồng.
     const statusOf = (actual: Prisma.Decimal | null, system: Prisma.Decimal) =>
-      !actual ? 'PENDING' : actual.equals(system) ? 'MATCHED' : 'MISMATCHED';
+      !actual
+        ? 'PENDING'
+        : actual.round().equals(system.round())
+          ? 'MATCHED'
+          : 'MISMATCHED';
     for (const branchId of branches) {
       const moves = new Map(
         sums
@@ -1596,9 +1600,10 @@ export class InternalFundService {
         summary.expense,
         summary.closing,
       ];
-      // Chỉ so số cuối kỳ với sổ quỹ.
+      // Chỉ so số cuối kỳ với sổ quỹ, tròn tới đồng (kế toán không nhập số lẻ).
       const matched =
-        actualClosing !== null && summary.closing.equals(actualClosing);
+        actualClosing !== null &&
+        summary.closing.round().equals(actualClosing.round());
       const snapshot = {
         capturedAt: new Date().toISOString(),
         actorId: userId,

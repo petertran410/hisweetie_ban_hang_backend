@@ -91,6 +91,8 @@ describe('approved-fund-dates', () => {
     ]);
     expect(closingMatched(900, impact[0].before)).toBe(false);
     expect(closingMatched(900, impact[0].after)).toBe(true);
+    expect(closingMatched(900, 900.32)).toBe(true);
+    expect(closingMatched(900, 900.5)).toBe(false);
   });
 
   it('applies the new dates and logs one redate per row, closing flips to PENDING and one script run', async () => {
