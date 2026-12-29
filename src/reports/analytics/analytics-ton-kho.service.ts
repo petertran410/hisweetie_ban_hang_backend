@@ -427,27 +427,6 @@ export class AnalyticsTonKhoService {
     };
   }
 
-  /**
-   * Tồn đến hết ngày của sản phẩm đang kinh doanh: mã hàng → chi nhánh → tồn (đơn vị như trên báo cáo).
-   * Dùng cho Kế Toán › Mapping Misa để hai báo cáo luôn cùng một số.
-   */
-  async stockByCode(
-    date: IsoDate,
-    branchIds: number[],
-  ): Promise<Map<string, Map<number, number>>> {
-    const out = new Map<string, Map<number, number>>();
-    for (const r of await this.stockRows(
-      { branchIds, status: 'active' },
-      date,
-    )) {
-      if (r.branch_id === null || !r.qty) continue;
-      const stock = out.get(r.code) ?? new Map<number, number>();
-      stock.set(r.branch_id, round4(toMisaUnit(r.code, r.qty)));
-      out.set(r.code, stock);
-    }
-    return out;
-  }
-
   /** Mỗi dòng = sản phẩm (đã lọc) × chi nhánh có tồn; sản phẩm không có tồn ra 1 dòng qty NULL. */
   private stockRows(q: TonKhoQueryDto, date: IsoDate): Promise<RawRow[]> {
     const conds: Prisma.Sql[] = [];
