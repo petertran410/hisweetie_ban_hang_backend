@@ -274,6 +274,10 @@ export class RecipesService {
     );
   }
 
+  /**
+   * Sản phẩm cho ô tìm nguyên liệu. Điều kiện, thứ tự và giới hạn phải giống ô
+   * "Tìm hàng hóa" ở trang Bán hàng (FE: components/pos/ProductSearchDropdown.tsx).
+   */
   async getIngredientProducts(search?: string, includeCost = false) {
     const priceBook = await this.prisma.priceBook.findFirst({
       where: {
@@ -288,15 +292,13 @@ export class RecipesService {
     const products = await this.prisma.product.findMany({
       where: {
         isActive: true,
-        parentName: {
-          in: ['Hàng thương mại', 'Hàng thương hiệu'],
-        },
+        isDirectSale: true,
         ...(matchedIds
           ? { id: { in: matchedIds.length ? matchedIds : [-1] } }
           : {}),
       },
-      take: 50,
-      orderBy: { name: 'asc' },
+      take: 500,
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
       select: {
         id: true,
         code: true,
