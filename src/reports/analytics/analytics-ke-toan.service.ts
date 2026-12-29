@@ -1,6 +1,5 @@
 import { Injectable } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
-import { round4 } from '../../misa-sync/misa-stock.util';
 import { AnalyticsPrismaService } from './analytics-prisma.service';
 import { AnalyticsReportsService } from '../analytics-reports.service';
 import { addDays, IsoDate, todayVn } from './analytics-period';
@@ -12,9 +11,7 @@ import {
 } from './analytics-ke-toan.dto';
 import {
   AnalyticsTonKhoService,
-  matchesStockState,
-  resolveStockDate,
-  STOCK_LOG_START,
+  type TonKhoRow,
 } from './analytics-ton-kho.service';
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -82,6 +79,10 @@ export interface MisaRow {
   misaUnit: string | null;
   onhandHn: number;
   onhandSg: number;
+  /** Tồn POS từng kho, tổng và số so với Misa, giống hệt dòng của Tồn Kho Theo Ngày. */
+  stock: TonKhoRow['stock'];
+  total: number;
+  misa: TonKhoRow['misa'];
 }
 
 export interface CashSlipRow {
@@ -164,11 +165,9 @@ export class AnalyticsKeToanService {
   // ─────────────────────────────────────────────────────────────────────────
   // Trang Mapping Misa — tableEx "Mapping Mã Misa"
   // Dòng = sản phẩm đang kinh doanh từng có tồn kho ở Kho Hà Nội / Kho Sài Gòn (kể cả đang bằng 0).
-  // Tồn là tồn đến HẾT ngày được chọn, tính theo thẻ kho như báo cáo Tồn Kho Theo Ngày.
+  // Tồn POS và tồn Misa đến HẾT ngày được chọn lấy thẳng từ báo cáo Tồn Kho Theo Ngày.
   // ─────────────────────────────────────────────────────────────────────────
   async getMappingMisa(q: KeToanMappingQueryDto) {
-    const today = todayVn();
-    const date = resolveStockDate(q.date, today);
     const types = q.productTypes ?? [];
     const names = q.productNames ?? [];
     const typeCond = this.productTypeCond(types);
@@ -179,12 +178,10 @@ export class AnalyticsKeToanService {
     const branches = await this.prisma.branch.findMany({
       where: { name: { in: [KHO_HN, KHO_SG] } },
       select: { id: true, name: true },
+      orderBy: { id: 'asc' },
     });
     const branchIds = branches.map((b) => b.id);
-    const [stock, rows, typeRows, nameRows] = await Promise.all([
-      branchIds.length
-        ? this.tonKho.stockByCode(date, branchIds)
-        : new Map<string, Map<number, number>>(),
+    const [rows, typeRows, nameRows] = await Promise.all([
       this.prisma.$queryRaw<
         {
           code: string;
@@ -216,37 +213,55 @@ export class AnalyticsKeToanService {
       `),
     ]);
 
-    const qtyAt = (code: string, name: string) =>
-      branches
-        .filter((b) => b.name === name)
-        .reduce((sum, b) => sum + (stock.get(code)?.get(b.id) ?? 0), 0);
-    const data: MisaRow[] = rows
-      .filter((r) => r.has_inventory || stock.has(r.code))
-      .map((r) => ({
-        code: r.code,
-        name: r.name,
-        productType: r.product_type,
-        category: r.category,
-        origin: r.origin,
-        misaCode: r.misa_code,
-        misaName: r.misa_name,
-        misaUnit: r.misa_unit,
-        onhandHn: qtyAt(r.code, KHO_HN),
-        onhandSg: qtyAt(r.code, KHO_SG),
-      }))
-      .filter((r) =>
-        matchesStockState([r.onhandHn, r.onhandSg], q.stock ?? 'all'),
-      );
-    const sum = (vals: number[]) => round4(vals.reduce((a, b) => a + b, 0));
+    const report = await this.tonKho.getReport({
+      date: q.date,
+      stock: q.stock ?? 'all',
+      status: 'active',
+      branchIds,
+      // Đang lọc thì chỉ tính các mã đã lọc; số so với Misa vẫn đủ cả nhóm dùng chung mã.
+      productCodes:
+        types.length || names.length ? rows.map((r) => r.code) : undefined,
+    });
+    const product = new Map(rows.map((r) => [r.code, r]));
+    const idsOf = (name: string) =>
+      branches.filter((b) => b.name === name).map((b) => b.id);
+    const [hn, sg] = [idsOf(KHO_HN), idsOf(KHO_SG)];
+    const at = (stock: Record<number, number>, ids: number[]) =>
+      ids.reduce((sum, id) => sum + (stock[id] ?? 0), 0);
+    const data = report.rows.flatMap((r): MisaRow[] => {
+      const p = product.get(r.code);
+      if (!p) return [];
+      if (!p.has_inventory && !r.total && !Object.keys(r.stock).length)
+        return [];
+      return [
+        {
+          code: p.code,
+          name: p.name,
+          productType: p.product_type,
+          category: p.category,
+          origin: p.origin,
+          misaCode: p.misa_code,
+          misaName: p.misa_name,
+          misaUnit: p.misa_unit,
+          onhandHn: at(r.stock, hn),
+          onhandSg: at(r.stock, sg),
+          stock: r.stock,
+          total: r.total,
+          misa: r.misa,
+        },
+      ];
+    });
 
     return {
-      date,
-      today,
-      minDate: STOCK_LOG_START,
+      date: report.date,
+      today: report.today,
+      minDate: report.minDate,
+      branches,
+      misa: report.misa,
       rows: data,
       totals: {
-        onhandHn: sum(data.map((r) => r.onhandHn)),
-        onhandSg: sum(data.map((r) => r.onhandSg)),
+        onhandHn: at(report.totals.stock, hn),
+        onhandSg: at(report.totals.stock, sg),
       },
       options: {
         productTypes: typeRows.map((r) => r.v ?? KE_TOAN_BLANK),
