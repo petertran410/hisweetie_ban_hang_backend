@@ -61,6 +61,10 @@ import {
   recalcConditionBucketsForPairs,
 } from 'src/common/stock-condition-onhand.util';
 import { searchCustomerIds } from '../common/customer-search.util';
+import {
+  fallbackUnitCost,
+  loadSaleUnitCosts,
+} from '../common/sale-unit-cost.util';
 import { parseDocumentQrPayload } from '../common/document-qr.util';
 import { resolveDeliveryAddress } from '../common/address-resolver.util';
 import {
@@ -1965,31 +1969,7 @@ export class InvoicesService {
     invoiceIds: number[],
     productIds: number[],
   ): Promise<Map<string, number>> {
-    const out = new Map<string, number>();
-    if (!invoiceIds.length || !productIds.length) return out;
-    const logs = await this.prisma.inventoryLog.findMany({
-      where: {
-        refType: 'invoice',
-        refId: { in: invoiceIds },
-        productId: { in: productIds },
-        quantity: { lt: 0 },
-        costPrice: { gt: 0 },
-      },
-      select: { refId: true, productId: true, quantity: true, costPrice: true },
-    });
-    const acc = new Map<string, { qty: number; value: number }>();
-    for (const l of logs) {
-      const key = `${l.refId}:${l.productId}`;
-      const qty = -Number(l.quantity);
-      const a = acc.get(key) ?? { qty: 0, value: 0 };
-      a.qty += qty;
-      a.value += qty * Number(l.costPrice);
-      acc.set(key, a);
-    }
-    for (const [key, a] of acc) {
-      if (a.qty > 0) out.set(key, a.value / a.qty);
-    }
-    return out;
+    return loadSaleUnitCosts(this.prisma, invoiceIds, productIds);
   }
 
   /** Không có giá vốn lúc bán → giá vốn hiện tại ở chi nhánh HĐ, rồi tới giá vốn cao nhất các chi nhánh. */
@@ -1997,12 +1977,7 @@ export class InvoicesService {
     inventories: { branchId: number; cost: unknown }[] | undefined,
     branchId: number | null,
   ): number {
-    const invs = inventories ?? [];
-    const branchCost = Number(
-      invs.find((i) => i.branchId === branchId)?.cost ?? 0,
-    );
-    if (branchCost > 0) return branchCost;
-    return Math.max(0, ...invs.map((i) => Number(i.cost) || 0));
+    return fallbackUnitCost(inventories, branchId);
   }
 
   /**
