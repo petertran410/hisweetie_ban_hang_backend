@@ -1,5 +1,16 @@
 import { Transform } from 'class-transformer';
-import { IsOptional, IsString, Matches, MaxLength } from 'class-validator';
+import {
+  IsIn,
+  IsOptional,
+  IsString,
+  Matches,
+  MaxLength,
+} from 'class-validator';
+import {
+  ISO_DATE as STOCK_DATE,
+  STOCK_STATES,
+  type StockState,
+} from './analytics-ton-kho.dto';
 
 // Query của báo cáo Phân tích › Kế Toán (accounting_dataset).
 
@@ -19,8 +30,18 @@ const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
 /** Giá trị đại diện cho "(Trống)" trong slicer (product_type = null). */
 export const KE_TOAN_BLANK = '__blank__';
 
-/** Trang Mapping Misa: slicer Loại Hàng (product_type) + Tên Hàng (product.name). */
+/** Trang Mapping Misa: ngày xem tồn + Loại Hàng (product_type) + Tên Hàng (product.name) + Tồn kho. */
 export class KeToanMappingQueryDto {
+  /** Tồn đến hết ngày (giờ VN), YYYY-MM-DD. Bỏ trống = hôm nay. */
+  @IsOptional()
+  @Matches(STOCK_DATE, { message: 'Ngày không hợp lệ' })
+  date?: string;
+
+  /** Bỏ trống = mọi sản phẩm. */
+  @IsOptional()
+  @IsIn(STOCK_STATES)
+  stock?: StockState;
+
   @IsOptional()
   @Transform(toStrArray)
   @IsString({ each: true })
