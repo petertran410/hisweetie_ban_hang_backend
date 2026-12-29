@@ -39,6 +39,7 @@ import { resolveUnitName } from '../common/unit.util';
 import { buildProductImageRows } from './product-images.util';
 import { LarkProductSyncService } from '../lark-sync/services/lark-product-sync.service';
 import { StockAuditsService } from '../stock-audits/stock-audits.service';
+import { TransfersService } from '../transfers/transfers.service';
 import {
   FACTORY_PRODUCTS_INCLUDE,
   overlayFactoriesFromMappings,
@@ -68,6 +69,7 @@ export class ProductsService {
     private orderSuppliersService: OrderSuppliersService,
     private larkProductSync: LarkProductSyncService,
     private stockAuditsService: StockAuditsService,
+    private transfersService: TransfersService,
   ) {}
 
   private buildFullName(
@@ -523,10 +525,14 @@ export class ProductsService {
       return { data, total, page, limit };
     }
 
-    const productOrderBy =
+    // Luôn chốt bằng id: nhiều SP trùng createdAt/giá, thiếu tiêu chí duy nhất
+    // thì Postgres trả thứ tự khác nhau giữa các trang → SP bị lặp hoặc bị sót.
+    const productOrderBy = [
       orderBy && PRODUCT_SORT_FIELDS[orderBy]
         ? { [PRODUCT_SORT_FIELDS[orderBy]]: sortDir }
-        : { createdAt: 'desc' as const };
+        : { createdAt: 'desc' as const },
+      { id: 'desc' as const },
+    ];
 
     const [data, total] = await Promise.all([
       this.prisma.product.findMany({
@@ -598,7 +604,7 @@ export class ProductsService {
         AND ($BRANCH_FILTER$)
       WHERE p.id = ANY($1::int[])
       GROUP BY p.id, p."createdAt"
-      ORDER BY COALESCE(SUM(inv."${invField}"), 0) ${dir}, p."createdAt" DESC
+      ORDER BY COALESCE(SUM(inv."${invField}"), 0) ${dir}, p."createdAt" DESC, p.id DESC
     `.replace('$BRANCH_FILTER$', this.inventoryBranchFilterClause());
   }
 
@@ -824,6 +830,11 @@ export class ProductsService {
         width: 12,
         value: (p, ctx) => ctx.supplierMap?.[p.id] ?? 0,
       },
+      inTransit: {
+        header: 'Đang đi đường',
+        width: 14,
+        value: (p, ctx) => ctx.inTransitMap?.[p.id] ?? 0,
+      },
       minStock: {
         header: 'Tồn nhỏ nhất',
         width: 14,
@@ -913,6 +924,7 @@ export class ProductsService {
       'stock',
       'customerOrder',
       'supplierOrder',
+      'inTransit',
       'minStock',
       'maxStock',
       'unit',
@@ -941,6 +953,7 @@ export class ProductsService {
 
     const needPending = selectedKeys.includes('customerOrder');
     const needSupplier = selectedKeys.includes('supplierOrder');
+    const needInTransit = selectedKeys.includes('inTransit');
 
     // Tồn kho tại thời điểm (asOfDate): chỉ kích hoạt khi có cả asOfDate và
     // branchId (previewStockAtDate yêu cầu branchId). Khi không đủ điều kiện,
@@ -979,7 +992,7 @@ export class ProductsService {
         where,
         skip: cursor,
         take: BATCH_SIZE,
-        orderBy: { createdAt: 'desc' },
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
         include: {
           tradeMark: true,
           images: true,
@@ -1004,6 +1017,10 @@ export class ProductsService {
       const supplierMap = needSupplier
         ? await this.orderSuppliersService.getConfirmedSummary(ids, branchId)
         : {};
+      // Cùng nguồn với cột "Đang đi đường" ở danh sách hàng hóa.
+      const inTransitMap = needInTransit
+        ? await this.transfersService.getInTransitSummary(ids, branchId)
+        : {};
       // Map tồn kho tại thời điểm asOfDate (theo branchId). Dùng đúng nguồn
       // chân lý previewStockAtDate (getActiveLogKeys + isLogActive), khớp thẻ
       // kho. Bỏ qua khi needStockAtDate = false → ctx không có stockAtDateMap
@@ -1016,7 +1033,13 @@ export class ProductsService {
           )
         : undefined;
 
-      const ctx = { branchId, pendingMap, supplierMap, stockAtDateMap };
+      const ctx = {
+        branchId,
+        pendingMap,
+        supplierMap,
+        inTransitMap,
+        stockAtDateMap,
+      };
 
       for (const p of batch) {
         const rowData: Record<string, any> = {};
