@@ -27,7 +27,7 @@ export type StockState = (typeof STOCK_STATES)[number];
 export const MISA_COMPARES = ['diff', 'match'] as const;
 export type MisaCompare = (typeof MISA_COMPARES)[number];
 
-const ISO_DATE = /^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/;
+export const ISO_DATE = /^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/;
 
 type Raw = { value: unknown; obj?: Record<string, unknown>; key?: string };
 
