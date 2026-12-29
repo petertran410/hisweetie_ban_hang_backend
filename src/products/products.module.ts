@@ -8,6 +8,7 @@ import { OrderSuppliersModule } from '../order-suppliers/order-suppliers.module'
 import { AuthModule } from '../auth/auth.module';
 import { LarkSyncModule } from '../lark-sync/lark-sync.module';
 import { StockAuditsModule } from '../stock-audits/stock-audits.module';
+import { TransfersModule } from '../transfers/transfers.module';
 
 @Module({
   imports: [
@@ -18,6 +19,7 @@ import { StockAuditsModule } from '../stock-audits/stock-audits.module';
     AuthModule,
     LarkSyncModule,
     StockAuditsModule,
+    TransfersModule,
   ],
   controllers: [ProductsController],
   providers: [ProductsService],
