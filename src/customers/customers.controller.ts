@@ -34,6 +34,7 @@ import {
 } from '../auth/decorators/permissions.decorator';
 import { ImportBalanceAdjustmentsDto } from './dto/import-balance-adjustment.dto';
 import { AuthService } from '../auth/auth.service';
+import { requestHasPermission } from '../auth/request-permissions';
 
 @ApiTags('Customers')
 @ApiBearerAuth()
@@ -207,6 +208,8 @@ export class CustomersController {
     @Query('showDiscount') showDiscount: string,
     @Query('showTotal') showTotal: string,
     @Query('showNote') showNote: string,
+    @Query('showCost') showCost: string,
+    @Req() req: any,
     @Res() res: Response,
   ) {
     const toBool = (v?: string) => v === 'true';
@@ -224,6 +227,10 @@ export class CustomersController {
         showDiscount: toBool(showDiscount),
         showTotal: toBool(showTotal),
         showNote: toBool(showNote),
+        // Thiếu quyền xem giá vốn → file không có cột, dù request có gửi showCost.
+        showCost:
+          toBool(showCost) &&
+          requestHasPermission(req, 'products:view_cost_price'),
       },
       res,
     );

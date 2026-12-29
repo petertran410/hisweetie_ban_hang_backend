@@ -24,6 +24,7 @@ import {
 import { buildChanges } from '../audit-logs/audit-diff.utils';
 import { searchCustomerIds } from '../common/customer-search.util';
 import { lockDocumentCode } from '../common/document-code-lock.util';
+import { buildSaleCostLookup } from '../common/sale-unit-cost.util';
 import { buildCustomerWhereForPriceBook } from '../price-books/price-book-customer-scope';
 import { ImportBalanceAdjustmentsDto } from './dto/import-balance-adjustment.dto';
 import { Response } from 'express';
@@ -2760,6 +2761,8 @@ export class CustomersService {
       showDiscount?: boolean;
       showTotal?: boolean;
       showNote?: boolean;
+      /** Controller chỉ bật khi user có products:view_cost_price. */
+      showCost?: boolean;
     },
     res: Response,
   ): Promise<void> {
@@ -2872,6 +2875,7 @@ export class CustomersService {
               where: { invoiceId: { in: invoiceIds } },
               select: {
                 invoiceId: true,
+                productId: true,
                 productCode: true,
                 productName: true,
                 quantity: true,
@@ -2889,6 +2893,9 @@ export class CustomersService {
               where: { returnOrderId: { in: returnOrderIds } },
               select: {
                 returnOrderId: true,
+                productId: true,
+                invoiceId: true,
+                invoice: { select: { branchId: true } },
                 productCode: true,
                 productName: true,
                 confirmedQuantity: true,
@@ -2905,6 +2912,7 @@ export class CustomersService {
               where: { id: { in: invoiceIds } },
               select: {
                 id: true,
+                branchId: true,
                 discount: true,
                 discountRatio: true,
                 totalAmount: true,
@@ -2912,6 +2920,32 @@ export class CustomersService {
             })
           : Promise.resolve([]),
       ]);
+
+    // Giá vốn lúc bán, cùng cách tính với file "Xuất chi tiết" hóa đơn. Hàng trả
+    // lấy giá vốn của hóa đơn gốc.
+    const showCost = !!options.includeDetails && !!options.showCost;
+    const invBranch = new Map<number, number | null>();
+    for (const inv of invoiceHeaderRows) invBranch.set(inv.id, inv.branchId);
+    const invCostLine = (d: { invoiceId: number; productId: number | null }) => ({
+      invoiceId: d.invoiceId,
+      productId: d.productId,
+      branchId: invBranch.get(d.invoiceId) ?? null,
+    });
+    const returnCostLine = (d: {
+      invoiceId: number | null;
+      productId: number;
+      invoice: { branchId: number | null } | null;
+    }) => ({
+      invoiceId: d.invoiceId,
+      productId: d.productId,
+      branchId: d.invoice?.branchId ?? null,
+    });
+    const costOf = showCost
+      ? await buildSaleCostLookup(this.prisma, [
+          ...invoiceDetails.map(invCostLine),
+          ...returnOrderDetails.map(returnCostLine),
+        ])
+      : null;
 
     // Build Maps để O(1) lookup
     const invDetailMap = new Map<number, any[]>();
@@ -2967,6 +3001,9 @@ export class CustomersService {
     COL_WIDTHS.forEach((w, i) => {
       sheet.getColumn(i + 1).width = w;
     });
+    // N = Giá vốn: cột cuối, chỉ có khi được chọn và có quyền
+    const COST_COL = 14;
+    if (showCost) sheet.getColumn(COST_COL).width = 14;
 
     // ── Header rows ──────────────────────────────────────────────────────────
     // Row 1: Brand name
@@ -3091,6 +3128,7 @@ export class CustomersService {
       'Thành tiền',
       'Ghi nợ',
       'Ghi có',
+      ...(showCost ? ['Giá vốn'] : []),
     ]);
     hRow.eachCell((cell) => {
       cell.font = { bold: true };
@@ -3172,6 +3210,11 @@ export class CustomersService {
           subRow.getCell(8).numFmt = numFmt;
           subRow.getCell(10).numFmt = numFmt;
           subRow.getCell(11).numFmt = numFmt;
+          if (costOf) {
+            const costCell = subRow.getCell(COST_COL);
+            costCell.value = costOf(invCostLine(d)) ?? '';
+            costCell.numFmt = numFmt;
+          }
         }
 
         const invDisc = invDiscountMap.get(item.id as number);
@@ -3236,6 +3279,11 @@ export class CustomersService {
           subRow.getCell(7).numFmt = numFmt;
           subRow.getCell(10).numFmt = numFmt;
           subRow.getCell(11).numFmt = numFmt;
+          if (costOf) {
+            const costCell = subRow.getCell(COST_COL);
+            costCell.value = costOf(returnCostLine(d)) ?? '';
+            costCell.numFmt = numFmt;
+          }
         }
       }
     }
