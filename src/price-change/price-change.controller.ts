@@ -15,6 +15,7 @@ import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { RequirePermissions } from '../auth/decorators/permissions.decorator';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
+import { ReviewRequestDto } from '../lark-sync/review-request';
 import { PERM, PcStage, REMINDER_STAGES } from './price-change.constants';
 import { PcUser, PriceChangeService } from './price-change.service';
 import { PriceChangeApplyService } from './price-change-apply.service';
@@ -29,6 +30,7 @@ import {
   PcDecisionDto,
   PcQueryDto,
   PcReasonDto,
+  PcSendBackDto,
   UpdatePcDto,
 } from './dto';
 
@@ -79,6 +81,13 @@ export class PriceChangeController {
       query.branchIds ?? [],
       query.priceBookIds ?? [],
     );
+  }
+
+  @Get('review-candidates')
+  @RequirePermissions(PERM.VIEW)
+  @ApiOperation({ summary: 'Người có thể tag xem lại phiếu' })
+  reviewCandidates() {
+    return this.service.reviewCandidates();
   }
 
   @Get('config')
@@ -170,10 +179,10 @@ export class PriceChangeController {
   @RequirePermissions(PERM.VIEW)
   sendBack(
     @Param('id', ParseIntPipe) id: number,
-    @Body() dto: PcReasonDto,
+    @Body() dto: PcSendBackDto,
     @CurrentUser() user: PcUser,
   ) {
-    return this.service.sendBack(id, dto.reason, user);
+    return this.service.sendBack(id, dto, user);
   }
 
   @Get(':id/apply-preview')
@@ -197,6 +206,19 @@ export class PriceChangeController {
     @CurrentUser() user: PcUser,
   ) {
     return this.service.end(id, dto.reason, user);
+  }
+
+  @Post(':id/review-requests')
+  @RequirePermissions(PERM.VIEW)
+  @ApiOperation({
+    summary: 'Tag người xem lại: tin Lark riêng + chủ đề của phiếu trong nhóm',
+  })
+  requestReview(
+    @Param('id', ParseIntPipe) id: number,
+    @Body() dto: ReviewRequestDto,
+    @CurrentUser() user: PcUser,
+  ) {
+    return this.service.requestReview(id, dto, user);
   }
 
   @Post(':id/comments')

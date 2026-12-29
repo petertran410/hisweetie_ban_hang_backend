@@ -96,6 +96,7 @@ export const NPP_EVENT = {
   APPLIED: 'APPLIED',
   ENDED: 'ENDED',
   COMMENT: 'COMMENT',
+  REVIEW_REQUESTED: 'REVIEW_REQUESTED',
   IMPORTED: 'IMPORTED',
   NOTIFY: 'NOTIFY',
 } as const;
@@ -108,6 +109,8 @@ export const NPP_ACTION = {
   CEO_DECIDE: 'CEO_DECIDE',
   APPLY: 'APPLY',
   END: 'END',
+  /** Tag người xem lại dữ liệu (phiếu không đổi bước). */
+  REQUEST_REVIEW: 'REQUEST_REVIEW',
   COMMENT: 'COMMENT',
 } as const;
 export type NppAction = (typeof NPP_ACTION)[keyof typeof NPP_ACTION];

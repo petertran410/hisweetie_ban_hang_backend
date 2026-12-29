@@ -75,6 +75,7 @@ export const PC_EVENT = {
   APPLIED: 'APPLIED',
   ENDED: 'ENDED',
   COMMENT: 'COMMENT',
+  REVIEW_REQUESTED: 'REVIEW_REQUESTED',
   NOTIFY: 'NOTIFY',
 } as const;
 
@@ -86,6 +87,8 @@ export const PC_ACTION = {
   APPLY: 'APPLY',
   SEND_BACK: 'SEND_BACK',
   END: 'END',
+  /** Tag người xem lại dữ liệu (phiếu không đổi bước). */
+  REQUEST_REVIEW: 'REQUEST_REVIEW',
   COMMENT: 'COMMENT',
 } as const;
 export type PcAction = (typeof PC_ACTION)[keyof typeof PC_ACTION];

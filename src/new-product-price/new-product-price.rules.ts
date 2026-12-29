@@ -235,6 +235,22 @@ export function nextStage(ticket: RuleTicket): NppStage | null {
   }
 }
 
+/** Các bước trước bước hiện tại có thể trả phiếu về (theo thứ tự luồng). */
+export function sendBackTargets(ticket: RuleTicket): NppStage[] {
+  const path: NppStage[] = [
+    NPP_STAGE.PROPOSAL,
+    NPP_STAGE.PURCHASING,
+    NPP_STAGE.ACCOUNTING,
+    NPP_STAGE.SALES,
+    ...(isManufactured(ticket) ? [] : [NPP_STAGE.CEO]),
+    NPP_STAGE.DATA,
+  ];
+  if (ticket.productId) return [];
+  return path
+    .slice(0, Math.max(path.indexOf(ticket.stage as NppStage), 0))
+    .filter((s) => s !== NPP_STAGE.PROPOSAL || !!ticket.createdById);
+}
+
 function isEmptyValue(value: unknown): boolean {
   if (value === null || value === undefined) return true;
   if (typeof value === 'string') return value.trim() === '';
@@ -299,6 +315,8 @@ export interface TicketAccess {
   actions: NppAction[];
   isStageActor: boolean;
   completeBlockReason: string | null;
+  /** Các bước được phép trả về; rỗng khi không được trả. */
+  sendBackTargets: NppStage[];
 }
 
 /** Trường sửa được + hành động được phép của một người trên phiếu. */
@@ -315,6 +333,7 @@ export function resolveAccess(
       actions,
       isStageActor: false,
       completeBlockReason: null,
+      sendBackTargets: [],
     };
   }
 
@@ -364,15 +383,8 @@ export function resolveAccess(
     actions.push(NPP_ACTION.COMPLETE);
   }
 
-  const sendBackable: string[] = [
-    NPP_STAGE.ACCOUNTING,
-    NPP_STAGE.SALES,
-    NPP_STAGE.CEO,
-    NPP_STAGE.DATA,
-  ];
-  if (stageActor && sendBackable.includes(stage) && !ticket.productId) {
-    actions.push(NPP_ACTION.SEND_BACK);
-  }
+  const targets = stageActor ? sendBackTargets(ticket) : [];
+  if (targets.length) actions.push(NPP_ACTION.SEND_BACK);
 
   if (stage === NPP_STAGE.ACCOUNTING) {
     const pending =
@@ -405,11 +417,14 @@ export function resolveAccess(
   ) {
     if (!ticket.productId) actions.push(NPP_ACTION.END);
   }
+  if (stageActor || actions.includes(NPP_ACTION.KTT_DECIDE))
+    actions.push(NPP_ACTION.REQUEST_REVIEW);
 
   return {
     editableFields: [...editable],
     actions,
     isStageActor: stageActor,
+    sendBackTargets: targets,
     completeBlockReason: actions.includes(NPP_ACTION.COMPLETE)
       ? completeBlockReason(ticket)
       : null,

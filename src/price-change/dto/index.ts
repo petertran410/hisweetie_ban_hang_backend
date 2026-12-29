@@ -110,6 +110,11 @@ export class PcReasonDto {
   reason: string;
 }
 
+export class PcSendBackDto extends PcReasonDto {
+  /** Bước nhận lại phiếu (trống = người đề xuất). */
+  @IsOptional() @IsString() toStage?: string;
+}
+
 export class PcDecisionDto {
   @IsIn(['APPROVED', 'REJECTED'])
   decision: 'APPROVED' | 'REJECTED';
@@ -118,6 +123,9 @@ export class PcDecisionDto {
 
   /** Từ chối: true = kết thúc phiếu, false = trả người đề xuất sửa lại. */
   @IsOptional() @IsBoolean() end?: boolean;
+
+  /** Từ chối: bước nhận lại phiếu (trống = người đề xuất). */
+  @IsOptional() @IsString() toStage?: string;
 }
 
 export class PcCommentDto {

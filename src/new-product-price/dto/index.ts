@@ -201,6 +201,11 @@ export class NppReasonDto {
   reason: string;
 }
 
+export class NppSendBackDto extends NppReasonDto {
+  /** Bước nhận lại phiếu (trống = Phòng Thu Mua). */
+  @IsOptional() @IsString() toStage?: string;
+}
+
 export class NppDecisionDto {
   @IsIn(['APPROVED', 'REJECTED'])
   decision: 'APPROVED' | 'REJECTED';
@@ -210,10 +215,13 @@ export class NppDecisionDto {
   @MaxLength(2000)
   note?: string;
 
-  /** CEO từ chối: true = kết thúc phiếu, false = trả về Thu Mua làm lại. */
+  /** CEO từ chối: true = kết thúc phiếu, false = trả về `toStage` làm lại. */
   @IsOptional()
   @IsBoolean()
   end?: boolean;
+
+  /** CEO từ chối: bước nhận lại phiếu (trống = Phòng Thu Mua). */
+  @IsOptional() @IsString() toStage?: string;
 }
 
 export class NppCommentDto {

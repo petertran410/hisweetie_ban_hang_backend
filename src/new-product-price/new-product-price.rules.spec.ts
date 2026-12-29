@@ -2,6 +2,7 @@ import {
   completeBlockReason,
   computeStatus,
   missingRequired,
+  sendBackTargets,
   nextStage,
   resolveAccess,
   RuleActor,
@@ -218,5 +219,54 @@ describe('resolveAccess', () => {
     expect(resolveAccess({ stage: 'SALES' }, cfg, approvers).actions).toContain(
       'END',
     );
+  });
+});
+
+describe('trả về phòng được chọn / nhắc xem lại', () => {
+  const approvers = {
+    PURCHASING: [20],
+    ACCOUNTING: [30],
+    CHIEF_ACCOUNTANT: [35],
+    SALES: [40],
+    CEO: [50],
+    DATA: [60],
+  };
+  const actor = (id: number) => ({ id, isSuperAdmin: false, permissions: [] });
+
+  it('CEO trả về được mọi bước trước; không trả về bước sau', () => {
+    const a = resolveAccess(
+      { stage: 'CEO', createdById: 10 },
+      actor(50),
+      approvers,
+    );
+    expect(a.sendBackTargets).toEqual([
+      'PROPOSAL',
+      'PURCHASING',
+      'ACCOUNTING',
+      'SALES',
+    ]);
+    expect(a.actions).toEqual(
+      expect.arrayContaining(['SEND_BACK', 'REQUEST_REVIEW']),
+    );
+  });
+
+  it('hàng sản xuất không qua CEO; phiếu không có người tạo thì không trả về Đề xuất', () => {
+    expect(
+      sendBackTargets({ stage: 'DATA', parentName: 'Hàng sản xuất' }),
+    ).toEqual(['PURCHASING', 'ACCOUNTING', 'SALES']);
+    expect(sendBackTargets({ stage: 'PROPOSAL', createdById: 10 })).toEqual([]);
+    expect(
+      sendBackTargets({ stage: 'DATA', createdById: 10, productId: 1 }),
+    ).toEqual([]);
+  });
+
+  it('người không xử lý bước hiện tại thì không trả về, không nhắc được', () => {
+    const a = resolveAccess(
+      { stage: 'CEO', createdById: 10 },
+      actor(40),
+      approvers,
+    );
+    expect(a.sendBackTargets).toEqual([]);
+    expect(a.actions).not.toContain('REQUEST_REVIEW');
   });
 });
