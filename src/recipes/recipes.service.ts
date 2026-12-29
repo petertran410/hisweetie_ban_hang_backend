@@ -304,6 +304,11 @@ export class RecipesService {
         unit: true,
         weight: true,
         weightUnit: true,
+        images: {
+          orderBy: [{ isPrimary: 'desc' }, { id: 'asc' }],
+          take: 1,
+          select: { image: true },
+        },
         priceBookDetails: priceBook
           ? {
               where: { priceBookId: priceBook.id, isActive: true },
@@ -327,6 +332,7 @@ export class RecipesService {
         weightUnit: product.weightUnit,
         retailPrice: includeCost ? retailPrice : undefined,
         netWeightGram,
+        image: product.images[0]?.image ?? null,
         unitCost:
           includeCost && retailPrice != null && netWeightGram != null
             ? retailPrice / netWeightGram
@@ -339,7 +345,7 @@ export class RecipesService {
     const matchedIds = search?.trim()
       ? await searchRecipeIds(this.prisma, search.trim())
       : undefined;
-    return this.prisma.recipe.findMany({
+    const rows = await this.prisma.recipe.findMany({
       where: {
         deletedAt: null,
         type: 'SEMI_FINISHED',
@@ -356,9 +362,21 @@ export class RecipesService {
         code: true,
         name: true,
         quantityUnit: true,
+        category: { select: { name: true } },
+        images: {
+          where: { mediaType: 'IMAGE' },
+          orderBy: { sortOrder: 'asc' },
+          take: 1,
+          select: { fileUrl: true },
+        },
         ...(includeCost ? { costPerOutputUnit: true } : {}),
       },
     });
+    return rows.map(({ images, category, ...row }) => ({
+      ...row,
+      categoryName: category?.name ?? null,
+      image: images[0]?.fileUrl ?? null,
+    }));
   }
 
   async findOne(id: number, includeCost = false) {
