@@ -62,7 +62,9 @@ export class RecipesController {
     @Query('search') search: string | undefined,
     @Req() req: any,
   ) {
-    return this.getIngredientProducts(search, req);
+    return this.withCostPermission(req, (includeCost) =>
+      this.recipes.getIngredientProducts(search, includeCost),
+    );
   }
 
   @Get('recipes/semi-finished-options')
@@ -78,27 +80,6 @@ export class RecipesController {
       excluded && Number.isInteger(excluded) ? excluded : undefined,
       includeCost,
     ));
-  }
-
-  private async getIngredientProducts(search: string | undefined, req: any) {
-    const user = req.user;
-    if (!user?.id) return this.recipes.getIngredientProducts(search, false);
-    if (user.roles?.includes('Super Admin')) {
-      return this.recipes.getIngredientProducts(search, true);
-    }
-    const branchIdRaw = req.headers?.['x-branch-id'];
-    const branchId = branchIdRaw ? Number(branchIdRaw) : undefined;
-    let permissions = user.permissions || [];
-    if (branchId && Number.isInteger(branchId)) {
-      permissions =
-        this.permissionCache.getBranch(user.id, branchId) ||
-        (await this.authService.getPermissionsForBranch(user.id, branchId));
-      this.permissionCache.setBranch(user.id, branchId, permissions);
-    }
-    return this.recipes.getIngredientProducts(
-      search,
-      permissions.includes('recipes:view_cost'),
-    );
   }
 
   @Post('recipe-categories')
