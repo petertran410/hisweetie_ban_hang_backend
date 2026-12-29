@@ -20,6 +20,7 @@ import {
   NPP_GROUP,
   NPP_GROUPS,
   NPP_STAGE,
+  PERM,
   NppAction,
   NppStage,
   STAGE_GROUP,
@@ -36,6 +37,7 @@ import {
   nextStage,
   normText,
   resolveAccess,
+  sendBackTargets,
 } from './new-product-price.rules';
 import {
   goodsPriceVnd,
@@ -50,8 +52,14 @@ import {
   NppCommentDto,
   NppDecisionDto,
   NppQueryDto,
+  NppSendBackDto,
   UpdateNppDto,
 } from './dto';
+
+import {
+  ReviewRequestDto,
+  reviewCandidates,
+} from '../lark-sync/review-request';
 
 export interface NppUser {
   id: number;
@@ -920,19 +928,40 @@ export class NewProductPriceService {
     };
   }
 
-  async sendBack(id: number, reason: string, user: NppUser) {
+  /** Kiểm tra bước nhận lại phiếu; trống → Phòng Thu Mua (như trước). */
+  private resolveTarget(
+    ticket: NewProductPriceTicket,
+    toStage: string | undefined,
+  ): NppStage {
+    const target = (toStage || NPP_STAGE.PURCHASING) as NppStage;
+    if (!sendBackTargets(ticket as any).includes(target))
+      throw new BadRequestException('Không trả phiếu về được bước này');
+    return target;
+  }
+
+  /** Trả về trước / đúng bước Kế Toán thì giá vốn phải gửi Kế toán trưởng duyệt lại. */
+  private resetForTarget(target: NppStage): TicketData {
+    return target === NPP_STAGE.SALES || target === NPP_STAGE.CEO
+      ? {}
+      : this.resetReviewData();
+  }
+
+  /** Trả phiếu về một bước trước; phiếu đi lại tuần tự từ bước đó. */
+  async sendBack(id: number, dto: NppSendBackDto, user: NppUser) {
+    const reason = dto.reason;
     const [ticket, cfg] = await Promise.all([
       this.getTicketOrThrow(id),
       this.nppConfig.get(),
     ]);
     this.requireAction(ticket, user, cfg.approvers, NPP_ACTION.SEND_BACK);
+    const target = this.resolveTarget(ticket, dto.toStage);
     await this.transition(
       ticket,
       user,
       {
-        stage: NPP_STAGE.PURCHASING,
+        stage: target,
         stageEnteredAt: new Date(),
-        ...this.resetReviewData(),
+        ...this.resetForTarget(target),
         ceoDecision: null,
         ceoById: null,
         ceoByName: null,
@@ -941,7 +970,7 @@ export class NewProductPriceService {
       },
       {
         type: NPP_EVENT.SENT_BACK,
-        toStage: NPP_STAGE.PURCHASING,
+        toStage: target,
         content: reason.trim(),
       },
     );
@@ -949,11 +978,12 @@ export class NewProductPriceService {
       ticket,
       user,
       'new_product_price.send_back',
-      `Trả phiếu ${ticket.code} về Phòng Thu Mua: ${reason.trim()}`,
+      `Trả phiếu ${ticket.code} về ${STAGE_LABELS[target]}: ${reason.trim()}`,
     );
     this.notify.send('SENT_BACK', id, {
       actorId: user.id,
       reason: reason.trim(),
+      toStage: target,
     });
     return this.findOne(id, user);
   }
@@ -1069,7 +1099,9 @@ export class NewProductPriceService {
     }
 
     if (!note) throw new BadRequestException('Vui lòng nhập lý do từ chối');
-    const toStage = dto.end ? NPP_STAGE.ENDED : NPP_STAGE.PURCHASING;
+    const toStage = dto.end
+      ? NPP_STAGE.ENDED
+      : this.resolveTarget(ticket, dto.toStage);
     await this.transition(
       ticket,
       user,
@@ -1079,7 +1111,7 @@ export class NewProductPriceService {
         stageEnteredAt: now,
         ...(dto.end
           ? { endedAt: now, endReason: note }
-          : this.resetReviewData()),
+          : this.resetForTarget(toStage)),
       },
       {
         type: NPP_EVENT.CEO_DECIDED,
@@ -1098,6 +1130,7 @@ export class NewProductPriceService {
       actorId: user.id,
       reason: note,
       ended: !!dto.end,
+      toStage,
     });
     return this.findOne(id, user);
   }
@@ -1151,6 +1184,52 @@ export class NewProductPriceService {
       where: { ticketId: id },
       orderBy: { createdAt: 'desc' },
     });
+  }
+
+  // ───────────────────────── Nhắc xem lại ─────────────────────────
+
+  async reviewCandidates() {
+    const list = await reviewCandidates(this.prisma, PERM.VIEW);
+    return list.map(({ id, name, blockedReason }) => ({
+      id,
+      name,
+      blockedReason,
+    }));
+  }
+
+  /** Tag người xem lại dữ liệu: lưu lịch sử rồi gửi Lark; phiếu giữ nguyên bước. */
+  async requestReview(id: number, dto: ReviewRequestDto, user: NppUser) {
+    const [ticket, cfg] = await Promise.all([
+      this.getTicketOrThrow(id),
+      this.nppConfig.get(),
+    ]);
+    this.requireAction(ticket, user, cfg.approvers, NPP_ACTION.REQUEST_REVIEW);
+    const content = dto.content.trim();
+    if (!content)
+      throw new BadRequestException('Vui lòng nhập nội dung cần xem lại');
+    const ids = [...new Set(dto.mentionUserIds)];
+    const people = await reviewCandidates(this.prisma, PERM.VIEW, ids);
+    const blocked = people.filter((p) => p.blockedReason);
+    if (people.length !== ids.length || blocked.length) {
+      throw new BadRequestException(
+        blocked.length
+          ? `Chưa tag được ${blocked.map((p) => `${p.name} (${p.blockedReason})`).join(', ')}`
+          : 'Có người được tag không còn hoạt động',
+      );
+    }
+    this.audit(
+      ticket,
+      user,
+      'new_product_price.request_review',
+      `Nhắc ${people.map((p) => p.name).join(', ')} xem lại phiếu ${ticket.code}`,
+    );
+    const { sent, failed, groupError } = await this.notify.requestReview(
+      id,
+      content,
+      people,
+      { id: user.id, name: user.name ?? 'Người dùng' },
+    );
+    return { ticket: await this.findOne(id, user), sent, failed, groupError };
   }
 
   // ───────────────────────── Cấu hình ─────────────────────────

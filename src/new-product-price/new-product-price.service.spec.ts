@@ -93,3 +93,70 @@ describe('normalizeInput — lịch sử thay đổi', () => {
     ).rejects.toBeInstanceOf(BadRequestException);
   });
 });
+
+describe('trả về phòng được chọn', () => {
+  function ticketService(ticket: object) {
+    const { svc, prisma } = setup();
+    const updateMany = jest.fn().mockResolvedValue({ count: 1 });
+    prisma.newProductPriceTicket = {
+      findUnique: jest.fn().mockResolvedValue({
+        id: 7,
+        code: 'SPM7',
+        createdById: 10,
+        chiefAccountantDecision: 'APPROVED',
+        ...ticket,
+      }),
+    };
+    prisma.$transaction = (fn: any) =>
+      fn({
+        newProductPriceTicket: { updateMany },
+        newProductPriceEvent: { create: jest.fn() },
+      });
+    const s = svc as any;
+    s.nppConfig = {
+      get: jest.fn().mockResolvedValue({ approvers: { CEO: [50] } }),
+    };
+    s.notify = { send: jest.fn() };
+    s.audit = jest.fn();
+    s.findOne = jest.fn().mockResolvedValue({});
+    return { s, updateMany };
+  }
+  const ceo = { id: 50, name: 'CEO', permissions: [], roles: [] } as any;
+
+  it('về Kinh Doanh: giữ duyệt giá vốn, báo đúng phòng', async () => {
+    const { s, updateMany } = ticketService({ stage: 'CEO' });
+    await s.sendBack(7, { reason: 'Xem lại giá', toStage: 'SALES' }, ceo);
+    const { data } = updateMany.mock.calls[0][0];
+    expect(data).toMatchObject({ stage: 'SALES', ceoDecision: null });
+    expect(data).not.toHaveProperty('chiefAccountantDecision');
+    expect(s.notify.send).toHaveBeenCalledWith(
+      'SENT_BACK',
+      7,
+      expect.objectContaining({ toStage: 'SALES' }),
+    );
+  });
+
+  it('CEO từ chối về Kế Toán: giá vốn phải duyệt lại', async () => {
+    const { s, updateMany } = ticketService({ stage: 'CEO' });
+    await s.ceoDecision(
+      7,
+      { decision: 'REJECTED', note: 'Sai giá vốn', toStage: 'ACCOUNTING' },
+      ceo,
+    );
+    expect(updateMany.mock.calls[0][0].data).toMatchObject({
+      stage: 'ACCOUNTING',
+      ceoDecision: 'REJECTED',
+      chiefAccountantDecision: null,
+    });
+  });
+
+  it('không trả về bước sau hoặc bước lạ', async () => {
+    const { s, updateMany } = ticketService({ stage: 'CEO' });
+    for (const toStage of ['DATA', 'CEO', 'DONE', 'X']) {
+      await expect(
+        s.sendBack(7, { reason: 'x', toStage }, ceo),
+      ).rejects.toThrow('Không trả phiếu về được bước này');
+    }
+    expect(updateMany).not.toHaveBeenCalled();
+  });
+});

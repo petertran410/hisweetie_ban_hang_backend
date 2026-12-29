@@ -20,6 +20,8 @@ import {
   PC_GROUPS,
   PC_STAGE,
   PcAction,
+  PcStage,
+  PERM,
   PriceLine,
   STAGE_GROUP,
   STAGE_LABELS,
@@ -30,6 +32,7 @@ import {
   computeStatus,
   nextStage,
   resolveAccess,
+  sendBackTargets,
   STAGE_PATH,
   statusWhere,
   submitBlockReason,
@@ -50,8 +53,14 @@ import {
   PcDecisionDto,
   PcItemDto,
   PcQueryDto,
+  PcSendBackDto,
   UpdatePcDto,
 } from './dto';
+
+import {
+  ReviewRequestDto,
+  reviewCandidates,
+} from '../lark-sync/review-request';
 
 export interface PcUser {
   id: number;
@@ -686,6 +695,8 @@ export class PriceChangeService {
     const now = new Date();
     const prefix = role === 'KTT' ? 'ktt' : 'ceo';
     const decided: TicketData = {
+      // Kế toán trưởng duyệt lại → bỏ quyết định CEO của vòng trước
+      ...(role === 'KTT' ? this.resetDecisions() : {}),
       [`${prefix}Decision`]: dto.decision,
       [`${prefix}ById`]: user.id,
       [`${prefix}ByName`]: user.name ?? null,
@@ -724,11 +735,15 @@ export class PriceChangeService {
     }
 
     if (!note) throw new BadRequestException('Vui lòng nhập lý do từ chối');
-    const toStage = dto.end ? PC_STAGE.ENDED : PC_STAGE.PROPOSAL;
+    const toStage = dto.end
+      ? PC_STAGE.ENDED
+      : this.resolveTarget(ticket, dto.toStage);
     await this.transition(
       ticket,
       user,
       {
+        // Trả về Kế toán trưởng → Kế toán trưởng phải duyệt lại
+        ...(toStage === PC_STAGE.CHIEF_ACCOUNTANT ? this.resetDecisions() : {}),
         ...decided,
         stage: toStage,
         stageEnteredAt: now,
@@ -753,6 +768,7 @@ export class PriceChangeService {
       decidedByName: user.name,
       decidedByRole: roleLabel,
       ended: !!dto.end,
+      toStage,
     });
     return this.findOne(id, user);
   }
@@ -765,36 +781,61 @@ export class PriceChangeService {
     return this.decide(id, dto, user, 'CEO');
   }
 
-  /** Phòng Dữ Liệu trả về người đề xuất (vd sản phẩm đã ngừng bán). */
-  async sendBack(id: number, reason: string, user: PcUser) {
+  /** Kiểm tra bước nhận lại phiếu; trống → người đề xuất (như trước). */
+  private resolveTarget(
+    ticket: PriceChangeTicket,
+    toStage: string | undefined,
+  ): PcStage {
+    const target = (toStage || PC_STAGE.PROPOSAL) as PcStage;
+    if (!sendBackTargets(ticket).includes(target))
+      throw new BadRequestException('Không trả phiếu về được bước này');
+    return target;
+  }
+
+  /** Quyết định phải làm lại khi phiếu quay về `target`. */
+  private resetForTarget(target: PcStage): TicketData {
+    if (target !== PC_STAGE.CEO) return this.resetDecisions();
+    return {
+      ceoDecision: null,
+      ceoById: null,
+      ceoByName: null,
+      ceoAt: null,
+      ceoNote: null,
+    };
+  }
+
+  /** Trả phiếu về một bước trước; phiếu đi lại tuần tự từ bước đó. */
+  async sendBack(id: number, dto: PcSendBackDto, user: PcUser) {
     const [ticket, cfg] = await Promise.all([
       this.getTicketOrThrow(id),
       this.pcConfig.get(),
     ]);
     this.requireAction(ticket, user, cfg, PC_ACTION.SEND_BACK);
-    const note = reason.trim();
+    const note = dto.reason.trim();
+    const target = this.resolveTarget(ticket, dto.toStage);
     await this.transition(
       ticket,
       user,
       {
-        ...this.resetDecisions(),
-        stage: PC_STAGE.PROPOSAL,
+        ...this.resetForTarget(target),
+        stage: target,
         stageEnteredAt: new Date(),
         applyStartedAt: null,
       },
-      { type: PC_EVENT.SENT_BACK, toStage: PC_STAGE.PROPOSAL, content: note },
+      { type: PC_EVENT.SENT_BACK, toStage: target, content: note },
     );
     this.audit(
       ticket,
       user,
       'price_change.send_back',
-      `Trả về phiếu thay đổi giá ${ticket.code}: ${note}`,
+      `Trả phiếu thay đổi giá ${ticket.code} về ${STAGE_LABELS[target]}: ${note}`,
     );
     this.notify.send('SENT_BACK', id, {
       actorId: user.id,
       reason: note,
       decidedByName: user.name,
-      decidedByRole: 'Phòng Dữ Liệu',
+      decidedByRole: STAGE_LABELS[ticket.stage as PcStage],
+      toStage: target,
     });
     return this.findOne(id, user);
   }
@@ -845,6 +886,52 @@ export class PriceChangeService {
       where: { ticketId: id },
       orderBy: { createdAt: 'desc' },
     });
+  }
+
+  // ───────────────────────── Nhắc xem lại ─────────────────────────
+
+  async reviewCandidates() {
+    const list = await reviewCandidates(this.prisma, PERM.VIEW);
+    return list.map(({ id, name, blockedReason }) => ({
+      id,
+      name,
+      blockedReason,
+    }));
+  }
+
+  /** Tag người xem lại dữ liệu: lưu lịch sử rồi gửi Lark; phiếu giữ nguyên bước. */
+  async requestReview(id: number, dto: ReviewRequestDto, user: PcUser) {
+    const [ticket, cfg] = await Promise.all([
+      this.getTicketOrThrow(id),
+      this.pcConfig.get(),
+    ]);
+    this.requireAction(ticket, user, cfg, PC_ACTION.REQUEST_REVIEW);
+    const content = dto.content.trim();
+    if (!content)
+      throw new BadRequestException('Vui lòng nhập nội dung cần xem lại');
+    const ids = [...new Set(dto.mentionUserIds)];
+    const people = await reviewCandidates(this.prisma, PERM.VIEW, ids);
+    const blocked = people.filter((p) => p.blockedReason);
+    if (people.length !== ids.length || blocked.length) {
+      throw new BadRequestException(
+        blocked.length
+          ? `Chưa tag được ${blocked.map((p) => `${p.name} (${p.blockedReason})`).join(', ')}`
+          : 'Có người được tag không còn hoạt động',
+      );
+    }
+    this.audit(
+      ticket,
+      user,
+      'price_change.request_review',
+      `Nhắc ${people.map((p) => p.name).join(', ')} xem lại phiếu ${ticket.code}`,
+    );
+    const { sent, failed, groupError } = await this.notify.requestReview(
+      id,
+      content,
+      people,
+      { id: user.id, name: user.name ?? 'Người dùng' },
+    );
+    return { ticket: await this.findOne(id, user), sent, failed, groupError };
   }
 
   // ───────────────────────── Cấu hình ─────────────────────────

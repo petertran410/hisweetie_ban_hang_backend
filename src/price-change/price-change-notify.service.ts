@@ -21,8 +21,10 @@ import {
   PcGroup,
   PcStage,
   PriceLine,
+  STAGE_GROUP,
   STAGE_LABELS,
 } from './price-change.constants';
+import { buildReviewCard, buildReviewReply } from '../lark-sync/review-request';
 import { PriceChangeConfigService } from './price-change-config.service';
 import {
   AppliedRow,
@@ -51,6 +53,8 @@ export interface PcNotifyContext {
   decidedByName?: string | null;
   decidedByRole?: string | null;
   ended?: boolean;
+  /** Bước nhận lại phiếu khi trả về / từ chối. */
+  toStage?: string;
 }
 
 type DeliveryStatus = 'SENT' | 'NO_LARK' | 'ERROR';
@@ -153,9 +157,17 @@ export class PriceChangeNotifyService {
         break;
       case 'REJECTED':
       case 'SENT_BACK':
-      case 'APPLIED':
-        primary = ticket.createdById ? [ticket.createdById] : [];
+      case 'APPLIED': {
+        const g = STAGE_GROUP[ctx.toStage as PcStage];
+        primary = [
+          ...(g ? group(g) : []),
+          // Trả về phòng khác: người đề xuất chỉ cần biết khi bị từ chối
+          ...(ticket.createdById && !(g && kind === 'SENT_BACK')
+            ? [ticket.createdById]
+            : []),
+        ];
         break;
+      }
     }
 
     const owners = [...new Set(primary)];
@@ -177,6 +189,7 @@ export class PriceChangeNotifyService {
       decidedByName: ctx.decidedByName,
       decidedByRole: ctx.decidedByRole,
       ended: ctx.ended,
+      toStage: ctx.toStage,
     });
 
     const deliveries = await this.deliver(users, built, {
@@ -200,6 +213,7 @@ export class PriceChangeNotifyService {
               decidedByName: ctx.decidedByName,
               decidedByRole: ctx.decidedByRole,
               ended: ctx.ended,
+              toStage: ctx.toStage,
             }),
         )
       : null;
@@ -234,7 +248,10 @@ export class PriceChangeNotifyService {
     replyOf: (mentions: TopicMention[], hasTopic: boolean) => TopicPost,
   ): Promise<TopicDelivery> {
     const events = await this.prisma.priceChangeEvent.findMany({
-      where: { ticketId, type: PC_EVENT.NOTIFY },
+      where: {
+        ticketId,
+        type: { in: [PC_EVENT.NOTIFY, PC_EVENT.REVIEW_REQUESTED] },
+      },
       orderBy: { createdAt: 'desc' },
       select: { data: true },
     });
@@ -253,6 +270,77 @@ export class PriceChangeNotifyService {
           `Topic ${rootId} của phiếu #${ticketId} không dùng được (${err.message}) → tạo topic mới`,
         ),
     });
+  }
+
+  /**
+   * Nhắc xem lại: tin riêng cho người được tag + trả lời trong chủ đề của phiếu, nguyên văn
+   * nội dung người gửi soạn. Lưu lịch sử trước, lỗi gửi Lark không làm mất nội dung.
+   */
+  async requestReview(
+    ticketId: number,
+    content: string,
+    people: NotifyUser[],
+    author: { id: number; name: string },
+  ) {
+    const ticket = (await this.prisma.priceChangeTicket.findUnique({
+      where: { id: ticketId },
+      include: { items: { orderBy: { sort: 'asc' } } },
+    }))!;
+    const cfg = await this.pcConfig.get();
+    const role = STAGE_LABELS[ticket.stage as PcStage];
+    const path = pcTicketPath(ticket.code);
+    const link = `${this.base()}${path}`;
+    const event = await this.prisma.priceChangeEvent.create({
+      data: {
+        ticketId,
+        type: PC_EVENT.REVIEW_REQUESTED,
+        content,
+        data: { mentioned: people.map((p) => p.name) },
+        actorId: author.id,
+        actorName: author.name,
+      },
+    });
+    const recipients = await this.deliver(
+      people,
+      buildReviewCard({
+        head: [
+          `**Mã phiếu:** ${ticket.code} (thay đổi giá)`,
+          `**Số sản phẩm:** ${ticket.items.length}`,
+          `**Đang ở bước:** ${role}`,
+        ],
+        authorName: author.name,
+        content,
+        summary: `${ticket.code} — ${ticket.items.length} sản phẩm`,
+        link,
+      }),
+      { link: path, dedupeKey: `pc_REVIEW_${event.id}` },
+    );
+    const group = cfg.larkChatId
+      ? await this.postToGroup(
+          cfg.larkChatId,
+          ticketId,
+          toCardTicket(ticket),
+          people,
+          (mentions) =>
+            buildReviewReply({
+              authorName: author.name,
+              authorRole: role,
+              content,
+              mentions,
+              link,
+            }),
+        )
+      : null;
+    await this.prisma.priceChangeEvent.update({
+      where: { id: event.id },
+      data: { data: { recipients, ...(group ? { group } : {}) } as any },
+    });
+    const sent = recipients.filter((r) => r.status === 'SENT').length;
+    return {
+      sent,
+      failed: recipients.length - sent,
+      groupError: group?.error ?? null,
+    };
   }
 
   /**

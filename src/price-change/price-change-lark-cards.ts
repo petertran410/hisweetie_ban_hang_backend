@@ -1,6 +1,7 @@
 // Dựng card Lark (interactive) cho từng sự kiện của phiếu thay đổi giá; nút mở phiếu trên POS.
 import { AppliedRow, cellDiff, toNum } from './price-change.calc';
-import type { CostLine, PriceLine } from './price-change.constants';
+import { STAGE_LABELS } from './price-change.constants';
+import type { CostLine, PcStage, PriceLine } from './price-change.constants';
 import {
   actorText,
   buildTopicReplyPost,
@@ -48,6 +49,14 @@ export interface CardContext {
   /** Bước của người từ chối (Kế toán trưởng / CEO). */
   decidedByRole?: string | null;
   ended?: boolean;
+  /** Bước nhận lại phiếu khi trả về / từ chối. */
+  toStage?: string;
+}
+
+function backAsk(stage: string | undefined): string {
+  return !stage || stage === 'PROPOSAL' || stage === 'ENDED'
+    ? 'Đề nghị người đề xuất kiểm tra, chỉnh sửa và gửi duyệt lại.'
+    : `Đề nghị ${STAGE_LABELS[stage as PcStage]} xem lại và duyệt lại phiếu.`;
 }
 
 export interface BuiltCard {
@@ -191,16 +200,14 @@ export function buildTicketCard(
         `**Người từ chối:** ${text(ctx.decidedByName)}${ctx.decidedByRole ? ` (${ctx.decidedByRole})` : ''}`,
         `**Lý do:** ${text(ctx.reason)}`,
       ];
-      ask = ctx.ended
-        ? 'Phiếu đã được kết thúc.'
-        : 'Đề nghị kiểm tra, chỉnh sửa và gửi duyệt lại.';
+      ask = ctx.ended ? 'Phiếu đã được kết thúc.' : backAsk(ctx.toStage);
       button = 'Xem phiếu';
       break;
     case 'SENT_BACK':
-      title = 'Phòng Dữ Liệu trả về phiếu thay đổi giá';
+      title = `${ctx.decidedByRole || 'Phòng Dữ Liệu'} trả về phiếu thay đổi giá`;
       template = 'orange';
       extra = [`**Lý do trả về:** ${text(ctx.reason)}`];
-      ask = 'Đề nghị kiểm tra, chỉnh sửa và gửi duyệt lại.';
+      ask = backAsk(ctx.toStage);
       button = 'Xem phiếu';
       break;
     case 'APPLIED':
@@ -336,6 +343,8 @@ export interface GroupReplyContext {
   decidedByName?: string | null;
   decidedByRole?: string | null;
   ended?: boolean;
+  /** Bước nhận lại phiếu khi trả về / từ chối. */
+  toStage?: string;
 }
 
 /** Tin mở đầu topic của phiếu trong nhóm. */
@@ -382,19 +391,13 @@ export function buildGroupReply(kind: PcNotifyKind, ctx: GroupReplyContext) {
       lines = [
         `${by} từ chối.`,
         reason,
-        ctx.ended
-          ? 'Phiếu đã kết thúc.'
-          : 'Đề nghị người đề xuất kiểm tra, chỉnh sửa và gửi duyệt lại.',
+        ctx.ended ? 'Phiếu đã kết thúc.' : backAsk(ctx.toStage),
       ];
       label = 'Xem phiếu';
       break;
     case 'SENT_BACK':
-      title = 'Phòng Dữ Liệu trả về phiếu thay đổi giá';
-      lines = [
-        `${by} trả về phiếu.`,
-        reason,
-        'Đề nghị người đề xuất kiểm tra, chỉnh sửa và gửi duyệt lại.',
-      ];
+      title = `${ctx.decidedByRole || 'Phòng Dữ Liệu'} trả về phiếu thay đổi giá`;
+      lines = [`${by} trả về phiếu.`, reason, backAsk(ctx.toStage)];
       label = 'Xem phiếu';
       break;
     case 'APPLIED':

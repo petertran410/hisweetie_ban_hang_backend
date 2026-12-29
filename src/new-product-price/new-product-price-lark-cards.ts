@@ -70,6 +70,8 @@ export interface CardContext {
   manufactured?: boolean;
   /** Có = áp dụng vào sản phẩm đã có; tên các mục đã cập nhật. */
   updatedFields?: string[];
+  /** Bước nhận lại phiếu khi trả về / CEO từ chối. */
+  toStage?: string;
 }
 
 export interface ReminderItem {
@@ -187,6 +189,12 @@ export interface BuiltCard {
   ask?: string;
 }
 
+/** Tên bước nhận lại phiếu ("Người đề xuất", "Phòng Kế Toán"…). */
+export function sendBackLabel(stage: string | undefined): string {
+  if (stage === 'PROPOSAL') return 'Người đề xuất';
+  return STAGE_LABELS[(stage || 'PURCHASING') as NppStage];
+}
+
 /** Card cho sự kiện của 1 phiếu. `body` = bản rút gọn dùng cho thông báo trong app. */
 export function buildTicketCard(
   kind: NppNotifyKind,
@@ -195,6 +203,7 @@ export function buildTicketCard(
 ): BuiltCard {
   const view = [{ label: 'Xem bản ghi chi tiết', url: ctx.link }];
   const hi = greeting(ctx);
+  const backTo = sendBackLabel(ctx.toStage);
   let title: string;
   let template = 'blue';
   let lines: string[];
@@ -212,8 +221,7 @@ export function buildTicketCard(
       title = 'Yêu cầu bổ sung thông tin sản phẩm mới';
       template = 'orange';
       lines = [...baseLines(t), `**Lý do trả về:** ${text(ctx.reason)}`];
-      ask =
-        'Đề nghị Phòng thu mua kiểm tra, bổ sung thông tin và chi phí thu mua của sản phẩm.';
+      ask = `Đề nghị ${backTo} kiểm tra, bổ sung thông tin rồi chuyển lại phiếu.`;
       break;
     case 'ENTER_ACCOUNTING':
       title = 'Kế toán xử lý giá vốn sản phẩm mới';
@@ -282,7 +290,7 @@ export function buildTicketCard(
       ];
       ask = ctx.ended
         ? 'Phiếu đề xuất đã được kết thúc.'
-        : 'Đề nghị phòng thu mua kiểm tra và đề xuất lại.';
+        : `Đề nghị ${backTo} kiểm tra và đề xuất lại.`;
       break;
     case 'PRODUCT_CREATED':
       title = 'Sản phẩm mới đã được tạo';

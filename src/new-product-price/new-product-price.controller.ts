@@ -30,6 +30,7 @@ import {
   NppDecisionDto,
   NppQueryDto,
   NppReasonDto,
+  NppSendBackDto,
   UpdateNppDto,
 } from './dto';
 
@@ -39,6 +40,7 @@ const REMINDER_STAGES: NppStage[] = [
   NPP_STAGE.SALES,
   NPP_STAGE.CEO,
 ];
+import { ReviewRequestDto } from '../lark-sync/review-request';
 
 @ApiTags('New Product Price')
 @ApiBearerAuth()
@@ -87,6 +89,13 @@ export class NewProductPriceController {
   @RequirePermissions(PERM.VIEW)
   misaItems(@Query() query: NppCustomerSearchDto) {
     return this.misaDictionary.findInventoryItems(query.search, 50);
+  }
+
+  @Get('review-candidates')
+  @RequirePermissions(PERM.VIEW)
+  @ApiOperation({ summary: 'Người có thể tag xem lại phiếu' })
+  reviewCandidates() {
+    return this.service.reviewCandidates();
   }
 
   @Get('config')
@@ -160,10 +169,10 @@ export class NewProductPriceController {
   @RequirePermissions(PERM.VIEW)
   sendBack(
     @Param('id', ParseIntPipe) id: number,
-    @Body() dto: NppReasonDto,
+    @Body() dto: NppSendBackDto,
     @CurrentUser() user: NppUser,
   ) {
-    return this.service.sendBack(id, dto.reason, user);
+    return this.service.sendBack(id, dto, user);
   }
 
   @Post(':id/chief-accountant/send')
@@ -222,6 +231,19 @@ export class NewProductPriceController {
     @CurrentUser() user: NppUser,
   ) {
     return this.service.end(id, dto.reason, user);
+  }
+
+  @Post(':id/review-requests')
+  @RequirePermissions(PERM.VIEW)
+  @ApiOperation({
+    summary: 'Tag người xem lại: tin Lark riêng + chủ đề của phiếu trong nhóm',
+  })
+  requestReview(
+    @Param('id', ParseIntPipe) id: number,
+    @Body() dto: ReviewRequestDto,
+    @CurrentUser() user: NppUser,
+  ) {
+    return this.service.requestReview(id, dto, user);
   }
 
   @Post(':id/comments')

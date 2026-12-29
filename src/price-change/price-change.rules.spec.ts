@@ -225,4 +225,26 @@ describe('price-change rules', () => {
       ).toEqual(['COMMENT']);
     });
   });
+
+  it('trả về mọi bước trước bước hiện tại; người xử lý bước được nhắc xem lại', () => {
+    const approvers = { CHIEF_ACCOUNTANT: [2], CEO: [3], DATA: [4] };
+    const at = (stage: string, id: number) =>
+      resolveAccess(
+        { stage, createdById: 1 },
+        { id, isSuperAdmin: false, permissions: [] },
+        approvers,
+      );
+    expect(at('PROPOSAL', 1).sendBackTargets).toEqual([]);
+    expect(at('CEO', 3).sendBackTargets).toEqual([
+      'PROPOSAL',
+      'CHIEF_ACCOUNTANT',
+    ]);
+    expect(at('DATA', 4).sendBackTargets).toEqual([
+      'PROPOSAL',
+      'CHIEF_ACCOUNTANT',
+      'CEO',
+    ]);
+    expect(at('CEO', 3).actions).toContain('REQUEST_REVIEW');
+    expect(at('CEO', 4).sendBackTargets).toEqual([]);
+  });
 });

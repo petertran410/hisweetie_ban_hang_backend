@@ -152,6 +152,14 @@ export function submitBlockReason(items: ItemInput[]): string | null {
   return null;
 }
 
+/** Các bước trước bước hiện tại có thể trả phiếu về. */
+export function sendBackTargets(ticket: RuleTicket): PcStage[] {
+  return STAGE_PATH.slice(
+    0,
+    Math.max(STAGE_PATH.indexOf(ticket.stage as PcStage), 0),
+  );
+}
+
 function inGroup(approvers: ApproverMap, group: PcGroup, userId: number) {
   return (approvers[group] ?? []).includes(userId);
 }
@@ -173,6 +181,8 @@ export interface TicketAccess {
   actions: PcAction[];
   isStageActor: boolean;
   canEdit: boolean;
+  /** Các bước được phép trả về; rỗng khi không được trả. */
+  sendBackTargets: PcStage[];
 }
 
 /** Hành động được phép của một người trên phiếu. */
@@ -183,7 +193,12 @@ export function resolveAccess(
 ): TicketAccess {
   const actions: PcAction[] = [PC_ACTION.COMMENT];
   if (isFinalStage(ticket.stage)) {
-    return { actions, isStageActor: false, canEdit: false };
+    return {
+      actions,
+      isStageActor: false,
+      canEdit: false,
+      sendBackTargets: [],
+    };
   }
   const stageActor = isStageActor(ticket, ticket.stage, actor, approvers);
   switch (ticket.stage) {
@@ -197,9 +212,12 @@ export function resolveAccess(
       if (stageActor) actions.push(PC_ACTION.CEO_DECIDE);
       break;
     case PC_STAGE.DATA:
-      if (stageActor) actions.push(PC_ACTION.APPLY, PC_ACTION.SEND_BACK);
+      if (stageActor) actions.push(PC_ACTION.APPLY);
       break;
   }
+  const targets = stageActor ? sendBackTargets(ticket) : [];
+  if (targets.length) actions.push(PC_ACTION.SEND_BACK);
+  if (stageActor) actions.push(PC_ACTION.REQUEST_REVIEW);
   if (
     actor.isSuperAdmin ||
     actor.permissions.includes(PERM.CONFIG) ||
@@ -211,5 +229,6 @@ export function resolveAccess(
     actions,
     isStageActor: stageActor,
     canEdit: actions.includes(PC_ACTION.EDIT),
+    sendBackTargets: targets,
   };
 }

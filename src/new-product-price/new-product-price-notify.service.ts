@@ -8,6 +8,9 @@ import {
   FRONTEND_PATH,
   NPP_EVENT,
   NPP_GROUP,
+  NPP_STAGE,
+  STAGE_GROUP,
+  STAGE_LABELS,
   NppGroup,
   NppStage,
 } from './new-product-price.constants';
@@ -26,6 +29,7 @@ import {
 } from './new-product-price-lark-cards';
 import { pickTopicRoot, postToTopic } from '../lark-sync/lark-topic';
 import type { PriceNoticeChange } from '../lark-sync/price-notice';
+import { buildReviewCard, buildReviewReply } from '../lark-sync/review-request';
 
 export interface NotifyContext {
   actorId?: number | null;
@@ -35,6 +39,14 @@ export interface NotifyContext {
   ended?: boolean;
   /** Có = áp dụng vào sản phẩm đã có; tên các mục đã cập nhật. */
   updatedFields?: string[];
+  /** Bước nhận lại phiếu khi trả về / CEO từ chối. */
+  toStage?: string;
+}
+
+export interface NotifyPerson {
+  id: number;
+  name: string;
+  larkUserId: string | null;
 }
 
 type DeliveryStatus = 'SENT' | 'NO_LARK' | 'ERROR';
@@ -111,13 +123,28 @@ export class NewProductPriceNotifyService {
     const cfg = await this.nppConfig.get();
     const group = (g: NppGroup) => cfg.approvers[g] ?? [];
 
+    /** Người phụ trách bước nhận lại phiếu (Đề xuất = người tạo). */
+    const stageUsers = (stage: string = NPP_STAGE.PURCHASING): number[] => {
+      if (stage === NPP_STAGE.PROPOSAL)
+        return ticket.createdById ? [ticket.createdById] : [];
+      const g = STAGE_GROUP[stage as NppStage];
+      return [
+        ...(g ? group(g) : []),
+        ...(stage === NPP_STAGE.PURCHASING && ticket.costApproverId
+          ? [ticket.costApproverId]
+          : []),
+      ];
+    };
+
     let primary: number[] = [];
     let extra: number[] = [];
     switch (kind) {
       case 'ENTER_PURCHASING':
-      case 'SENT_BACK':
         primary = group(NPP_GROUP.PURCHASING);
         if (ticket.costApproverId) extra = [ticket.costApproverId];
+        break;
+      case 'SENT_BACK':
+        primary = stageUsers(ctx.toStage);
         break;
       case 'ENTER_ACCOUNTING':
       case 'KTT_DECIDED':
@@ -134,7 +161,9 @@ export class NewProductPriceNotifyService {
         break;
       case 'CEO_REJECTED':
         primary = ticket.createdById ? [ticket.createdById] : [];
-        extra = group(NPP_GROUP.PURCHASING);
+        extra = ctx.ended
+          ? group(NPP_GROUP.PURCHASING)
+          : stageUsers(ctx.toStage);
         break;
       case 'PRODUCT_CREATED':
         primary = ticket.createdById ? [ticket.createdById] : [];
@@ -176,6 +205,7 @@ export class NewProductPriceNotifyService {
       ended: ctx.ended,
       manufactured: isManufactured(ticket),
       updatedFields: ctx.updatedFields,
+      toStage: ctx.toStage,
     });
 
     const deliveries = await this.deliver(users, built, {
@@ -325,6 +355,85 @@ export class NewProductPriceNotifyService {
     });
   }
 
+  /**
+   * Nhắc xem lại: tin riêng cho người được tag + trả lời trong chủ đề của phiếu, nguyên văn
+   * nội dung người gửi soạn. Lưu lịch sử trước, lỗi gửi Lark không làm mất nội dung.
+   */
+  async requestReview(
+    ticketId: number,
+    content: string,
+    people: NotifyPerson[],
+    author: { id: number; name: string },
+  ) {
+    const ticket = (await this.prisma.newProductPriceTicket.findUnique({
+      where: { id: ticketId },
+    }))!;
+    const cfg = await this.nppConfig.get();
+    const role = STAGE_LABELS[ticket.stage as NppStage];
+    const path = this.ticketPath(ticket.code);
+    const link = `${this.base()}${path}`;
+    const event = await this.prisma.newProductPriceEvent.create({
+      data: {
+        ticketId,
+        type: NPP_EVENT.REVIEW_REQUESTED,
+        content,
+        data: { mentioned: people.map((p) => p.name) },
+        actorId: author.id,
+        actorName: author.name,
+      },
+    });
+    const recipients = await this.deliver(
+      people,
+      buildReviewCard({
+        head: [
+          `**Mã phiếu:** ${ticket.code}`,
+          `**Tên hàng hóa:** <font color='green'>${ticket.productName}</font>`,
+          `**Đang ở bước:** ${role}`,
+        ],
+        authorName: author.name,
+        content,
+        summary: `${ticket.code} — ${ticket.productName}`,
+        link,
+      }),
+      { link: path, dedupeKey: `REVIEW_${event.id}` },
+    );
+    const chatId = cfg.larkChatId;
+    return this.serial(ticketId, async () => {
+      const group = chatId
+        ? await postToTopic(this.larkClient, {
+            chatId,
+            existingRootId: await this.findTopicRoot(ticketId, chatId),
+            rootCard: buildTopicRootCard(ticket, link),
+            replyPost: buildReviewReply({
+              authorName: author.name,
+              authorRole: role,
+              content,
+              mentions: people.map((p) => ({
+                name: p.name,
+                openId: p.larkUserId,
+              })),
+              link,
+            }),
+            mentioned: people.map((p) => p.name),
+            onRootBroken: (rootId, err) =>
+              this.logger.warn(
+                `Chủ đề ${rootId} của phiếu ${ticket.code} không dùng được (${err.message}) → mở chủ đề mới`,
+              ),
+          })
+        : undefined;
+      await this.prisma.newProductPriceEvent.update({
+        where: { id: event.id },
+        data: { data: { recipients, ...(group ? { group } : {}) } as any },
+      });
+      const sent = recipients.filter((r) => r.status === 'SENT').length;
+      return {
+        sent,
+        failed: recipients.length - sent,
+        groupError: group?.error ?? null,
+      };
+    });
+  }
+
   /** Chạy lần lượt theo phiếu (event ghi chủ đề xong mới tới lượt sau). */
   private serial<T>(ticketId: number, fn: () => Promise<T>): Promise<T> {
     const prev = this.topicQueue.get(ticketId) ?? Promise.resolve();
@@ -346,7 +455,7 @@ export class NewProductPriceNotifyService {
     const events = await this.prisma.newProductPriceEvent.findMany({
       where: {
         ticketId,
-        type: NPP_EVENT.NOTIFY,
+        type: { in: [NPP_EVENT.NOTIFY, NPP_EVENT.REVIEW_REQUESTED] },
         data: { path: ['group', 'chatId'], equals: chatId },
       },
       select: { data: true },

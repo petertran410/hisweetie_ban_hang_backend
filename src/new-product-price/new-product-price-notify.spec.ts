@@ -204,4 +204,34 @@ describe('NewProductPriceNotifyService — chủ đề trong nhóm Lark', () => 
       status: 'SENT',
     });
   });
+
+  it('nhắc xem lại: tin riêng + trả lời trong chủ đề với nội dung đã soạn; bước sau dùng lại chủ đề đó', async () => {
+    const { service, lark, events } = setup();
+    const store = (service as any).prisma.newProductPriceEvent;
+    store.create.mockImplementationOnce(({ data }: any) => {
+      events.push({ id: 1, ...data });
+      return Promise.resolve({ id: 1 });
+    });
+    store.update = jest.fn(({ data }: any) => {
+      Object.assign(events[0], data);
+      return Promise.resolve({});
+    });
+    const result = await service.requestReview(
+      7,
+      'Kiểm tra lại tỉ giá',
+      [{ id: 1, name: 'Admin', larkUserId: 'ou_admin' }],
+      { id: 50, name: 'Sếp' },
+    );
+    expect(result).toEqual({ sent: 1, failed: 0, groupError: null });
+    const reply = (lark.im.message.reply.mock.calls[0] as any)[0].data.content;
+    expect(reply).toContain('Kiểm tra lại tỉ giá');
+    expect(reply).toContain('ou_admin');
+    const dm = (lark.im.message.create.mock.calls as any[]).find(
+      ([p]) => p.params.receive_id_type !== 'chat_id',
+    );
+    expect(dm[0].data.receive_id).toBe('ou_admin');
+    expect(dm[0].data.content).toContain('Kiểm tra lại tỉ giá');
+    await service.notify('ENTER_ACCOUNTING', 7, { actorId: 5 });
+    expect(events[1].data.group.created).toBe(false);
+  });
 });
