@@ -637,7 +637,7 @@ describe('Internal fund ledger', () => {
       [
         'the request date edited on Lark while waiting for approval',
         advance(
-          4,
+          7,
           '2026-11-28T10:00:00+07:00',
           '2026-11-20T00:00:00+07:00',
           '2026-11-27T00:00:00+07:00',

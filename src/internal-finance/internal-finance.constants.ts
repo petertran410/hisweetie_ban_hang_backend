@@ -116,6 +116,9 @@ export const OFFICE_BRANCH_IDS = [4, 7] as const;
 /** Văn phòng SG: phiếu chi tay chỉ cần Kế toán duyệt, duyệt là Đã chi. */
 export const VPSG_BRANCH_ID = 7;
 
+/** Văn phòng HN: đơn Lark ghi quỹ vào ngày duyệt xong, không theo ngày trên phiếu. */
+export const VPHN_BRANCH_ID = 4;
+
 export const DELIVERY_EXPENSE_CATEGORIES = [
   INTERNAL_FINANCE_CATEGORY.DELIVERY_FEE,
 ] as const;

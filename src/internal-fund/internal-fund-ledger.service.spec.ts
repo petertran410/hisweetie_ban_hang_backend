@@ -3,7 +3,13 @@ import {
   EMPTY_BATCH_CANCEL_REASON,
   InternalFundLedgerService,
   fundDayStart,
+  vphnApprovedFundDate,
 } from './internal-fund-ledger.service';
+import {
+  PAYMENT_VOUCHER,
+  RECEIPT_FIELD_IDS,
+  SALARY_ADVANCE,
+} from '../approval-lifecycle/approval-lifecycle.constants';
 import { FinanceAuditService } from '../finance-audit/finance-audit.service';
 import { auditActor } from '../finance-audit/finance-audit.actor';
 
@@ -816,6 +822,106 @@ describe('InternalFundLedgerService fund history', () => {
       'FIN_FUND_TXN_CANCEL',
       'FIN_FUND_TRANSFER_CANCEL',
     ]);
+  });
+
+  describe('fund date of Lark orders: VPHN by approval day, others by the slip', () => {
+    // Duyệt 23:30 ngày 24/12 giờ VN; POS nhận tin sang ngày 25.
+    const approvedAt = new Date('2026-12-24T23:30:00+07:00');
+    const receivedAt = new Date('2026-12-25T00:10:00+07:00');
+    const detail = { end_time: String(approvedAt.getTime()) };
+    const slip = '2026-12-12';
+    const approvedDay = fundDayStart('2026-12-24');
+    const slipDay = fundDayStart(slip);
+
+    it.each([
+      [4, approvedDay],
+      [6, slipDay],
+      [1, slipDay],
+      [7, slipDay],
+    ])(
+      'fund %i: voucher, salary advance and receipt',
+      async (branchId, day) => {
+        const f = fakeTx({});
+        const base = {
+          status: 'APPROVED',
+          branchId,
+          createdById: 3,
+          completedAt: receivedAt,
+          detailSnapshot: detail,
+        };
+        const cash = { amount: 100000 };
+        await ledger().applyPaymentVoucher(f.tx, {
+          ...base,
+          id: 90,
+          formSnapshot: {
+            metadata: cash,
+            form: [{ id: PAYMENT_VOUCHER.fieldIds.paymentDate, value: slip }],
+          },
+        });
+        await ledger().applySalaryAdvance(f.tx, {
+          ...base,
+          id: 91,
+          formSnapshot: {
+            metadata: cash,
+            form: [
+              { id: SALARY_ADVANCE.fieldIds.requestDate, value: slip },
+              { id: SALARY_ADVANCE.fieldIds.amount, value: 100000 },
+            ],
+          },
+        });
+        await ledger().applyApproval(f.tx, {
+          ...base,
+          id: 92,
+          sourceType: 'INTERNAL_FUND_RECEIPT',
+          formSnapshot: {
+            form: [
+              { id: RECEIPT_FIELD_IDS.amount, value: 100000 },
+              { id: RECEIPT_FIELD_IDS.date, value: slip },
+            ],
+          },
+        });
+        expect(f.txns.map((row) => row.occurredAt)).toEqual([day, day, day]);
+      },
+    );
+
+    it('dates each transfer leg by its own fund', async () => {
+      const f = fakeTx({
+        transfers: [
+          {
+            id: 4,
+            code: 'CQ-4',
+            sourceBranchId: 6,
+            destinationBranchId: 4,
+            amount: new Prisma.Decimal(300000),
+            occurredAt: slipDay,
+            description: 'Chuyển quỹ',
+            status: 'PENDING',
+            approvalRequestId: null,
+            createdBy: 7,
+          },
+        ],
+      });
+      await ledger().applyApproval(f.tx, {
+        id: 70,
+        status: 'APPROVED',
+        sourceType: 'INTERNAL_FUND_TRANSFER',
+        sourceId: 4,
+        createdById: 3,
+        completedAt: receivedAt,
+        detailSnapshot: detail,
+      });
+      expect(f.txns.map((row) => [row.branchId, row.occurredAt])).toEqual([
+        [6, slipDay],
+        [4, approvedDay],
+      ]);
+    });
+
+    it('uses the saved approval time when Lark detail is missing', () => {
+      expect(vphnApprovedFundDate(4, { completedAt: approvedAt })).toEqual(
+        approvedDay,
+      );
+      expect(vphnApprovedFundDate(4, {})).toBeNull();
+    });
   });
 
   it('skips history entirely when constructed without FinanceAuditService', async () => {
