@@ -16,6 +16,7 @@ import {
   INTERNAL_FINANCE_STATUS,
   INTERNAL_FINANCE_WEEKLY_STATUS,
   OFFICE_BRANCH_IDS,
+  VPHN_BRANCH_ID,
   VPSG_BRANCH_ID,
 } from '../internal-finance/internal-finance.constants';
 import {
@@ -86,7 +87,9 @@ interface FundApprovalData {
   sourceId?: number | null;
   branchId?: number | null;
   createdById?: number;
+  completedAt?: Date | null;
   formSnapshot?: unknown;
+  detailSnapshot?: unknown;
 }
 
 export const FUND_SOURCE_TYPE = {
@@ -113,10 +116,29 @@ interface LarkCashRequest {
 }
 
 /**
+ * Quỹ Văn phòng HN ghi mọi đơn Lark (PHIẾU CHI, PHIẾU THU, chuyển quỹ, TẠM ỨNG
+ * LƯƠNG) vào ngày đơn duyệt xong. Lấy giờ kết thúc Lark trả về trước, vì
+ * `completedAt` có thể là lúc POS nhận tin. Quỹ khác trả null: ghi theo phiếu.
+ */
+export function vphnApprovedFundDate(
+  branchId: number | null | undefined,
+  request: { completedAt?: Date | null; detailSnapshot?: unknown },
+): Date | null {
+  if (branchId !== VPHN_BRANCH_ID) return null;
+  const end = Number(
+    (request.detailSnapshot as { end_time?: unknown } | null | undefined)
+      ?.end_time,
+  );
+  const approvedAt = end > 0 ? new Date(end) : request.completedAt;
+  return approvedAt ? fundDayStart(approvedAt) : null;
+}
+
+/**
  * Ngày ghi quỹ của đơn PHIẾU CHI ("Ngày chi tiền") và TẠM ỨNG LƯƠNG ("Ngày đề
  * xuất"): ngày trên phiếu, không phải ngày duyệt. Ngày trước mốc quỹ lên POS của
  * loại đơn ghi vào đầu ngày mốc như phiếu chi tuần. Đơn duyệt trước mốc (chỉ
  * lệnh gộp sổ VPSG ghi quỹ) giữ ngày duyệt. Trả null thì ghi theo ngày duyệt.
+ * Riêng quỹ Văn phòng HN luôn ghi ngày duyệt (`vphnApprovedFundDate`).
  */
 export function larkCashFundDate(
   request: Pick<
@@ -125,6 +147,8 @@ export function larkCashFundDate(
   >,
   sourceType: string,
 ): Date | null {
+  const approvedDate = vphnApprovedFundDate(request.branchId, request);
+  if (approvedDate) return approvedDate;
   const paidAt = savedLarkFormDate(
     request,
     sourceType === FUND_SOURCE_TYPE.LARK_SALARY_ADVANCE
@@ -1015,6 +1039,9 @@ export class InternalFundLedgerService {
           [current.destinationBranchId, 'TRANSFER_IN'],
         ] as const
       ).filter(([branchId]) => !skip.includes(branchId));
+      // Mỗi quỹ theo cách ghi ngày của mình: VPHN ngày duyệt, quỹ kia ngày phiếu.
+      const legDate = (branchId: number) =>
+        vphnApprovedFundDate(branchId, request) ?? current.occurredAt;
       for (const [branchId, type] of legs) {
         const row = await tx.internalFundTransaction.create({
           data: {
@@ -1023,7 +1050,7 @@ export class InternalFundLedgerService {
             branchId,
             transactionType: type,
             amount: current.amount,
-            occurredAt: current.occurredAt,
+            occurredAt: legDate(branchId),
             description: current.description,
             sourceType: 'INTERNAL_FUND_TRANSFER',
             sourceId: String(current.id),
@@ -1046,7 +1073,7 @@ export class InternalFundLedgerService {
         await this.invalidateClosingsInto(
           tx,
           branchId,
-          current.occurredAt,
+          legDate(branchId),
           log,
           `chuyển quỹ ${current.code}`,
           by,
@@ -1076,7 +1103,9 @@ export class InternalFundLedgerService {
     const amount = new Prisma.Decimal(String(value(RECEIPT_FIELD_IDS.amount)));
     if (!amount.isPositive() || !request.branchId || !request.createdById)
       throw new BadRequestException('Approval thiếu tiền hoặc chi nhánh');
-    const date = fundDayStart(String(value(RECEIPT_FIELD_IDS.date)));
+    const date =
+      vphnApprovedFundDate(request.branchId, request) ??
+      fundDayStart(String(value(RECEIPT_FIELD_IDS.date)));
     // Đơn Lark chọn nơi đi là quỹ POS, nơi nhận ngoài POS (Công Ty / Cá Nhân /
     // Cửa Hàng): tiền ra khỏi quỹ. Còn lại là thu vào quỹ như cũ.
     const parsed = readFundReceipt(form as ApprovalFormItem[]);
@@ -1269,8 +1298,8 @@ export class InternalFundLedgerService {
     return row;
   }
 
-  // Đơn PHIẾU CHI tạo trên Lark: duyệt thì trừ quỹ vào ngày chi trên phiếu, thu
-  // hồi sau duyệt thì hủy.
+  // Đơn PHIẾU CHI tạo trên Lark: duyệt thì trừ quỹ vào ngày chi trên phiếu (quỹ
+  // VPHN: ngày duyệt xong), thu hồi sau duyệt thì hủy.
   applyPaymentVoucher(
     tx: Prisma.TransactionClient,
     request: LarkCashRequest,
@@ -1290,7 +1319,7 @@ export class InternalFundLedgerService {
   }
 
   // Đơn TẠM ỨNG LƯƠNG chi tiền mặt từ quỹ: duyệt thì trừ quỹ vào ngày đề xuất
-  // trên phiếu, thu hồi thì hủy.
+  // trên phiếu (quỹ VPHN: ngày duyệt xong), thu hồi thì hủy.
   applySalaryAdvance(
     tx: Prisma.TransactionClient,
     request: LarkCashRequest,
