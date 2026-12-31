@@ -99,6 +99,7 @@ import {
   requiresFullPayment,
 } from '../common/debt-delivery.util';
 import { USER_PUBLIC_SELECT } from '../common/user-select.util';
+import { splitItemsByOriginalLots } from './merged-sale-lots.util';
 import {
   LATEST_PAYMENT_NOTE,
   latestPaymentNote,
@@ -3425,10 +3426,6 @@ export class InvoicesService {
         userId,
         actorUser?.name || actorUser?.email,
       );
-      const branch = await tx.branch.findUnique({
-        where: { id: branchId },
-        select: { name: true },
-      });
       for (const invoice of invoices) {
         for (const detail of invoice.details) {
           if (detail.productId == null) continue;
@@ -3463,9 +3460,6 @@ export class InvoicesService {
           condition,
           detail.soldExpiryDate,
         );
-        const inventory = await tx.inventory.findFirst({
-          where: { productId: detail.productId, branchId },
-        });
         await tx.inventory.updateMany({
           where: { productId: detail.productId, branchId },
           data: this.buildInventoryDeductData(
@@ -3474,32 +3468,22 @@ export class InvoicesService {
             { isGift: detail.isGift },
           ),
         });
-        await tx.inventoryLog.create({
-          data: {
-            productId: detail.productId,
-            productCode: detail.productCode,
-            productName: detail.productName,
-            branchId,
-            branchName: branch?.name || '',
-            transactionType: 'SALE',
-            refCode: target.code,
-            refType: 'invoice',
-            refId: target.id,
-            quantity: -Number(detail.quantity),
-            costPrice: inventory ? Number(inventory.cost) : 0,
-            transactionPrice: Number(detail.price),
-            partnerId: customerId,
-            partnerName: representative.customer?.name,
-            transactionDate: target.purchaseDate,
-            ...buildInventoryLogBase(actor),
-          },
-        });
       }
+      // Thẻ kho: chép log bán của HĐ nguồn sang HĐ đích, giữ NGÀY XUẤT GỐC.
+      // Không ghi theo ngày HĐ đại diện: dòng bán trước một phiếu kiểm mà bị dời
+      // ra sau phiếu đó thì tồn bị trừ 2 lần (phiếu kiểm đã chốt số sau khi bán).
+      const inventoryLogBase = buildInventoryLogBase(actor);
+      await this.copySaleInventoryLogsToInvoice(
+        tx,
+        sourceInvoices,
+        target,
+        inventoryLogBase,
+      );
       // Sổ tồn loại: HĐ nguồn vừa hủy → log SALE_OUT của chúng thành inactive
       // (bucket được hoàn). Chép sang HĐ đích để trừ lại đúng phần đó — nếu
       // không, recalc bên dưới đè mất phần trừ cache ở trên và bucket bị thừa.
       await this.copySaleConditionLogsToInvoice(tx, sourceInvoices, target, {
-        createdByName: buildInventoryLogBase(actor).createdByName,
+        createdByName: inventoryLogBase.createdByName,
       });
 
       // Chuyển relation active theo từng document, rồi tạo duy nhất một row target.
@@ -4104,9 +4088,21 @@ export class InvoicesService {
         const itemsByProduct = [...effectiveItems].sort(
           (a, b) => a.productId - b.productId,
         );
-        for (const item of itemsByProduct) {
-          const invSnapshot = costSnapshots.get(item.productId);
-
+        // HĐ đã gộp: mỗi dòng giữ ngày xuất kho gốc và giá vốn lúc bán. HĐ
+        // thường: 1 phần duy nhất theo purchaseDate, giá vốn hiện tại.
+        const saleLots = splitItemsByOriginalLots(
+          itemsByProduct,
+          await this.loadMergedInvoiceSaleLogs(tx, currentInvoice),
+          (productId) => ({
+            // Thẻ kho phải lấy theo "Thời gian" (purchaseDate) của hóa đơn,
+            // KHÔNG theo "Thời gian tạo" (createdAt). Hóa đơn .xx kế thừa
+            // purchaseDate của hóa đơn gốc → transactionDate cũng phải kế thừa
+            // tương ứng, nếu không thẻ kho sẽ nhảy về thời điểm sửa.
+            transactionDate: newInvoice.purchaseDate,
+            costPrice: Number(costSnapshots.get(productId)?.cost ?? 0),
+          }),
+        );
+        for (const [itemIndex, item] of itemsByProduct.entries()) {
           const condition = item.conditionType || 'normal';
           await this.validateConditionQuantity(
             tx,
@@ -4129,40 +4125,37 @@ export class InvoicesService {
           });
           touchedProductIds.add(item.productId);
 
-          saleLogRows.push({
-            productId: item.productId,
-            productCode: item.productCode || '',
-            productName: item.productName || '',
-            branchId: newInvoice.branchId || 1,
-            branchName: newInvoice.branch?.name || '',
-            transactionType: 'SALE',
-            refCode: newInvoice.code,
-            refType: 'invoice',
-            refId: newInvoice.id,
-            quantity: -Number(item.quantity),
-            costPrice: invSnapshot ? Number(invSnapshot.cost) : 0,
-            transactionPrice: Number(item.price),
-            partnerId: newInvoice.customerId || null,
-            partnerName: newInvoice.customer?.name || null,
-            // Thẻ kho phải lấy theo "Thời gian" (purchaseDate) của hóa đơn,
-            // KHÔNG theo "Thời gian tạo" (createdAt). Hóa đơn .xx kế thừa
-            // purchaseDate của hóa đơn gốc (dòng 1788) → transactionDate cũng
-            // phải kế thừa tương ứng, nếu không thẻ kho sẽ nhảy về thời điểm
-            // sửa (= createdAt) thay vì ngày bán gốc.
-            transactionDate: newInvoice.purchaseDate,
-            ...buildInventoryLogBase(versioningLogActor),
-          });
+          for (const lot of saleLots[itemIndex]) {
+            saleLogRows.push({
+              productId: item.productId,
+              productCode: item.productCode || '',
+              productName: item.productName || '',
+              branchId: newInvoice.branchId || 1,
+              branchName: newInvoice.branch?.name || '',
+              transactionType: 'SALE',
+              refCode: newInvoice.code,
+              refType: 'invoice',
+              refId: newInvoice.id,
+              quantity: -lot.quantity,
+              costPrice: lot.costPrice,
+              transactionPrice: Number(item.price),
+              partnerId: newInvoice.customerId || null,
+              partnerName: newInvoice.customer?.name || null,
+              transactionDate: lot.transactionDate,
+              ...buildInventoryLogBase(versioningLogActor),
+            });
 
-          // Sổ cái loại tồn cho HĐ .xx.
-          await this.writeSaleConditionLog(tx, {
-            item,
-            branchId: newInvoice.branchId || 1,
-            branchName: newInvoice.branch?.name || '',
-            invoiceCode: newInvoice.code,
-            invoiceId: newInvoice.id,
-            transactionDate: newInvoice.purchaseDate,
-            costPrice: invSnapshot ? Number(invSnapshot.cost) : 0,
-          });
+            // Sổ cái loại tồn cho HĐ .xx.
+            await this.writeSaleConditionLog(tx, {
+              item: { ...item, quantity: lot.quantity },
+              branchId: newInvoice.branchId || 1,
+              branchName: newInvoice.branch?.name || '',
+              invoiceCode: newInvoice.code,
+              invoiceId: newInvoice.id,
+              transactionDate: lot.transactionDate,
+              costPrice: lot.costPrice,
+            });
+          }
         }
         if (saleLogRows.length > 0) {
           await tx.inventoryLog.createMany({ data: saleLogRows });
@@ -7346,6 +7339,78 @@ export class InvoicesService {
   }
 
   /**
+   * Thẻ kho (log bán) của HĐ sắp sửa, CHỈ khi HĐ đó là HĐ gộp hoặc bản sửa .xx
+   * của HĐ gộp (dòng hàng có nhiều ngày xuất kho). HĐ thường → mảng rỗng.
+   */
+  private async loadMergedInvoiceSaleLogs(
+    tx: Prisma.TransactionClient,
+    invoice: { id: number; code: string },
+  ) {
+    const merge = await tx.invoiceMerge.findFirst({
+      where: { targetInvoice: { code: invoice.code.replace(/(\.\d+)+$/, '') } },
+      select: { id: true },
+    });
+    if (!merge) return [];
+    return tx.inventoryLog.findMany({
+      where: { refType: 'invoice', refId: invoice.id, quantity: { lt: 0 } },
+      orderBy: { id: 'asc' },
+      select: {
+        productId: true,
+        quantity: true,
+        costPrice: true,
+        transactionPrice: true,
+        transactionDate: true,
+      },
+    });
+  }
+
+  /**
+   * Gộp HĐ: chép thẻ kho (log bán) của các HĐ nguồn sang HĐ đích, giữ nguyên
+   * số lượng, giá vốn lúc bán và NGÀY XUẤT GỐC của từng dòng. HĐ nguồn bị hủy
+   * nên log của chúng thành inactive; bản chép thế đúng vị trí cũ trên thẻ kho,
+   * nên tồn cuối và số lệch của các phiếu kiểm nằm giữa đều không đổi.
+   *
+   * HĐ nguồn không có log (dữ liệu KiotViet cũ, HĐ từ phiếu ký gửi) → không
+   * chép gì → tồn vẫn giữ nguyên.
+   */
+  private async copySaleInventoryLogsToInvoice(
+    tx: Prisma.TransactionClient,
+    sourceInvoiceIds: number[],
+    target: { id: number; code: string },
+    logBase: ReturnType<typeof buildInventoryLogBase>,
+  ): Promise<number> {
+    if (sourceInvoiceIds.length === 0) return 0;
+    const logs = await tx.inventoryLog.findMany({
+      where: { refType: 'invoice', refId: { in: sourceInvoiceIds } },
+      orderBy: { id: 'asc' },
+    });
+    if (logs.length === 0) return 0;
+    await tx.inventoryLog.createMany({
+      data: logs.map((log) => ({
+        productId: log.productId,
+        productCode: log.productCode,
+        productName: log.productName,
+        branchId: log.branchId,
+        branchName: log.branchName,
+        transactionType: log.transactionType,
+        refCode: target.code,
+        refType: 'invoice',
+        refId: target.id,
+        quantity: log.quantity,
+        costPrice: log.costPrice,
+        transactionPrice: log.transactionPrice,
+        partnerId: log.partnerId,
+        partnerName: log.partnerName,
+        note: log.note,
+        manufactureDate: log.manufactureDate,
+        transactionDate: log.transactionDate,
+        ...logBase,
+      })),
+    });
+    return logs.length;
+  }
+
+  /**
    * Gộp HĐ: chép sổ tồn loại (bục rách / cận date / tồn KM) của các HĐ nguồn
    * sang HĐ đích. HĐ nguồn bị hủy nên log của chúng thành inactive; bản chép
    * trỏ HĐ đích trừ lại y hệt, nên gộp HĐ không làm đổi tồn loại.
@@ -7357,7 +7422,7 @@ export class InvoicesService {
   private async copySaleConditionLogsToInvoice(
     tx: Prisma.TransactionClient,
     sourceInvoiceIds: number[],
-    target: { id: number; code: string; purchaseDate: Date },
+    target: { id: number; code: string },
     opts: { createdByName?: string | null } = {},
   ): Promise<number> {
     if (sourceInvoiceIds.length === 0) return 0;
@@ -7382,7 +7447,7 @@ export class InvoicesService {
         expiryDate: log.expiryDate,
         costPrice: log.costPrice,
         note: log.note,
-        transactionDate: target.purchaseDate,
+        transactionDate: log.transactionDate,
         createdByName: opts.createdByName ?? log.createdByName,
       })),
     });

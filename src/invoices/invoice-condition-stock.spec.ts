@@ -340,7 +340,8 @@ describe('InvoicesService condition stock', () => {
             quantity: -4,
             expiryDate: LOT,
             costPrice: 12000,
-            transactionDate: target.purchaseDate,
+            // Giữ ngày xuất gốc, không dời sang ngày HĐ gộp
+            transactionDate: new Date('2026-07-30T00:00:00.000Z'),
             createdByName: 'Người gộp',
           }),
           expect.objectContaining({ bucket: BUCKET_PROMO, quantity: -2 }),
